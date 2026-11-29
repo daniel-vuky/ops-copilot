@@ -81,6 +81,7 @@ type fakeOIDC struct {
 	tokenCalls  int
 	tokenStatus int
 	tokenGate   chan struct{} // when set, the token endpoint waits for it
+	keysGate    chan struct{} // when set, the JWKS endpoint waits for it
 	noIDToken   bool
 	signer      *rsa.PrivateKey // signs the ID token; key when nil
 
@@ -118,7 +119,19 @@ func newFakeOIDC(t *testing.T) *fakeOIDC {
 		}
 		inner.ServeHTTP(w, r)
 	})
-	mux.Handle("/keys", inner)
+	mux.HandleFunc("/keys", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		gate := f.keysGate
+		f.mu.Unlock()
+		if gate != nil {
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		inner.ServeHTTP(w, r)
+	})
 	mux.HandleFunc("/token", f.serveToken)
 	f.srv = httptest.NewTLSServer(mux)
 	t.Cleanup(f.srv.Close)
@@ -224,7 +237,7 @@ func TestExchangeGoodToken(t *testing.T) {
 		t.Errorf("Identity = %+v", id)
 	}
 	f.mu.Lock()
-	form := f.tokenForm
+	form, authz := f.tokenForm, f.tokenAuthz
 	f.mu.Unlock()
 	if got := form.Get("code_verifier"); got != testVerifier {
 		t.Errorf("code_verifier = %q, want %q", got, testVerifier)
@@ -241,7 +254,7 @@ func TestExchangeGoodToken(t *testing.T) {
 	if form.Get("client_id") != testClientID || form.Get("client_secret") != testSecret {
 		t.Errorf("client credentials not in the form body: %v", form)
 	}
-	if f.tokenAuthz != "" {
+	if authz != "" {
 		t.Error("token request carries an Authorization header, want credentials in params")
 	}
 	if logs := f.logs.String(); logs != "" {
@@ -460,6 +473,62 @@ func TestConcurrentFirstCallsDiscoverOnce(t *testing.T) {
 	if got := f.discoveryCount(); got != 1 {
 		t.Errorf("discovery requests after Exchange = %d, want 1 (cached)", got)
 	}
+}
+
+func TestExchangeJWKSDeadlineIsATimeout(t *testing.T) {
+	f, _, p := setup(t)
+	gate := make(chan struct{})
+	t.Cleanup(func() { close(gate) })
+	// Discover first; the keys are fetched only by Verify.
+	if _, err := p.AuthCodeURL(t.Context(), "s", testNonce, testVerifier); err != nil {
+		t.Fatalf("AuthCodeURL: %v", err)
+	}
+	f.set(func(f *fakeOIDC) { f.keysGate = gate })
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	_, err := p.Exchange(ctx, testCode, testVerifier, testNonce)
+	if err == nil {
+		t.Fatal("Exchange succeeded while the JWKS endpoint hangs")
+	}
+	assertClean(t, "error", err.Error())
+	f.mu.Lock()
+	calls := f.tokenCalls
+	f.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("token requests = %d, want 1 (the deadline must hit the JWKS fetch)", calls)
+	}
+	logs := f.logs.String()
+	if !strings.Contains(logs, "category=timeout") || !strings.Contains(logs, "level=WARN") {
+		t.Errorf("logs = %q, want a warning with category=timeout", logs)
+	}
+	assertClean(t, "log", logs)
+}
+
+func TestOnlyNetworkFailuresConsultContext(t *testing.T) {
+	f, _, p := setup(t)
+	ctx := expiredContext(t)
+	// A check that makes no request keeps its category whatever ctx says.
+	_ = p.reject(ctx, failNonceMismatch, errors.New("nonce"))
+	_ = p.reject(ctx, failMissingEmail, errors.New("email"))
+	// A network step under a passed deadline is a timeout.
+	_ = p.fail(ctx, failIDTokenInvalid, errors.New("verify"))
+	logs := f.logs.String()
+	for _, want := range []string{"category=nonce_mismatch", "category=missing_email", "category=timeout"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("logs = %q, want %q", logs, want)
+		}
+	}
+	if strings.Contains(logs, "category=id_token_invalid") {
+		t.Errorf("logs = %q: a passed deadline on a network step must log timeout", logs)
+	}
+}
+
+// expiredContext returns a context whose deadline has passed.
+func expiredContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	t.Cleanup(cancel)
+	return ctx
 }
 
 func TestExchangeCallerCancelIsNotAWarning(t *testing.T) {

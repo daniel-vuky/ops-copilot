@@ -196,21 +196,21 @@ func (p *Provider) Exchange(ctx context.Context, code, verifier, nonce string) (
 	}
 	raw, ok := tok.Extra("id_token").(string)
 	if !ok || raw == "" {
-		return auth.Identity{}, p.fail(ctx, failIDTokenInvalid, errors.New("token response has no id_token"))
+		return auth.Identity{}, p.reject(ctx, failIDTokenInvalid, errors.New("token response has no id_token"))
 	}
 	idt, err := d.verifier.Verify(ctx, raw)
 	if err != nil {
 		return auth.Identity{}, p.fail(ctx, failIDTokenInvalid, err)
 	}
 	if nonce == "" || subtle.ConstantTimeCompare([]byte(idt.Nonce), []byte(nonce)) != 1 {
-		return auth.Identity{}, p.fail(ctx, failNonceMismatch, errors.New("id_token nonce does not match"))
+		return auth.Identity{}, p.reject(ctx, failNonceMismatch, errors.New("id_token nonce does not match"))
 	}
 	var c claims
 	if err := idt.Claims(&c); err != nil {
-		return auth.Identity{}, p.fail(ctx, failIDTokenInvalid, err)
+		return auth.Identity{}, p.reject(ctx, failIDTokenInvalid, err)
 	}
 	if c.Email == "" {
-		return auth.Identity{}, p.fail(ctx, failMissingEmail, errors.New("id_token has no email"))
+		return auth.Identity{}, p.reject(ctx, failMissingEmail, errors.New("id_token has no email"))
 	}
 	return auth.Identity{
 		Email:         c.Email,
@@ -220,18 +220,28 @@ func (p *Provider) Exchange(ctx context.Context, code, verifier, nonce string) (
 	}, nil
 }
 
-// fail logs a failed exchange under category, under failTimeout when err
-// is a timeout, or at debug under failCanceled when the caller's context
-// was cancelled, and returns err wrapped with that category. err must not
-// carry the code, the verifier or a token: go-oidc and the HTTP client
+// fail handles a failed network step (the token request or Verify, which
+// may fetch the JWKS). It logs under category, under failTimeout when err is
+// a timeout or ctx's deadline passed, or at debug under failCanceled when
+// ctx was cancelled; ctx is consulted because go-oidc does not always wrap
+// the context error. It returns err wrapped with that category. err must
+// not carry the code, the verifier or a token: go-oidc and the HTTP client
 // errors used here name neither.
 func (p *Provider) fail(ctx context.Context, category string, err error) error {
+	ctxErr := ctx.Err()
 	switch {
-	case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
+	case errors.Is(err, context.Canceled) || errors.Is(ctxErr, context.Canceled):
 		category = failCanceled
-	case isTimeout(err):
+	case isTimeout(err) || errors.Is(ctxErr, context.DeadlineExceeded):
 		category = failTimeout
 	}
+	return p.reject(ctx, category, err)
+}
+
+// reject logs a failed exchange under category and returns err wrapped with
+// it. It is for checks that make no request, so ctx does not change the
+// category.
+func (p *Provider) reject(ctx context.Context, category string, err error) error {
 	p.logFailure(ctx, category)
 	return fmt.Errorf("google: %s: %w", category, err)
 }
