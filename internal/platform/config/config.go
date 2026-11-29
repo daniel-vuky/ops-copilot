@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/daniel-vuky/ops-copilot/internal/auth"
+
 	// Embed the IANA time zone database: the distroless image has no
 	// /usr/share/zoneinfo, so time.LoadLocation would otherwise fail there.
 	_ "time/tzdata"
@@ -52,15 +54,6 @@ const (
 	reasonNoAllowed  = "is required when ALLOWED_DOMAINS is empty"
 	reasonHeaderName = "must be an HTTP header name (an RFC 9110 token)"
 )
-
-// maxEmailLen is the longest email accepted, in bytes (RFC 5321 §4.5.3.1.3
-// path limit less the angle brackets).
-const maxEmailLen = 254
-
-// localPartChars are the bytes allowed in the local part of an email: the
-// RFC 5322 atext characters (lower-case letters only, since emails are
-// lower-cased first) plus the dot.
-const localPartChars = "abcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-/=?^_`{|}~."
 
 // asciiSpace is the ASCII whitespace trimmed around each list entry.
 const asciiSpace = " \t\n\v\f\r"
@@ -314,14 +307,15 @@ func parseClientSecret(raw string) (Secret, error) {
 }
 
 // parseAllowlist parses ALLOWED_EMAILS, ALLOWED_DOMAINS and ADMIN_EMAILS and
-// returns their errors in that order. At least one of the two allow lists
+// returns their errors in that order. Emails follow auth.NormalizeEmail and
+// domains auth.NormalizeDomain, the one grammar of ADR 0007 §1. At least one of the two allow lists
 // must be non-empty, and every admin must be in ALLOWED_EMAILS (ADR 0002 §1).
 // Each check runs only when the lists it reads parsed cleanly, so one typo is
 // reported once.
 func parseAllowlist(rawEmails, rawDomains, rawAdmins string) (emails, domains, admins []string, errs []error) {
-	emails, emailsOK := parseList(rawEmails, normalizeEmail)
-	domains, domainsOK := parseList(rawDomains, normalizeDomain)
-	admins, adminsOK := parseList(rawAdmins, normalizeEmail)
+	emails, emailsOK := parseList(rawEmails, auth.NormalizeEmail)
+	domains, domainsOK := parseList(rawDomains, auth.NormalizeDomain)
+	admins, adminsOK := parseList(rawAdmins, auth.NormalizeEmail)
 
 	switch {
 	case !emailsOK:
@@ -375,46 +369,6 @@ func parseList(raw string, normalize func(string) (string, bool)) ([]string, boo
 	return slices.Compact(out), true
 }
 
-// normalizeEmail returns s lower-cased when it is an email of this grammar,
-// which auth.NormalizeEmail must also accept:
-//
-//	email  = local "@" domain          ; at most 254 bytes, ASCII only
-//	local  = 1*( atext / "." )         ; RFC 5322 atext, any dot placement
-//	domain = a host name matching hostnamePattern with at least one dot
-//
-// Upper-case ASCII letters are folded to lower case. Any non-ASCII byte is
-// refused before folding, so U+212A KELVIN SIGN never becomes "k". Quoted
-// local parts, display names ("A <a@example.com>") and address literals are
-// refused.
-func normalizeEmail(s string) (string, bool) {
-	if s == "" || len(s) > maxEmailLen || !isASCII(s) {
-		return "", false
-	}
-	s = strings.ToLower(s)
-	local, domain, ok := strings.Cut(s, "@")
-	if !ok || local == "" || strings.Trim(local, localPartChars) != "" {
-		return "", false
-	}
-	// A second "@" lands in domain, which the host-name check refuses.
-	if _, ok := normalizeDomain(domain); !ok {
-		return "", false
-	}
-	return s, true
-}
-
-// normalizeDomain returns s lower-cased when it is an ASCII host name that
-// matches hostnamePattern and holds at least one dot.
-func normalizeDomain(s string) (string, bool) {
-	if !isASCII(s) {
-		return "", false
-	}
-	s = strings.ToLower(s)
-	if !strings.Contains(s, ".") || !hostnamePattern.MatchString(s) {
-		return "", false
-	}
-	return s, true
-}
-
 // parseTrustedIPHeader returns raw in canonical header form, or "" when it is
 // empty. raw must be an RFC 9110 token, so a space or a colon is refused.
 func parseTrustedIPHeader(raw string) (string, error) {
@@ -425,16 +379,6 @@ func parseTrustedIPHeader(raw string) (string, error) {
 		return "", &VarError{Name: "TRUSTED_IP_HEADER", Reason: reasonHeaderName}
 	}
 	return textproto.CanonicalMIMEHeaderKey(raw), nil
-}
-
-// isASCII reports whether every byte of s is below 0x80.
-func isASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
-			return false
-		}
-	}
-	return true
 }
 
 // validPort reports whether s is a decimal port from 1 to 65535. Only ASCII
