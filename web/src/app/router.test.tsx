@@ -6,12 +6,21 @@ import {
   type RouteObject,
 } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { UserProvider } from "../auth/UserContext";
+import { testMe } from "../test/fetch";
 import { routes } from "./router";
 
-/** Renders the app's routes in a memory router at path. */
+/** Renders the app's routes in a memory router at path, as the gate does for a signed-in person. */
 function renderAt(path: string, routeList: RouteObject[] = routes) {
   const router = createMemoryRouter(routeList, { initialEntries: [path] });
-  return { router, ...render(<RouterProvider router={router} />) };
+  return {
+    router,
+    ...render(
+      <UserProvider value={{ user: testMe, signOut: async () => {} }}>
+        <RouterProvider router={router} />
+      </UserProvider>,
+    ),
+  };
 }
 
 /** The crumb paragraph of the Topbar, or null when the route has no section. */

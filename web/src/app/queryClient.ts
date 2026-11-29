@@ -6,3 +6,6 @@ export const queryClient = new QueryClient({
     queries: { retry: 1, refetchOnWindowFocus: false },
   },
 });
+
+/** meQueryKey is the cache key of GET /api/me, the signed-in person. */
+export const meQueryKey = ["me"] as const;

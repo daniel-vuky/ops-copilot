@@ -27,7 +27,7 @@ func newTestRouter(t *testing.T, ready bool, ui http.Handler) (*Router, *bytes.B
 	var buf bytes.Buffer
 	rd := &Readiness{}
 	rd.SetReady(ready)
-	return NewRouter(logging.New(&buf, slog.LevelDebug), rd, ui), &buf
+	return NewRouter(logging.New(&buf, slog.LevelDebug), rd, ui, nil), &buf
 }
 
 // serve sends one request through h and returns the recorded response.
@@ -171,16 +171,214 @@ func TestHandleAfterConstructionWins(t *testing.T) {
 	t.Parallel()
 
 	r, _ := newTestRouter(t, true, nil)
-	r.Handle("GET /api/ping", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	r.Handle("GET /oauth/google/ping", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "pong")
 	}))
 
-	rec := serve(r, http.MethodGet, "/api/ping", nil)
+	rec := serve(r, http.MethodGet, "/oauth/google/ping", nil)
 	if rec.Code != http.StatusOK || body(t, rec) != "pong" {
-		t.Errorf("GET /api/ping = %d %q, want 200 pong", rec.Code, body(t, rec))
+		t.Errorf("GET /oauth/google/ping = %d %q, want 200 pong", rec.Code, body(t, rec))
 	}
-	if rec := serve(r, http.MethodGet, "/api/other", nil); rec.Code != http.StatusNotFound {
-		t.Errorf("GET /api/other = %d, want 404", rec.Code)
+	if rec := serve(r, http.MethodGet, "/oauth/other", nil); rec.Code != http.StatusNotFound {
+		t.Errorf("GET /oauth/other = %d, want 404", rec.Code)
+	}
+}
+
+// handlePanic calls r.Handle(pattern) and returns what it panicked with, or
+// nil when it returned normally.
+func handlePanic(r *Router, pattern string) (v any) {
+	defer func() { v = recover() }()
+	r.Handle(pattern, http.NotFoundHandler())
+	return nil
+}
+
+func TestHandleRefusesAPIPatterns(t *testing.T) {
+	t.Parallel()
+
+	// Every pattern that could take an /api path outside the guard
+	// (ADR 0007 §6) is refused with a message naming the ADR.
+	for _, pattern := range []string{
+		"/api",
+		"/api/",
+		"/api/x",
+		"GET /api/",
+		"POST /api/x/y",
+		"GET\t/api/x",
+		"example.com/api/x",
+		"GET example.com/api/",
+		"/api/{id}",
+		"/api/{rest...}",
+		"/%61pi/x",
+		"/{seg}/x",
+		"example.com/{seg}/x",
+		"/{rest...}",
+	} {
+		t.Run(pattern, func(t *testing.T) {
+			t.Parallel()
+
+			r, _ := newTestRouter(t, true, nil)
+			v := handlePanic(r, pattern)
+			msg, ok := v.(string)
+			if !ok || !strings.Contains(msg, "ADR 0007 §6") {
+				t.Errorf("Handle(%q) panicked with %v, want a message naming ADR 0007 §6", pattern, v)
+			}
+		})
+	}
+
+	// Patterns that only look alike, or live outside /api, still register.
+	for _, pattern := range []string{"/oauth/x", "GET /oauth/google/start", "/apix", "GET /{$}", "example.com/oauth/x"} {
+		t.Run("allowed "+pattern, func(t *testing.T) {
+			t.Parallel()
+
+			r, _ := newTestRouter(t, true, nil)
+			if v := handlePanic(r, pattern); v != nil {
+				t.Errorf("Handle(%q) panicked: %v", pattern, v)
+			}
+		})
+	}
+}
+
+func TestAPINoStore(t *testing.T) {
+	t.Parallel()
+
+	r, _ := newTestRouter(t, true, nil)
+	mounted := NewRouter(nil, nil, nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "api")
+	}))
+
+	tests := []struct {
+		name, target string
+		router       *Router
+		wantStatus   int
+		wantNoStore  bool
+	}{
+		{"bare /api redirect", "/api", r, http.StatusTemporaryRedirect, true},
+		{"path-cleaning redirect", "/api//x", r, http.StatusTemporaryRedirect, true},
+		{"dot-segment redirect", "/api/./x", r, http.StatusTemporaryRedirect, true},
+		{"nil-api JSON 404", "/api/x", r, http.StatusNotFound, true},
+		{"mounted api", "/api/x", mounted, http.StatusOK, true},
+		{"mounted bare /api redirect", "/api", mounted, http.StatusTemporaryRedirect, true},
+		{"redirect out of /api", "/api/../x", r, http.StatusTemporaryRedirect, false},
+		{"oauth JSON 404", "/oauth/x", r, http.StatusNotFound, false},
+		{"UI", "/", r, http.StatusOK, false},
+		{"UI look-alike", "/apix", r, http.StatusOK, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			rec := serve(tt.router, http.MethodGet, tt.target, nil)
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tt.wantStatus)
+			}
+			got := rec.Header().Get("Cache-Control")
+			if tt.wantNoStore && got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", got)
+			}
+			if !tt.wantNoStore && got == "no-store" {
+				t.Errorf("Cache-Control = no-store on a path outside /api")
+			}
+		})
+	}
+}
+
+func TestAPIHandlerMounted(t *testing.T) {
+	t.Parallel()
+
+	// The handler reports the path it saw in a header, so the test can check
+	// the router passes it through unchanged (no prefix stripping).
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Seen-Path", r.URL.Path)
+		_, _ = io.WriteString(w, "api")
+	})
+	r := NewRouter(nil, nil, nil, api)
+
+	tests := []struct {
+		method, target string
+	}{
+		{http.MethodGet, "/api/x"},
+		{http.MethodPost, "/api/x/y"},
+		{http.MethodGet, "/api/"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+" "+tt.target, func(t *testing.T) {
+			t.Parallel()
+
+			rec := serve(r, tt.method, tt.target, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+			h := rec.Header()
+			if got := body(t, rec); got != "api" {
+				t.Errorf("body = %q, want %q", got, "api")
+			}
+			if got := h.Get("X-Seen-Path"); got != tt.target {
+				t.Errorf("path seen by api = %q, want %q", got, tt.target)
+			}
+			if got := h.Get("Content-Security-Policy"); got != contentSecurityPolicy {
+				t.Errorf("Content-Security-Policy = %q, want %q", got, contentSecurityPolicy)
+			}
+			if got := h.Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
+			}
+			if got := h.Get("Referrer-Policy"); got != "same-origin" {
+				t.Errorf("Referrer-Policy = %q, want same-origin", got)
+			}
+			if h.Get(requestIDHeader) == "" {
+				t.Errorf("%s is empty", requestIDHeader)
+			}
+		})
+	}
+
+	// The bare name still redirects to the mounted prefix.
+	rec := serve(r, http.MethodGet, "/api", nil)
+	if rec.Code != http.StatusTemporaryRedirect || rec.Header().Get("Location") != "/api/" {
+		t.Errorf("GET /api = %d Location %q, want 307 /api/", rec.Code, rec.Header().Get("Location"))
+	}
+	// The other machine prefixes keep their JSON 404.
+	rec = serve(r, http.MethodGet, "/oauth/x", nil)
+	if rec.Code != http.StatusNotFound || body(t, rec) != notFoundBody {
+		t.Errorf("GET /oauth/x = %d %q, want 404 %s", rec.Code, body(t, rec), notFoundBody)
+	}
+	// A UI path never reaches the api handler.
+	rec = serve(r, http.MethodGet, "/apix", nil)
+	if body(t, rec) == "api" {
+		t.Errorf("GET /apix reached the api handler")
+	}
+}
+
+func TestAPIPanicIsJSON(t *testing.T) {
+	t.Parallel()
+
+	api := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("boom") })
+	r := NewRouter(logging.New(io.Discard, slog.LevelDebug), nil, nil, api)
+
+	rec := serve(r, http.MethodGet, "/api/x", nil)
+	if rec.Code != http.StatusInternalServerError || body(t, rec) != internalBody {
+		t.Errorf("GET /api/x = %d %q, want 500 %s", rec.Code, body(t, rec), internalBody)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+}
+
+func TestWriteJSONError(t *testing.T) {
+	t.Parallel()
+
+	rec := httptest.NewRecorder()
+	rec.Header().Set("Content-Length", "99")
+	WriteJSONError(rec, http.StatusForbidden, "csrf", "bad token")
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("status = %d, want 403", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); got != jsonType {
+		t.Errorf("Content-Type = %q, want %q", got, jsonType)
+	}
+	if got := rec.Header().Get("Content-Length"); got != "" {
+		t.Errorf("Content-Length = %q, want it removed", got)
+	}
+	if got, want := body(t, rec), `{"error":{"code":"csrf","message":"bad token"}}`; got != want {
+		t.Errorf("body = %q, want %q", got, want)
 	}
 }
 
@@ -229,7 +427,7 @@ func TestSecurityHeadersOnEveryResponse(t *testing.T) {
 	}
 
 	r, _ := newTestRouter(t, true, nil)
-	r.Handle("GET /api/panic", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	r.mux.Handle("GET /api/panic", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		panic("boom")
 	}))
 	// A UI path, so recoverPanic answers its text 500.

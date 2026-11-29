@@ -1,5 +1,7 @@
 import { useEffect, useRef, type MouseEvent } from "react";
 import { Outlet, useLocation, useMatches, type UIMatch } from "react-router";
+import { initials, roleLabel } from "../auth/person";
+import { useUser } from "../auth/UserContext";
 import { placeholder } from "./placeholder";
 import { Sidebar } from "./Sidebar";
 import { Topbar } from "./Topbar";
@@ -37,10 +39,17 @@ function deepestHandle(matches: UIMatch[]): RouteHandle {
  * Layout is the app frame: the Sidebar, the Topbar for the current route and
  * the page. Page errors are caught by the pathless route under it (see
  * app/router.tsx), so the shell stays mounted and ErrorPanel renders in the
- * Outlet. Errors in the shell itself fall through to RootError.
+ * Outlet. Errors in the shell itself fall through to RootError. The signed-in
+ * person comes from the gate's UserProvider.
  */
 export function Layout() {
   const { section, title } = deepestHandle(useMatches());
+  const { user, signOut } = useUser();
+  const person = {
+    name: user.name,
+    initials: initials(user.name, user.email),
+    role: roleLabel(user.role),
+  };
   const { pathname } = useLocation();
   const titleRef = useRef<HTMLHeadingElement>(null);
   const mainRef = useRef<HTMLElement>(null);
@@ -73,7 +82,7 @@ export function Layout() {
       </a>
       <div className="oc-shell">
         <div className="oc-side-wrap">
-          <Sidebar user={placeholder.user} />
+          <Sidebar user={person} onSignOut={signOut} />
         </div>
         <main className="oc-main" id="main" ref={mainRef} tabIndex={-1}>
           <Topbar
@@ -81,7 +90,7 @@ export function Layout() {
             title={title}
             mode={placeholder.mode}
             timeZoneLabel={placeholder.timeZoneLabel}
-            user={placeholder.user}
+            user={person}
             titleRef={titleRef}
           />
           <Outlet />

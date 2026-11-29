@@ -5,15 +5,20 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
+	"net/textproto"
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/daniel-vuky/ops-copilot/internal/auth"
 
 	// Embed the IANA time zone database: the distroless image has no
 	// /usr/share/zoneinfo, so time.LoadLocation would otherwise fail there.
@@ -43,7 +48,19 @@ const (
 	reasonListenAddr = "must be host:port with a port from 1 to 65535"
 	reasonLogLevel   = "must be one of debug, info, warn, error"
 	reasonDataDir    = "must be an absolute path"
+	reasonPrintable  = "must be printable ASCII with no whitespace"
+	reasonEmailList  = "must be a comma-separated list of ASCII email addresses with a dotted domain"
+	reasonDomainList = "must be a comma-separated list of host names with at least one dot"
+	reasonNoAllowed  = "is required when ALLOWED_DOMAINS is empty"
+	reasonHeaderName = "must be an HTTP header name (an RFC 9110 token)"
 )
+
+// asciiSpace is the ASCII whitespace trimmed around each list entry.
+const asciiSpace = " \t\n\v\f\r"
+
+// headerNameChars are the RFC 9110 tchar bytes. A header name is a token: one
+// or more of them.
+const headerNameChars = "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 // Config is the validated process configuration.
 type Config struct {
@@ -62,13 +79,29 @@ type Config struct {
 	// DataDir is the absolute, cleaned directory that holds the database,
 	// its snapshots and uploaded files.
 	DataDir string
+	// GoogleClientID is the OAuth client id of the Google web application.
+	GoogleClientID string
+	// GoogleClientSecret is that client's secret. It is never logged.
+	GoogleClientSecret Secret
+	// AllowedEmails lists the people who may sign in (ADR 0002 §1, ADR 0007
+	// §1): lower-cased, deduplicated and sorted.
+	AllowedEmails []string
+	// AllowedDomains lists the host names whose people may sign in when the
+	// hd claim matches: lower-cased, deduplicated and sorted.
+	AllowedDomains []string
+	// AdminEmails lists the admins, a subset of AllowedEmails: lower-cased,
+	// deduplicated and sorted.
+	AdminEmails []string
+	// TrustedIPHeader is the canonical name of the header the proxy in front
+	// sets to the client IP (ADR 0002 §7), or "" to use the peer address.
+	TrustedIPHeader string
 }
 
 // VarError reports one environment variable with a bad value.
 type VarError struct {
 	// Name is the environment variable name.
 	Name string
-	// Reason is a fixed phrase saying what is wrong. It never contains the
+	// Reason is a phrase saying what is wrong that never contains the
 	// variable's value.
 	Reason string
 }
@@ -80,7 +113,9 @@ func (e *VarError) Error() string {
 
 // Load reads the configuration through getenv and validates it. On failure
 // the error joins one *VarError per bad variable, in the order PUBLIC_URL,
-// DISPLAY_TZ, LISTEN_ADDR, LOG_LEVEL, DATA_DIR.
+// DISPLAY_TZ, LISTEN_ADDR, LOG_LEVEL, DATA_DIR, GOOGLE_CLIENT_ID,
+// GOOGLE_CLIENT_SECRET, ALLOWED_EMAILS, ALLOWED_DOMAINS, ADMIN_EMAILS,
+// TRUSTED_IP_HEADER.
 func Load(getenv func(string) string) (Config, error) {
 	var (
 		cfg  Config
@@ -103,6 +138,19 @@ func Load(getenv func(string) string) (Config, error) {
 	if cfg.DataDir, err = parseDataDir(getenv("DATA_DIR")); err != nil {
 		errs = append(errs, err)
 	}
+	if cfg.GoogleClientID, err = parseClientID(getenv("GOOGLE_CLIENT_ID")); err != nil {
+		errs = append(errs, err)
+	}
+	if cfg.GoogleClientSecret, err = parseClientSecret(getenv("GOOGLE_CLIENT_SECRET")); err != nil {
+		errs = append(errs, err)
+	}
+	var allowErrs []error
+	cfg.AllowedEmails, cfg.AllowedDomains, cfg.AdminEmails, allowErrs = parseAllowlist(
+		getenv("ALLOWED_EMAILS"), getenv("ALLOWED_DOMAINS"), getenv("ADMIN_EMAILS"))
+	errs = append(errs, allowErrs...)
+	if cfg.TrustedIPHeader, err = parseTrustedIPHeader(getenv("TRUSTED_IP_HEADER")); err != nil {
+		errs = append(errs, err)
+	}
 
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
@@ -110,8 +158,9 @@ func Load(getenv func(string) string) (Config, error) {
 	return cfg, nil
 }
 
-// LogAttrs returns the configuration as log attributes. Config holds no
-// secret today; a future secret field must be a Secret.
+// LogAttrs returns the configuration as log attributes. The allow lists
+// appear as counts, so no email is logged, and the client secret is left out.
+// A future secret field must be a Secret.
 func (c Config) LogAttrs() []slog.Attr {
 	return []slog.Attr{
 		slog.String("public_url", c.PublicURL),
@@ -119,6 +168,10 @@ func (c Config) LogAttrs() []slog.Attr {
 		slog.String("listen_addr", c.ListenAddr),
 		slog.String("log_level", c.LogLevel.String()),
 		slog.String("data_dir", c.DataDir),
+		slog.Int("allowed_emails", len(c.AllowedEmails)),
+		slog.Int("allowed_domains", len(c.AllowedDomains)),
+		slog.Int("admin_emails", len(c.AdminEmails)),
+		slog.String("trusted_ip_header", c.TrustedIPHeader),
 	}
 }
 
@@ -230,6 +283,119 @@ func parseDataDir(raw string) (string, error) {
 		return "", &VarError{Name: "DATA_DIR", Reason: reasonDataDir}
 	}
 	return filepath.Clean(raw), nil
+}
+
+func parseClientID(raw string) (string, error) {
+	const name = "GOOGLE_CLIENT_ID"
+	if raw == "" {
+		return "", &VarError{Name: name, Reason: reasonRequired}
+	}
+	if !printableNoSpace(raw) {
+		return "", &VarError{Name: name, Reason: reasonPrintable}
+	}
+	return raw, nil
+}
+
+// parseClientSecret refuses a byte outside printable ASCII, such as a
+// trailing newline pasted with the secret, which Google would reject at the
+// first sign-in instead of at start.
+func parseClientSecret(raw string) (Secret, error) {
+	const name = "GOOGLE_CLIENT_SECRET"
+	if raw == "" {
+		return Secret{}, &VarError{Name: name, Reason: reasonRequired}
+	}
+	if !printableNoSpace(raw) {
+		return Secret{}, &VarError{Name: name, Reason: reasonPrintable}
+	}
+	return NewSecret(raw), nil
+}
+
+// printableNoSpace reports whether every byte of s is printable ASCII
+// without the space: '!' (0x21) to '~' (0x7E).
+func printableNoSpace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '!' || s[i] > '~' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseAllowlist parses ALLOWED_EMAILS, ALLOWED_DOMAINS and ADMIN_EMAILS and
+// returns their errors in that order. Emails follow auth.NormalizeEmail and
+// domains auth.NormalizeDomain, the one grammar of ADR 0007 §1. At least one
+// of the two allow lists must be non-empty, and every admin must be in
+// ALLOWED_EMAILS (ADR 0002 §1). Each check runs only when the lists it reads
+// parsed cleanly, so one typo is reported once; with both allow lists empty,
+// only that is reported, not the admins outside them.
+func parseAllowlist(rawEmails, rawDomains, rawAdmins string) (emails, domains, admins []string, errs []error) {
+	emails, emailsOK := parseList(rawEmails, auth.NormalizeEmail)
+	domains, domainsOK := parseList(rawDomains, auth.NormalizeDomain)
+	admins, adminsOK := parseList(rawAdmins, auth.NormalizeEmail)
+
+	noList := emailsOK && domainsOK && len(emails) == 0 && len(domains) == 0
+	switch {
+	case !emailsOK:
+		errs = append(errs, &VarError{Name: "ALLOWED_EMAILS", Reason: reasonEmailList})
+	case noList:
+		errs = append(errs, &VarError{Name: "ALLOWED_EMAILS", Reason: reasonNoAllowed})
+	}
+	if !domainsOK {
+		errs = append(errs, &VarError{Name: "ALLOWED_DOMAINS", Reason: reasonDomainList})
+	}
+	switch {
+	case !adminsOK:
+		errs = append(errs, &VarError{Name: "ADMIN_EMAILS", Reason: reasonEmailList})
+	case emailsOK && !noList:
+		missing := 0
+		for _, a := range admins {
+			if _, found := slices.BinarySearch(emails, a); !found {
+				missing++
+			}
+		}
+		if missing > 0 {
+			// The count, not the emails: an error never echoes a value.
+			errs = append(errs, &VarError{
+				Name:   "ADMIN_EMAILS",
+				Reason: fmt.Sprintf("must be a subset of ALLOWED_EMAILS (%d not listed there)", missing),
+			})
+		}
+	}
+	return emails, domains, admins, errs
+}
+
+// parseList splits raw on commas, trims ASCII whitespace from each entry and
+// passes it to normalize. It returns the normalised entries sorted and
+// deduplicated, or false when an entry is empty or refused. A raw made only
+// of ASCII whitespace is an empty list. Other whitespace, such as U+00A0, is
+// not trimmed, so the entry is refused as non-ASCII.
+func parseList(raw string, normalize func(string) (string, bool)) ([]string, bool) {
+	if strings.Trim(raw, asciiSpace) == "" {
+		return nil, true
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		v, ok := normalize(strings.Trim(p, asciiSpace))
+		if !ok {
+			return nil, false
+		}
+		out = append(out, v)
+	}
+	slices.Sort(out)
+	return slices.Compact(out), true
+}
+
+// parseTrustedIPHeader returns raw in canonical header form, or "" when it is
+// empty. raw must be an RFC 9110 token, so a space or a colon is refused.
+func parseTrustedIPHeader(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if strings.Trim(raw, headerNameChars) != "" {
+		return "", &VarError{Name: "TRUSTED_IP_HEADER", Reason: reasonHeaderName}
+	}
+	return textproto.CanonicalMIMEHeaderKey(raw), nil
 }
 
 // validPort reports whether s is a decimal port from 1 to 65535. Only ASCII

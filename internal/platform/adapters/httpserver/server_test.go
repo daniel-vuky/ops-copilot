@@ -38,8 +38,8 @@ func newTestClient(t *testing.T) *http.Client {
 // slowRouter returns a router whose GET /api/slow closes started, waits on
 // release and then answers "done".
 func slowRouter(ready *Readiness, started chan<- struct{}, release <-chan struct{}) *Router {
-	r := NewRouter(logging.New(io.Discard, slog.LevelDebug), ready, nil)
-	r.Handle("GET /api/slow", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	r := NewRouter(logging.New(io.Discard, slog.LevelDebug), ready, nil, nil)
+	r.mux.Handle("GET /api/slow", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		close(started)
 		<-release
 		_, _ = w.Write([]byte("done"))
