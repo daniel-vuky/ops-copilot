@@ -34,7 +34,22 @@ RUN_ARGS := --rm --init --user $(shell id -u):$(shell id -g) --cap-drop ALL --se
 TTY_WRAP = sh -c 'if test -t 0 && test -t 1; then set -- -it "$$@"; fi; $(1) "$$@"' ops-copilot-run
 RUN := $(call TTY_WRAP,exec docker run) $(RUN_ARGS)
 
-.PHONY: help toolchain .toolchain-ready shell check lint test build web-deps lint-web test-web build-web lint-go test-go build-go verify-ui clean print-image print-run
+# Release images (ADR 0001 §15), built from build/image/Dockerfile. Each
+# variable can be set on the command line (CI passes VERSION=<sha>).
+# - VERSION goes into main.version and the revision label: the commit, plus
+#   -dirty when the tree has uncommitted or untracked changes, so a local
+#   image never claims a commit it was not built from.
+# - CLAUDE_VERSION is the CLI pin, read from build/image/claude-cli/package.json,
+#   its only source.
+# Both use ?= (expanded on use), so other targets do not run git or sed.
+IMAGE_DOCKERFILE := build/image/Dockerfile
+IMAGE_NAME ?= ops-copilot
+CLI_IMAGE_NAME ?= ops-copilot-cli
+IMAGE_TAG ?= local
+VERSION ?= $(shell git rev-parse HEAD)$(if $(shell git status --porcelain),-dirty)
+CLAUDE_VERSION ?= $(shell sed -n 's|.*"@anthropic-ai/claude-code": *"\([^"]*\)".*|\1|p' build/image/claude-cli/package.json)
+
+.PHONY: help toolchain .toolchain-ready shell check lint test build web-deps lint-web test-web build-web lint-go test-go build-go verify-ui clean images print-image print-run
 
 help: ## Show this help
 	@echo 'Usage: make <target>'
@@ -101,7 +116,9 @@ lint-go: .toolchain-ready ## Lint the Go code with golangci-lint
 test-go: .toolchain-ready ## Run the Go tests
 	$(RUN) go test ./...
 
-# CGO_ENABLED=0 comes from RUN and the image env (ADR 0001 §3).
+# CGO_ENABLED=0 comes from RUN and the image env (ADR 0001 §3). The image
+# build in build/image/Dockerfile runs the same go build, plus -X
+# main.version; keep the two in step.
 build-go: .toolchain-ready ## Build the static binary into bin/ops-copilot
 	$(RUN) go build -trimpath -ldflags "-s -w" -o bin/ops-copilot ./cmd/ops-copilot
 
@@ -120,6 +137,19 @@ verify-ui: .toolchain-ready ## Check that the Go build embeds the built UI
 	if ! printf '%s\n' "$$out" | grep -q '^--- PASS: TestEmbeddedUI '; then \
 		echo 'verify-ui: TestEmbeddedUI did not run and pass' >&2; exit 1; \
 	fi
+
+# Builds both release images from one Dockerfile, with the toolchain image as
+# the builder stage, so they use the same pinned Go and Node as make build.
+# - The toolchain is a local image, so this needs the default `docker` buildx
+#   driver (a docker-container builder cannot see local images).
+# - --provenance=false keeps each result a plain image manifest, not an index
+#   with an attestation, so the local tag is what gets re-tagged and pushed.
+# - The Dockerfile's BuildKit cache mounts live in the builder's own cache,
+#   not in the ops-copilot-cache volume the other targets use;
+#   `docker builder prune` clears them.
+images: .toolchain-ready ## Build the ops-copilot and ops-copilot-cli images (VERSION, IMAGE_TAG)
+	docker build --provenance=false -f $(IMAGE_DOCKERFILE) --build-arg TOOLCHAIN_IMAGE=$(TOOLCHAIN_IMAGE) --build-arg VERSION=$(VERSION) --target ops-copilot -t $(IMAGE_NAME):$(IMAGE_TAG) .
+	docker build --provenance=false -f $(IMAGE_DOCKERFILE) --build-arg TOOLCHAIN_IMAGE=$(TOOLCHAIN_IMAGE) --build-arg VERSION=$(VERSION) --target ops-copilot-cli -t $(CLI_IMAGE_NAME):$(IMAGE_TAG) .
 
 # Keeps the tracked web/dist/.gitkeep, so go:embed still has a file to match.
 # The test lets clean succeed when web/dist is absent.
