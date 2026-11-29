@@ -111,7 +111,7 @@ func (s *LoginSealer) Seal(p LoginPayload) (string, error) {
 		return "", errors.New("auth: seal login: no expiry")
 	}
 	// json.Marshal would write "&", "<" and ">" as six-byte \u escapes, so a
-	// target of them could triple in size; the encoder keeps them as is.
+	// target of them could grow six-fold; the encoder keeps them as is.
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)

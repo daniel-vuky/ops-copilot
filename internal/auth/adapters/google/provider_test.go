@@ -579,8 +579,8 @@ func TestExchangeCallerCancelLogsAtDebug(t *testing.T) {
 		t.Fatalf("fail: err = %v, want context.Canceled", err)
 	}
 	logs := buf.String()
-	if !strings.Contains(logs, "level=DEBUG") || !strings.Contains(logs, "category=canceled") {
-		t.Errorf("logs = %q, want one debug line with category=canceled", logs)
+	if !strings.Contains(logs, "level=DEBUG") || !strings.Contains(logs, "category=cancelled") {
+		t.Errorf("logs = %q, want one debug line with category=cancelled", logs)
 	}
 }
 

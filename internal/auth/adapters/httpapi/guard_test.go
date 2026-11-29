@@ -1,6 +1,7 @@
 package httpapi_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -411,5 +412,104 @@ func TestSessionPrincipal(t *testing.T) {
 	_, ok, err = httpapi.SessionPrincipal(request(http.MethodGet, "/", sessionC(id)), e.svc)
 	if ok || !errors.Is(err, errStore) {
 		t.Errorf("store error: ok=%v err=%v; want false and the store error", ok, err)
+	}
+}
+
+// TestGuardStoreErrorAfterClientLeftNotAnError checks that a session check
+// that fails once the client has gone is logged at debug, not error: the
+// fault is the cancelled request, not the store.
+func TestGuardStoreErrorAfterClientLeftNotAnError(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	id := e.session(memberEmail)
+	e.sessions.setErr(errStore)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	resp := e.do(request(http.MethodGet, "/api/me", sessionC(id)).WithContext(ctx))
+	assertJSONError(t, resp, http.StatusInternalServerError, "internal")
+
+	lines := linesWithMsg(t, e.logs.String(), "session check failed")
+	if len(lines) != 1 || lines[0]["level"] != "DEBUG" {
+		t.Errorf("session check lines = %v, want one at DEBUG", lines)
+	}
+}
+
+// TestSignOutStoreErrorAfterClientLeftNotAnError checks the same for a
+// sign-out whose delete fails once the client has gone.
+func TestSignOutStoreErrorAfterClientLeftNotAnError(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	id := e.session(memberEmail)
+	e.sessions.setDeleteErr(errStore)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := request(http.MethodPost, "/api/auth/signout", sessionC(id)).WithContext(ctx)
+	req.Header.Set("X-CSRF-Token", auth.CSRFToken(id))
+	resp := e.do(req)
+	assertJSONError(t, resp, http.StatusInternalServerError, "internal")
+
+	lines := linesWithMsg(t, e.logs.String(), "sign-out failed")
+	if len(lines) != 1 || lines[0]["level"] != "DEBUG" {
+		t.Errorf("sign-out lines = %v, want one at DEBUG", lines)
+	}
+}
+
+// TestStoreErrorsLoggedAtError checks that, while the client is still
+// there, a failed session check or sign-out is logged at error.
+func TestStoreErrorsLoggedAtError(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	id := e.session(memberEmail)
+
+	e.sessions.setDeleteErr(errStore)
+	req := request(http.MethodPost, "/api/auth/signout", sessionC(id))
+	req.Header.Set("X-CSRF-Token", auth.CSRFToken(id))
+	e.do(req)
+	e.sessions.setErr(errStore)
+	e.do(request(http.MethodGet, "/api/me", sessionC(id)))
+
+	for _, msg := range []string{"sign-out failed", "session check failed"} {
+		lines := linesWithMsg(t, e.logs.String(), msg)
+		if len(lines) != 1 || lines[0]["level"] != "ERROR" {
+			t.Errorf("%s lines = %v, want one at ERROR", msg, lines)
+		}
+	}
+}
+
+// TestSignOutClearsLoginCookie checks that sign-out also drops a login
+// cookie left from an earlier sign-in, so a stale outcome is not shown.
+func TestSignOutClearsLoginCookie(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	id := e.session(memberEmail)
+
+	req := request(http.MethodPost, "/api/auth/signout", sessionC(id), reqCookie(loginCookie, "x"))
+	req.Header.Set("X-CSRF-Token", auth.CSRFToken(id))
+	resp := e.do(req)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", resp.StatusCode)
+	}
+	assertCleared(t, resp, sessionCookie)
+	assertCleared(t, resp, loginCookie)
+}
+
+// TestSignOutWithoutLoginCookieLeavesItAlone checks that sign-out sets no
+// login Set-Cookie when the request presented none, so it cannot erase a
+// sign-in just started in another tab.
+func TestSignOutWithoutLoginCookieLeavesItAlone(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	id := e.session(memberEmail)
+
+	req := request(http.MethodPost, "/api/auth/signout", sessionC(id))
+	req.Header.Set("X-CSRF-Token", auth.CSRFToken(id))
+	resp := e.do(req)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", resp.StatusCode)
+	}
+	if c := responseCookie(t, resp, loginCookie); c != nil {
+		t.Errorf("Set-Cookie %q for the login cookie, want none", c.Raw)
 	}
 }

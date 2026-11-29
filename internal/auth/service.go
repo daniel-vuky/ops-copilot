@@ -44,6 +44,12 @@ const (
 	// ReasonCancelled: the callback's context ended while it waited for
 	// an exchange slot, usually because the browser went away.
 	ReasonCancelled = "cancelled"
+	// ReasonProviderUnavailable: the identity provider could not start a
+	// sign-in (ErrProviderUnavailable).
+	ReasonProviderUnavailable = "provider_unavailable"
+	// ReasonStartFailed: a sign-in could not start for any other reason,
+	// such as crypto/rand or sealing.
+	ReasonStartFailed = "start_failed"
 )
 
 var (
@@ -199,8 +205,8 @@ func (s *Service) StartLogin(ctx context.Context, target ReturnTarget) (loginCoo
 // if any; a valid one is replaced (ADR 0007 §4).
 //
 // In order: the cookie must open and be pending; state must match it,
-// compared in constant time before anything else is done with the
-// callback; oauthError must be empty and code set; the code exchange must succeed
+// compared in constant time before anything else is done with the callback;
+// oauthError must be empty and code set; the code exchange must succeed
 // within its slot (at most 4 at once, a 5 s wait for a slot, 10 s for the
 // exchange); the email must be verified; the allowlist must admit it. Only
 // then does one Write delete oldSession and insert the new session, valid 7
@@ -320,8 +326,8 @@ func (s *Service) SignInResult(loginCookie string) Result {
 // slots. It waits up to slotWait for a slot and gives the exchange
 // exchangeTimeout. It returns the identity, or a reason code: busy when no
 // slot came free, cancelled when ctx ended first, exchange_failed when the
-// exchange failed. The provider's
-// error is dropped here so its text cannot reach a log.
+// exchange failed. The provider's error is dropped here so its text cannot
+// reach a log.
 func (s *Service) exchange(ctx context.Context, code, verifier, nonce string) (Identity, string) {
 	select {
 	case s.slots <- struct{}{}:

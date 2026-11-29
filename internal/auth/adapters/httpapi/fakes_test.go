@@ -378,6 +378,12 @@ func accessLogRoutes(t *testing.T, logs string) []string {
 // signInLines returns the "sign-in" log lines.
 func signInLines(t *testing.T, logs string) []map[string]any {
 	t.Helper()
+	return linesWithMsg(t, logs, "sign-in")
+}
+
+// linesWithMsg returns the log lines whose msg is msg.
+func linesWithMsg(t *testing.T, logs, msg string) []map[string]any {
+	t.Helper()
 	var out []map[string]any
 	for line := range strings.SplitSeq(strings.TrimSpace(logs), "\n") {
 		if line == "" {
@@ -387,7 +393,7 @@ func signInLines(t *testing.T, logs string) []map[string]any {
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
 			t.Fatalf("log line %q: %v", line, err)
 		}
-		if rec["msg"] == "sign-in" {
+		if rec["msg"] == msg {
 			out = append(out, rec)
 		}
 	}

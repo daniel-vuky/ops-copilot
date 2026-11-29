@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -77,7 +78,7 @@ func (h *Handlers) guard(next http.Handler) http.Handler {
 		if err != nil {
 			// A store fault answers 500 and keeps the cookie, so it never
 			// signs anyone out.
-			h.requestLogger(r.Context()).LogAttrs(r.Context(), slog.LevelError, "session check failed",
+			h.requestLogger(r.Context()).LogAttrs(r.Context(), faultLevel(r.Context()), "session check failed",
 				slog.String("error", err.Error()))
 			httpserver.WriteJSONError(w, http.StatusInternalServerError, "internal", "internal error")
 			return
@@ -134,17 +135,33 @@ func (h *Handlers) me(w http.ResponseWriter, r *http.Request) {
 }
 
 // signOut answers POST /api/auth/signout: it deletes the session, clears
-// the cookie and answers 204. A store fault answers 500 and keeps the
-// cookie, so the person can try again.
+// the session cookie and any login cookie the request presented (so a stale
+// sign-in outcome is not shown afterwards), and answers 204. A store fault
+// answers 500 and keeps the cookies, so the person can try again.
 func (h *Handlers) signOut(w http.ResponseWriter, r *http.Request) {
 	if err := h.svc.SignOut(r.Context(), cookieValue(r, sessionCookieName)); err != nil {
-		h.requestLogger(r.Context()).LogAttrs(r.Context(), slog.LevelError, "sign-out failed",
+		h.requestLogger(r.Context()).LogAttrs(r.Context(), faultLevel(r.Context()), "sign-out failed",
 			slog.String("error", err.Error()))
 		httpserver.WriteJSONError(w, http.StatusInternalServerError, "internal", "internal error")
 		return
 	}
 	clearCookie(w, sessionCookieName)
+	// Only a presented login cookie is cleared, as in the guard: a clearing
+	// Set-Cookie could otherwise erase a sign-in just started in another tab.
+	if _, err := r.Cookie(loginCookieName); err == nil {
+		clearCookie(w, loginCookieName)
+	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// faultLevel is the level of a store fault met while serving a request with
+// ctx: error, or debug once ctx has ended, since a client that went away is
+// not a store problem.
+func faultLevel(ctx context.Context) slog.Level {
+	if ctx.Err() != nil {
+		return slog.LevelDebug
+	}
+	return slog.LevelError
 }
 
 // fallback answers every /api path no route serves with the method used:

@@ -50,9 +50,6 @@ const usage = "usage: ops-copilot [version]"
 // googleTimeout bounds every request the binary makes to Google.
 const googleTimeout = 10 * time.Second
 
-// googleCallbackPath is where Google returns the browser (ADR 0007 §2).
-const googleCallbackPath = "/oauth/google/callback"
-
 // versionString returns the program name followed by its version.
 func versionString() string {
 	return "ops-copilot " + version
@@ -72,8 +69,9 @@ func main() {
 // in for tests. It serves until ctx is done and returns the exit status: 0
 // after a clean shutdown or "version", 1 for a configuration error, a store
 // that fails to open (including a schema newer than this binary), a job
-// recovery failure, a listen error, a server or shutdown error, a scheduler
-// error or a store close error, 2 for a usage error. The server and the
+// recovery failure, an HTTP handler setup failure, a listen error, a server
+// or shutdown error, a scheduler error or a store close error, 2 for a usage
+// error. The server and the
 // scheduler run side by side; when either stops, the other is stopped too.
 // The store is closed on every path after it opens, once both have
 // returned. The server serves the SPA embedded by package web; a binary
@@ -101,6 +99,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	slog.SetDefault(logger)
 	logger.LogAttrs(ctx, slog.LevelInfo, "config loaded",
 		append(cfg.LogAttrs(), slog.String("version", version))...)
+	if len(cfg.AdminEmails) == 0 {
+		// Allowed: the binary still serves members; no one can reach an
+		// admin-only route until ADMIN_EMAILS lists someone.
+		logger.LogAttrs(ctx, slog.LevelWarn, "no admins configured")
+	}
 
 	db, err := sqlite.Open(ctx, sqlite.Options{Dir: cfg.DataDir, Logger: logger})
 	if err != nil {
@@ -138,7 +141,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 			Issuer:       google.GoogleIssuer,
 			ClientID:     cfg.GoogleClientID,
 			ClientSecret: cfg.GoogleClientSecret,
-			RedirectURL:  cfg.PublicURL + googleCallbackPath,
+			RedirectURL:  cfg.PublicURL + httpapi.GoogleCallbackPath,
 			HTTPClient:   newGoogleClient(),
 			Clock:        clock.System{},
 			Logger:       logger,

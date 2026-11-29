@@ -157,9 +157,9 @@ const (
 	failNonceMismatch  = "nonce_mismatch"
 	failMissingEmail   = "missing_email"
 	failTimeout        = "timeout"
-	// failCanceled is a caller that went away, logged at debug only: a
+	// failCancelled is a caller that went away, logged at debug only: a
 	// client abort is not a provider problem.
-	failCanceled = "canceled"
+	failCancelled = "cancelled"
 )
 
 // maxOAuthErrorLen bounds the OAuth error code copied into a log line.
@@ -222,7 +222,7 @@ func (p *Provider) Exchange(ctx context.Context, code, verifier, nonce string) (
 
 // fail handles a failed network step (the token request or Verify, which
 // may fetch the JWKS). It logs under category, under failTimeout when err is
-// a timeout or ctx's deadline passed, or at debug under failCanceled when
+// a timeout or ctx's deadline passed, or at debug under failCancelled when
 // ctx was cancelled; ctx is consulted because go-oidc does not always wrap
 // the context error. It returns err wrapped with that category. err must
 // not carry the code, the verifier or a token: go-oidc and the HTTP client
@@ -231,7 +231,7 @@ func (p *Provider) fail(ctx context.Context, category string, err error) error {
 	ctxErr := ctx.Err()
 	switch {
 	case errors.Is(err, context.Canceled) || errors.Is(ctxErr, context.Canceled):
-		category = failCanceled
+		category = failCancelled
 	case isTimeout(err) || errors.Is(ctxErr, context.DeadlineExceeded):
 		category = failTimeout
 	}
@@ -248,7 +248,7 @@ func (p *Provider) reject(ctx context.Context, category string, err error) error
 
 func (p *Provider) logFailure(ctx context.Context, category string, attrs ...slog.Attr) {
 	level := slog.LevelWarn
-	if category == failCanceled {
+	if category == failCancelled {
 		level = slog.LevelDebug
 	}
 	attrs = append([]slog.Attr{slog.String("category", category)}, attrs...)

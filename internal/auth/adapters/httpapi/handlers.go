@@ -18,24 +18,22 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/platform/logging"
 )
 
+// GoogleCallbackPath is where Google returns the browser (ADR 0007 §2). The
+// redirect URI the provider is configured with is PUBLIC_URL + this path.
+const GoogleCallbackPath = "/oauth/google/callback"
+
 // Route patterns of this package. The /oauth/google/* patterns carry no
 // method, so any method other than GET (HEAD included) reaches oauthRoute
 // and gets a 405 rather than the router's /oauth/ 404.
 const (
 	startPattern    = "/oauth/google/start"
-	callbackPattern = "/oauth/google/callback"
+	callbackPattern = GoogleCallbackPath
 	resultPattern   = "/oauth/google/result"
 	mePattern       = "GET /api/me"
 	signOutPattern  = "POST /api/auth/signout"
 
 	// signInMessage is the message of the one log line per sign-in outcome.
 	signInMessage = "sign-in"
-
-	// reasonProviderUnavailable is the reason of a start the provider could
-	// not serve; reasonStartFailed of a start that failed for any other
-	// reason (such as crypto/rand or sealing).
-	reasonProviderUnavailable = "provider_unavailable"
-	reasonStartFailed         = "start_failed"
 
 	// maxLoggedError is the most bytes of an error text a sign-in line keeps.
 	maxLoggedError = 256
@@ -234,9 +232,9 @@ func (h *Handlers) logStartFailure(ctx context.Context, err error) {
 	if ctx.Err() != nil {
 		return
 	}
-	level, reason := slog.LevelError, reasonStartFailed
+	level, reason := slog.LevelError, auth.ReasonStartFailed
 	if errors.Is(err, auth.ErrProviderUnavailable) {
-		level, reason = slog.LevelInfo, reasonProviderUnavailable
+		level, reason = slog.LevelInfo, auth.ReasonProviderUnavailable
 	}
 	h.requestLogger(ctx).LogAttrs(ctx, level, signInMessage,
 		slog.String("outcome", "failed"),

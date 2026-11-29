@@ -149,7 +149,7 @@ func TestStartProviderDown(t *testing.T) {
 		t.Fatalf("sign-in log lines = %v, want one", lines)
 	}
 	l := lines[0]
-	if l["outcome"] != "failed" || l["reason"] != "provider_unavailable" || l["level"] != "INFO" {
+	if l["outcome"] != "failed" || l["reason"] != auth.ReasonProviderUnavailable || l["level"] != "INFO" {
 		t.Errorf("sign-in line = %v, want INFO failed provider_unavailable", l)
 	}
 	msg, _ := l["error"].(string)
@@ -475,5 +475,14 @@ func TestHeadRefusedOnSignInRoutes(t *testing.T) {
 	}
 	if e.sessions.count() != 0 {
 		t.Error("HEAD callback stored a session")
+	}
+}
+
+// TestGoogleCallbackPath pins the exported callback path that both the route
+// and the redirect URI the binary gives Google are built from.
+func TestGoogleCallbackPath(t *testing.T) {
+	t.Parallel()
+	if httpapi.GoogleCallbackPath != callbackPath {
+		t.Errorf("GoogleCallbackPath = %q, want %q", httpapi.GoogleCallbackPath, callbackPath)
 	}
 }

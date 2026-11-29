@@ -611,3 +611,42 @@ func TestRunTogetherJoinsBothErrors(t *testing.T) {
 		t.Errorf("runTogether() text = %q, want %q (server first)", got, want)
 	}
 }
+
+// TestRunWarnsWithoutAdmins checks that run warns at start when
+// ADMIN_EMAILS is empty, since no one could then reach an admin-only route,
+// and stays quiet when it lists someone.
+func TestRunWarnsWithoutAdmins(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		admins string
+		want   bool
+	}{
+		{"no admins", "", true},
+		{"one admin", "owner@example.com", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			keepDefaultLogger(t)
+			env := envOf(map[string]string{
+				"PUBLIC_URL":           "https://ops.example.test",
+				"GOOGLE_CLIENT_ID":     "123-abc.apps.googleusercontent.example",
+				"GOOGLE_CLIENT_SECRET": "example-client-secret-value",
+				"ALLOWED_EMAILS":       "owner@example.com",
+				"ADMIN_EMAILS":         tt.admins,
+				"LISTEN_ADDR":          freeAddr(t),
+				"DATA_DIR":             t.TempDir(),
+			})
+
+			code, stdout, stderr := serveUntilHealthy(t, env)
+			if code != 0 {
+				t.Errorf("run() = %d, want 0 (stderr %q)", code, stderr.String())
+			}
+			l, ok := findLine(jsonLines(t, stdout), "no admins configured")
+			if ok != tt.want {
+				t.Fatalf("%q line present = %v, want %v; stdout %q", "no admins configured", ok, tt.want, stdout.String())
+			}
+			if ok && l["level"] != "WARN" {
+				t.Errorf("no admins configured level = %v, want WARN", l["level"])
+			}
+		})
+	}
+}

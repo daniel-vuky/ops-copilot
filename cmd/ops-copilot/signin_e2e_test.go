@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/daniel-vuky/ops-copilot/internal/auth"
+	"github.com/daniel-vuky/ops-copilot/internal/auth/adapters/httpapi"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/clock"
@@ -219,9 +220,16 @@ func checkCookieAttrs(t *testing.T, c *http.Cookie) {
 	}
 }
 
+// signInTrace is what a sign-in sent that must never reach the log.
+type signInTrace struct {
+	state string // the state sent to the provider
+	login string // the login cookie set by start
+}
+
 // signIn runs start and callback for returnTo and returns the callback's
-// response. The browser keeps whatever cookies they set.
-func (b *browser) signIn(returnTo string) *http.Response {
+// response and the state and login cookie it used. The browser keeps
+// whatever cookies they set.
+func (b *browser) signIn(returnTo string) (*http.Response, signInTrace) {
 	b.t.Helper()
 	res, _ := b.do(http.MethodGet, "/oauth/google/start?"+url.Values{"return_to": {returnTo}}.Encode(), nil)
 	if res.StatusCode != http.StatusFound {
@@ -234,8 +242,12 @@ func (b *browser) signIn(returnTo string) *http.Response {
 	if b.cookies[loginCookie] == "" {
 		b.t.Fatal("start: no login cookie set")
 	}
-	state := loc.Query().Get("state")
-	res, _ = b.do(http.MethodGet, "/oauth/google/callback?"+url.Values{
+	tr := signInTrace{state: loc.Query().Get("state"), login: b.cookies[loginCookie]}
+	if tr.state == "" {
+		b.t.Fatal("start: no state sent to the provider")
+	}
+	state := tr.state
+	res, _ = b.do(http.MethodGet, httpapi.GoogleCallbackPath+"?"+url.Values{
 		"state": {state},
 		"code":  {"code-" + state},
 	}.Encode(), nil)
@@ -245,7 +257,42 @@ func (b *browser) signIn(returnTo string) *http.Response {
 	if got := res.Header.Get("Cache-Control"); got != "no-store" {
 		b.t.Errorf("callback: Cache-Control %q, want no-store", got)
 	}
-	return res
+	return res, tr
+}
+
+// signInLogLine returns the one "sign-in" log line in out, failing unless
+// there is exactly one.
+func signInLogLine(t *testing.T, out string) map[string]any {
+	t.Helper()
+	var found []map[string]any
+	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line %q is not JSON: %v", line, err)
+		}
+		if rec["msg"] == "sign-in" {
+			found = append(found, rec)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("sign-in log lines = %v, want exactly one; log %s", found, out)
+	}
+	return found[0]
+}
+
+// assertLogOmits fails if the log out holds any of secrets (compared
+// case-insensitively), naming each by its label.
+func assertLogOmits(t *testing.T, out string, secrets map[string]string) {
+	t.Helper()
+	lower := strings.ToLower(out)
+	for label, v := range secrets {
+		if v == "" {
+			t.Fatalf("assertLogOmits: empty %s", label)
+		}
+		if strings.Contains(lower, strings.ToLower(v)) {
+			t.Errorf("the log holds the %s: %s", label, out)
+		}
+	}
 }
 
 // meBody is the JSON of GET /api/me.
@@ -313,8 +360,15 @@ func TestSignInEndToEnd(t *testing.T) {
 	}
 
 	b.wantUnauthenticated("before sign-in")
+	// The guard runs before routing: an unknown /api path is 401, not 404,
+	// so it does not reveal which routes exist.
+	if res, body := b.do(http.MethodGet, "/api/does-not-exist", nil); res.StatusCode != http.StatusUnauthorized ||
+		errorCode(t, body) != "unauthenticated" {
+		t.Errorf("GET /api/does-not-exist before sign-in: status %d, body %s; want 401 unauthenticated",
+			res.StatusCode, body)
+	}
 
-	res := b.signIn("/alerts?x=1")
+	res, tr := b.signIn("/alerts?x=1")
 	if got := res.Header.Get("Location"); got != "/alerts?x=1" {
 		t.Errorf("callback: Location %q, want the return target %q", got, "/alerts?x=1")
 	}
@@ -353,9 +407,18 @@ func TestSignInEndToEnd(t *testing.T) {
 	b.wantUnauthenticated("old session cookie after sign-out")
 
 	b.srv.Close() // waits for every handler, so the log is complete
-	if out := logs.String(); strings.Contains(strings.ToLower(out), e2eAdmin) || strings.Contains(out, session) {
-		t.Errorf("the log holds the email or the session id: %s", out)
+	out := logs.String()
+	if l := signInLogLine(t, out); l["outcome"] != "ok" {
+		t.Errorf("sign-in log line = %v, want outcome ok", l)
 	}
+	assertLogOmits(t, out, map[string]string{
+		"email":        e2eAdmin,
+		"display name": "Owner Example",
+		"session id":   session,
+		"state":        tr.state,
+		"login cookie": tr.login,
+		"csrf token":   m.CSRFToken,
+	})
 }
 
 func TestSignInEndToEndRefused(t *testing.T) {
@@ -363,7 +426,7 @@ func TestSignInEndToEndRefused(t *testing.T) {
 	idp.signInAs(auth.Identity{Email: e2eStranger, EmailVerified: true, Name: "Stranger"})
 	b, logs := startE2E(t, e2eConfig(), openE2EDB(t), idp)
 
-	res := b.signIn("/alerts")
+	res, tr := b.signIn("/alerts")
 	if got := res.Header.Get("Location"); got != "/alerts" {
 		t.Errorf("callback: Location %q, want %q", got, "/alerts")
 	}
@@ -394,9 +457,16 @@ func TestSignInEndToEndRefused(t *testing.T) {
 	b.wantUnauthenticated("after a refused sign-in")
 
 	b.srv.Close()
-	if out := logs.String(); strings.Contains(out, e2eStranger) {
-		t.Errorf("the log holds the refused email: %s", out)
+	out := logs.String()
+	if l := signInLogLine(t, out); l["outcome"] != "refused" {
+		t.Errorf("sign-in log line = %v, want outcome refused", l)
 	}
+	assertLogOmits(t, out, map[string]string{
+		"refused email": e2eStranger,
+		"display name":  "Stranger",
+		"state":         tr.state,
+		"login cookie":  tr.login,
+	})
 }
 
 func TestSignInEndToEndRemovedEmail(t *testing.T) {

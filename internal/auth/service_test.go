@@ -986,3 +986,28 @@ func assertToken(t *testing.T, v string) {
 		t.Errorf("%q is not a 43-character token", v)
 	}
 }
+
+// TestReasonSpellings pins the reason codes that reach the log: one
+// spelling each, British "cancelled" included.
+func TestReasonSpellings(t *testing.T) {
+	t.Parallel()
+	for got, want := range map[string]string{
+		auth.ReasonLoginCookieInvalid:  "login_cookie_invalid",
+		auth.ReasonLoginReused:         "login_reused",
+		auth.ReasonStateMismatch:       "state_mismatch",
+		auth.ReasonProviderError:       "provider_error",
+		auth.ReasonExchangeFailed:      "exchange_failed",
+		auth.ReasonEmailNotVerified:    "email_not_verified",
+		auth.ReasonNotAllowed:          "not_allowed",
+		auth.ReasonStoreError:          "store_error",
+		auth.ReasonBusy:                "busy",
+		auth.ReasonRateLimited:         "rate_limited",
+		auth.ReasonCancelled:           "cancelled",
+		auth.ReasonProviderUnavailable: "provider_unavailable",
+		auth.ReasonStartFailed:         "start_failed",
+	} {
+		if got != want {
+			t.Errorf("reason %q, want %q", got, want)
+		}
+	}
+}
