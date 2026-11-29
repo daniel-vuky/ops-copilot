@@ -31,8 +31,10 @@ func RootTarget() ReturnTarget {
 //
 //   - no scheme, host or user info, and a path that starts with "/";
 //   - no "//" in the path or query, and no "\" anywhere;
-//   - no escaped slash or backslash (%2F, %5C, any case) in the path;
+//   - no escaped slash or backslash (%2F, %5C, any case) in the path as
+//     sent, before the query and fragment;
 //   - no "." or ".." segment, plain or percent-encoded;
+//   - no control character (below 0x20, or 0x7F) in the decoded path;
 //   - no bad percent-encoding;
 //   - a path, decoded and compared case-insensitively, that is not and is
 //     not under /api, /oauth, /.well-known, /hooks, /mcp or /healthz.
@@ -40,7 +42,7 @@ func RootTarget() ReturnTarget {
 // The fragment is dropped and the result is rebuilt from the escaped path
 // and the query. Anything else becomes "/".
 func SPAReturnTarget(raw string) ReturnTarget {
-	if !validTargetText(raw) {
+	if !validTargetText(raw) || escapedSeparator(raw) {
 		return RootTarget()
 	}
 	u, err := url.Parse(raw)
@@ -52,11 +54,11 @@ func SPAReturnTarget(raw string) ReturnTarget {
 		strings.Contains(u.RawQuery, "//") {
 		return RootTarget()
 	}
-	lower := strings.ToLower(escaped)
-	if strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
+	if hasControl(u.Path) {
 		return RootTarget()
 	}
-	// Without %2F, the decoded segments match the escaped ones one to one.
+	// The path as sent has no %2F, so every "/" in the decoded path was a
+	// "/" in the raw text, and each decoded segment is one raw segment.
 	for seg := range strings.SplitSeq(u.Path, "/") {
 		if seg == "." || seg == ".." {
 			return RootTarget()
@@ -96,6 +98,27 @@ func validTargetText(raw string) bool {
 		}
 	}
 	return true
+}
+
+// escapedSeparator reports whether the path of raw, as sent (before any "?"
+// or "#"), holds %2F or %5C in any case. It reads the raw text because
+// EscapedPath re-encodes the decoded path when the raw one holds a byte Go
+// escapes (such as `"` or "|"), which would turn "%2F" back into "/".
+func escapedSeparator(raw string) bool {
+	path, _, _ := strings.Cut(raw, "#")
+	path, _, _ = strings.Cut(path, "?")
+	path = asciiLower(path)
+	return strings.Contains(path, "%2f") || strings.Contains(path, "%5c")
+}
+
+// hasControl reports whether s holds a byte below 0x20 or the byte 0x7F.
+func hasControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // reservedPath reports whether the decoded path p is, or is under, a

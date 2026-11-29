@@ -323,11 +323,11 @@ func printableNoSpace(s string) bool {
 
 // parseAllowlist parses ALLOWED_EMAILS, ALLOWED_DOMAINS and ADMIN_EMAILS and
 // returns their errors in that order. Emails follow auth.NormalizeEmail and
-// domains auth.NormalizeDomain, the one grammar of ADR 0007 §1. At least one of the two allow lists
-// must be non-empty, and every admin must be in ALLOWED_EMAILS (ADR 0002 §1).
-// Each check runs only when the lists it reads parsed cleanly, so one typo is
-// reported once; with both allow lists empty, only that is reported, not the
-// admins outside them.
+// domains auth.NormalizeDomain, the one grammar of ADR 0007 §1. At least one
+// of the two allow lists must be non-empty, and every admin must be in
+// ALLOWED_EMAILS (ADR 0002 §1). Each check runs only when the lists it reads
+// parsed cleanly, so one typo is reported once; with both allow lists empty,
+// only that is reported, not the admins outside them.
 func parseAllowlist(rawEmails, rawDomains, rawAdmins string) (emails, domains, admins []string, errs []error) {
 	emails, emailsOK := parseList(rawEmails, auth.NormalizeEmail)
 	domains, domainsOK := parseList(rawDomains, auth.NormalizeDomain)

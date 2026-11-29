@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -109,7 +110,12 @@ func (s *LoginSealer) Seal(p LoginPayload) (string, error) {
 	if p.Exp.IsZero() {
 		return "", errors.New("auth: seal login: no expiry")
 	}
-	plain, err := json.Marshal(sealedPayload{
+	// json.Marshal would write "&", "<" and ">" as six-byte \u escapes, so a
+	// target of them could triple in size; the encoder keeps them as is.
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	err := enc.Encode(sealedPayload{
 		V:        sealVersion,
 		Kind:     p.Kind,
 		State:    p.State,
@@ -122,7 +128,8 @@ func (s *LoginSealer) Seal(p LoginPayload) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("auth: seal login: %w", err)
 	}
-	return s.sealBytes(plain)
+	// Encode ends the value with a newline; it is not part of the JSON.
+	return s.sealBytes(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))
 }
 
 // sealBytes seals plain as Seal does, with no check of its content.
@@ -133,7 +140,8 @@ func (s *LoginSealer) sealBytes(plain []byte) (string, error) {
 	}
 	// The AEAD from NewGCMWithRandomNonce draws a fresh random nonce for every
 	// Seal and requires a nil nonce argument.
-	sealed := s.aead.Seal(nil, nil, plain, sealAAD) //nolint:gosec // G407: the nonce is random per seal, see above.
+	// #nosec G407 -- the nonce is random per seal, as said above.
+	sealed := s.aead.Seal(nil, nil, plain, sealAAD)
 	return base64.RawURLEncoding.EncodeToString(sealed), nil
 }
 

@@ -117,12 +117,12 @@ func TestLoginSealerOpenRefuses(t *testing.T) {
 		{"long expired", v, sealNow.Add(time.Hour)},
 	}
 	for _, tt := range tests {
-		if got, err := s.Open(tt.in, tt.now); err == nil {
-			t.Errorf("%s: Open = %+v, nil; want an error", tt.name, got)
+		if got, err := s.Open(tt.in, tt.now); !errors.Is(err, auth.ErrSealInvalid) {
+			t.Errorf("%s: Open = %+v, %v; want ErrSealInvalid", tt.name, got, err)
 		}
 	}
-	if got, err := other.Open(v, sealNow); err == nil {
-		t.Errorf("Open with another sealer's key = %+v, nil; want an error", got)
+	if got, err := other.Open(v, sealNow); !errors.Is(err, auth.ErrSealInvalid) {
+		t.Errorf("Open with another sealer's key = %+v, %v; want ErrSealInvalid", got, err)
 	}
 	if _, err := s.Open(v, sealNow.Add(10*time.Minute-time.Millisecond)); err != nil {
 		t.Errorf("Open 1 ms before expiry: %v, want success", err)
@@ -167,5 +167,35 @@ func TestLoginSealerLargestTarget(t *testing.T) {
 	}
 	if len(v) > auth.MaxSealedLen {
 		t.Errorf("sealed length = %d, want at most %d", len(v), auth.MaxSealedLen)
+	}
+}
+
+// TestLoginSealerDoesNotEscapeHTML checks that "&", "<" and ">" are sealed as
+// themselves: escaped as \u0026 they would take six bytes each, and a
+// 2,048-byte target full of them would not fit.
+func TestLoginSealerDoesNotEscapeHTML(t *testing.T) {
+	t.Parallel()
+
+	s := newSealer(t)
+	p := pendingPayload()
+	p.ReturnTo = "/" + strings.Repeat("&", 2047)
+	v, err := s.Seal(p)
+	if err != nil {
+		t.Fatalf("Seal(2,048-byte target of &): %v", err)
+	}
+	got, err := s.Open(v, sealNow)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if got.ReturnTo != p.ReturnTo {
+		t.Errorf("ReturnTo did not round-trip")
+	}
+
+	p.ReturnTo = "/a?x=<b>&y"
+	if v, err = s.Seal(p); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = s.Open(v, sealNow); err != nil || got.ReturnTo != p.ReturnTo {
+		t.Errorf("Open = %q, %v; want %q", got.ReturnTo, err, p.ReturnTo)
 	}
 }

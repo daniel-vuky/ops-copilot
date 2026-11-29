@@ -45,6 +45,12 @@ func TestSPAReturnTarget(t *testing.T) {
 		{"escaped slash lower case", "/a%2fb", "/"},
 		{"escaped backslash", "/%5C", "/"},
 		{"escaped backslash lower case", "/%5cevil", "/"},
+		{"escaped slash after a quote", "/a\"%2fb", "/"},
+		{"escaped slash after a quote before api", "/\"%2Fapi/x", "/"},
+		{"escaped slash after a pipe", "/a|%2fb", "/"},
+		{"escaped backslash after a caret", "/a^%5cb", "/"},
+		{"escaped slash in query kept", "/a?next=%2Fb", "/a?next=%2Fb"},
+		{"escaped slash in fragment dropped", "/a#%2Fb", "/a"},
 
 		// Refused: dot segments, plain or encoded.
 		{"dot-dot", "/x/../oauth/y", "/"},
@@ -65,6 +71,11 @@ func TestSPAReturnTarget(t *testing.T) {
 		{"space", "/a b", "/"},
 		{"non-ASCII", "/caf\u00e9", "/"},
 		{"control in fragment", "/a#\x00", "/"},
+		{"encoded NUL", "/a%00b", "/"},
+		{"encoded CR LF", "/a%0d%0aSet-Cookie:x", "/"},
+		{"encoded tab", "/a%09b", "/"},
+		{"encoded DEL", "/a%7fb", "/"},
+		{"encoded non-ASCII kept", "/caf%C3%A9", "/caf%C3%A9"},
 
 		// Refused: bad escapes.
 		{"bad escape", "/a%zz", "/"},

@@ -6,5 +6,6 @@
 //
 // It is a domain package: it imports the standard library and non-adapter
 // packages of this module only (ADR 0001 §1). Google, SQLite and HTTP live in
-// internal/auth/adapters.
+// internal/auth/adapters. It must never import internal/platform/config,
+// which imports it for the email grammar.
 package auth
