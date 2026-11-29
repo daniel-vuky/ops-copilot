@@ -164,6 +164,8 @@ Include the final review's four sections in the PR body.
 | `make test` | Frontend tests (Vitest), then Go tests |
 | `make build` | Vite build into `web/dist/app`, then the static binary into `bin/ops-copilot`, then checks the embedded UI |
 | `make check` | `lint`, `test`, `build` in that order; stops at the first failure |
+| `make images` | Build the `ops-copilot` and `ops-copilot-cli` images from `build/image/Dockerfile`, tagged `local` (`VERSION`, `IMAGE_TAG`) |
+| `make smoke-images` | Start each image built by `make images` and check it through Docker only; run `make images smoke-images` together so `VERSION` matches |
 | `make shell` | Interactive bash in the toolchain |
 | `make clean` | Remove `bin` and the build output under `web/dist` |
 
