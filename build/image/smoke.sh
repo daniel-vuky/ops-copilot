@@ -92,15 +92,14 @@ docker run -d --pull=never --name "$name" \
 #    exits.
 deadline=$(($(date +%s) + 60))
 while :; do
-	# curl prints only the body on success, so stderr can share the capture;
-	# the last answer or error is shown if the wait runs out.
-	last=$(probe /healthz 2>&1) && [ "$last" = ok ] && break
+	# Compare stdout only; a timeout probes once more to show the error.
+	if body=$(probe /healthz 2>/dev/null) && [ "$body" = ok ]; then break; fi
 	running=$(docker container inspect -f '{{.State.Running}}' "$name" 2>/dev/null || echo false)
 	if [ "$running" != true ]; then
 		fail "the container stopped before /healthz answered ok"
 	fi
 	if [ "$(date +%s)" -ge "$deadline" ]; then
-		fail "/healthz did not answer ok within 60 s; last probe: $last"
+		fail "/healthz did not answer ok within 60 s; last probe: $(probe /healthz 2>&1 || true)"
 	fi
 	sleep 2
 done
