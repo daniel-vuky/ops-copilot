@@ -194,6 +194,8 @@ func (db *DB) prepareFiles() error {
 		return fmt.Errorf("store: stat data dir: %w", err)
 	}
 	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+		// build/image/smoke.sh fails an image whose logs contain this
+		// message; keep the two in step.
 		db.logger.Warn("data dir is accessible by group or others",
 			"path", db.dir, "mode", fmt.Sprintf("%04o", perm))
 	}

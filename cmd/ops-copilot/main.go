@@ -129,6 +129,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 
 	ui := web.App()
 	if ui == nil {
+		// build/image/smoke.sh fails an image whose logs contain this
+		// message; keep the two in step.
 		logger.LogAttrs(ctx, slog.LevelWarn, "web UI not embedded; serving the placeholder page")
 	}
 	ready := &httpserver.Readiness{}

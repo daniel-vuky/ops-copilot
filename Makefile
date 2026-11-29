@@ -49,7 +49,7 @@ IMAGE_TAG ?= local
 VERSION ?= $(shell git rev-parse HEAD)$(if $(shell git status --porcelain),-dirty)
 CLAUDE_VERSION ?= $(shell sed -n 's|.*"@anthropic-ai/claude-code": *"\([^"]*\)".*|\1|p' build/image/claude-cli/package.json)
 
-.PHONY: help toolchain .toolchain-ready shell check lint test build web-deps lint-web test-web build-web lint-go test-go build-go verify-ui clean images print-image print-run
+.PHONY: help toolchain .toolchain-ready shell check lint test build web-deps lint-web test-web build-web lint-go test-go build-go verify-ui clean images smoke-images print-image print-run
 
 help: ## Show this help
 	@echo 'Usage: make <target>'
@@ -151,6 +151,15 @@ images: .toolchain-ready ## Build the ops-copilot and ops-copilot-cli images (VE
 	@test -n "$(VERSION)" || { echo 'images: VERSION is empty (not a git checkout?)' >&2; exit 1; }
 	docker build --provenance=false -f $(IMAGE_DOCKERFILE) --build-arg TOOLCHAIN_IMAGE=$(TOOLCHAIN_IMAGE) --build-arg VERSION=$(VERSION) --target ops-copilot -t $(IMAGE_NAME):$(IMAGE_TAG) .
 	docker build --provenance=false -f $(IMAGE_DOCKERFILE) --build-arg TOOLCHAIN_IMAGE=$(TOOLCHAIN_IMAGE) --build-arg VERSION=$(VERSION) --target ops-copilot-cli -t $(CLI_IMAGE_NAME):$(IMAGE_TAG) .
+
+# Starts each image built by `images` and checks it through Docker only (no
+# host HTTP client): see build/image/smoke.sh. The default VERSION matches
+# only images built from the same commit and dirty state, so run
+# `make images smoke-images` together or pass the same VERSION to both.
+smoke-images: .toolchain-ready ## Smoke-test the images built by `make images` (VERSION, IMAGE_TAG)
+	@test -n "$(CLAUDE_VERSION)" || { echo 'smoke-images: CLAUDE_VERSION is empty (read from build/image/claude-cli/package.json)' >&2; exit 1; }
+	IMAGE='$(IMAGE_NAME):$(IMAGE_TAG)' KIND=app VERSION='$(VERSION)' TOOLCHAIN_IMAGE='$(TOOLCHAIN_IMAGE)' sh build/image/smoke.sh
+	IMAGE='$(CLI_IMAGE_NAME):$(IMAGE_TAG)' KIND=cli VERSION='$(VERSION)' TOOLCHAIN_IMAGE='$(TOOLCHAIN_IMAGE)' CLAUDE_VERSION='$(CLAUDE_VERSION)' sh build/image/smoke.sh
 
 # Keeps the tracked web/dist/.gitkeep, so go:embed still has a file to match.
 # The test lets clean succeed when web/dist is absent.
