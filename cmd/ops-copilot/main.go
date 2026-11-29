@@ -11,12 +11,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
+	"github.com/daniel-vuky/ops-copilot/internal/auth"
+	"github.com/daniel-vuky/ops-copilot/internal/auth/adapters/google"
+	"github.com/daniel-vuky/ops-copilot/internal/auth/adapters/httpapi"
+	authsqlite "github.com/daniel-vuky/ops-copilot/internal/auth/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/clock"
@@ -39,6 +46,12 @@ const (
 
 // usage is printed to stderr for an unknown command line.
 const usage = "usage: ops-copilot [version]"
+
+// googleTimeout bounds every request the binary makes to Google.
+const googleTimeout = 10 * time.Second
+
+// googleCallbackPath is where Google returns the browser (ADR 0007 §2).
+const googleCallbackPath = "/oauth/google/callback"
 
 // versionString returns the program name followed by its version.
 func versionString() string {
@@ -110,6 +123,33 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return exitError
 	}
 
+	ui := web.App()
+	if ui == nil {
+		logger.LogAttrs(ctx, slog.LevelWarn, "web UI not embedded; serving the placeholder page")
+	}
+	ready := &httpserver.Readiness{}
+	handler, err := newHTTPHandler(httpDeps{
+		Config: cfg,
+		DB:     db,
+		Clock:  clock.System{},
+		Logger: logger,
+		Ready:  ready,
+		Provider: google.New(google.Config{
+			Issuer:       google.GoogleIssuer,
+			ClientID:     cfg.GoogleClientID,
+			ClientSecret: cfg.GoogleClientSecret,
+			RedirectURL:  cfg.PublicURL + googleCallbackPath,
+			HTTPClient:   newGoogleClient(),
+			Clock:        clock.System{},
+			Logger:       logger,
+		}),
+		UI: ui,
+	})
+	if err != nil {
+		logger.LogAttrs(ctx, slog.LevelError, "http handler setup failed", slog.Any("error", err))
+		return exitError
+	}
+
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", cfg.ListenAddr)
 	if err != nil {
@@ -119,13 +159,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	}
 	logger.LogAttrs(ctx, slog.LevelInfo, "listening", slog.String("addr", ln.Addr().String()))
 
-	ui := web.App()
-	if ui == nil {
-		logger.LogAttrs(ctx, slog.LevelWarn, "web UI not embedded; serving the placeholder page")
-	}
-	ready := &httpserver.Readiness{}
-	router := httpserver.NewRouter(logger, ready, httpserver.SPAHandler(ui), nil)
-	srv := httpserver.NewServer(router, ready, logger)
+	srv := httpserver.NewServer(handler, ready, logger)
 	serve := func(ctx context.Context) error { return srv.Run(ctx, ln) }
 	if err := runTogether(ctx, serve, sched.Run); err != nil {
 		logger.LogAttrs(ctx, slog.LevelError, "stopped", slog.Any("error", err))
@@ -133,6 +167,65 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	}
 	logger.LogAttrs(ctx, slog.LevelInfo, "stopped")
 	return exitOK
+}
+
+// httpDeps are what newHTTPHandler builds the public port's handler from.
+type httpDeps struct {
+	// Config gives the allowlist, the admins and TRUSTED_IP_HEADER.
+	Config config.Config
+	// DB holds the sessions and runs their write transactions.
+	DB *sqlite.DB
+	// Clock gives "now" to sign-in, sessions and the callback limiter.
+	Clock clock.Clock
+	// Logger is the base logger of the router and the sign-in lines.
+	Logger *slog.Logger
+	// Ready drives /healthz.
+	Ready *httpserver.Readiness
+	// Provider is the identity provider people sign in with: Google in
+	// the binary, a fake in tests.
+	Provider auth.IdentityProvider
+	// UI is the embedded SPA build; nil serves the placeholder page.
+	UI fs.FS
+}
+
+// newHTTPHandler returns the handler of the public port: the router with
+// the SPA, /healthz, the /oauth/google/* sign-in routes, and all of /api
+// behind the single guard (ADR 0007 §6). Sessions live in d.DB; the login
+// cookie is sealed with a key made here, so one handler is built per
+// process (ADR 0007 §3). It fails only when that key cannot be made.
+func newHTTPHandler(d httpDeps) (http.Handler, error) {
+	sealer, err := auth.NewLoginSealer()
+	if err != nil {
+		return nil, fmt.Errorf("login sealer: %w", err)
+	}
+	svc := auth.NewService(auth.ServiceDeps{
+		Sessions:  authsqlite.NewSessionStore(d.DB),
+		Provider:  d.Provider,
+		Tx:        d.DB,
+		Clock:     d.Clock,
+		Allowlist: auth.NewAllowlist(d.Config.AllowedEmails, d.Config.AllowedDomains, d.Config.AdminEmails),
+		Sealer:    sealer,
+	})
+	signIn := httpapi.New(svc, httpapi.Options{
+		TrustedIPHeader: d.Config.TrustedIPHeader,
+		Logger:          d.Logger,
+		Clock:           d.Clock,
+	})
+	router := httpserver.NewRouter(d.Logger, d.Ready, httpserver.SPAHandler(d.UI), signIn.API())
+	signIn.RegisterOAuth(router)
+	return router, nil
+}
+
+// newGoogleClient returns the HTTP client of every request to Google: a
+// 10 s timeout, and no redirect followed, so the token request body is
+// never re-sent to another host.
+func newGoogleClient() *http.Client {
+	return &http.Client{
+		Timeout: googleTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // runTogether runs server and scheduler until ctx ends or either returns.
