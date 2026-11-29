@@ -65,11 +65,18 @@ WORKDIR /opt/claude-cli
 COPY build/image/claude-cli/package.json build/image/claude-cli/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 RUN --network=none cd node_modules/@anthropic-ai/claude-code && node install.cjs
+# Timestamps differ on every cold install; zeroing them (symlinks included)
+# keeps every file of the CLI layer the same across builds of the same
+# lockfile. Only the /opt entry the final COPY touches still carries the
+# build time.
+RUN --network=none find /opt/claude-cli -exec touch -h -d @0 {} +
 
 # debian:trixie-slim lacks libatomic, which Node links on some architectures
 # (arm64, not amd64). Stage it only where ldd lists it; cp -L copies the file,
 # not the symlink. /out/lib always exists so the COPY in ops-copilot-cli works.
-RUN set -eu; \
+# Both binaries are dynamic: if one ever is not, ldd fails here and stops the
+# build on purpose, so that a change of linking is looked at (no `|| true`).
+RUN --network=none set -eu; \
     mkdir -p /out/lib; \
     for bin in /usr/local/node/bin/node /opt/claude-cli/node_modules/@anthropic-ai/claude-code/bin/claude.exe; do \
       lib="$(ldd "$bin" | awk '$1 == "libatomic.so.1" { print $3 }')"; \
@@ -104,7 +111,9 @@ COPY --from=build /out/ops-copilot /ops-copilot
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS ops-copilot-cli
 
 # Stable layers first: they change only with the toolchain or the CLI pin.
-# trixie-slim has no /etc/ssl, and the CLI talks HTTPS.
+# trixie-slim has no /etc/ssl. Both the Go binary (Google sign-in now; OSV,
+# New Relic, SMTP and Google Chat later) and the CLI talk HTTPS, and Go's
+# crypto/x509 reads this path.
 COPY --from=cli-deps /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 # Only the node binary: no npm or npx, so nothing in the image installs code.
 COPY --from=cli-deps /usr/local/node/bin/node /usr/local/bin/node

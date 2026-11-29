@@ -148,6 +148,7 @@ verify-ui: .toolchain-ready ## Check that the Go build embeds the built UI
 #   not in the ops-copilot-cache volume the other targets use;
 #   `docker builder prune` clears them.
 images: .toolchain-ready ## Build the ops-copilot and ops-copilot-cli images (VERSION, IMAGE_TAG)
+	@test -n "$(VERSION)" || { echo 'images: VERSION is empty (not a git checkout?)' >&2; exit 1; }
 	docker build --provenance=false -f $(IMAGE_DOCKERFILE) --build-arg TOOLCHAIN_IMAGE=$(TOOLCHAIN_IMAGE) --build-arg VERSION=$(VERSION) --target ops-copilot -t $(IMAGE_NAME):$(IMAGE_TAG) .
 	docker build --provenance=false -f $(IMAGE_DOCKERFILE) --build-arg TOOLCHAIN_IMAGE=$(TOOLCHAIN_IMAGE) --build-arg VERSION=$(VERSION) --target ops-copilot-cli -t $(CLI_IMAGE_NAME):$(IMAGE_TAG) .
 
