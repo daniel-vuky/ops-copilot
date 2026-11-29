@@ -13,13 +13,14 @@ import (
 // Route patterns owned by the router.
 const (
 	healthzPattern = "GET /healthz"
+	apiPattern     = "/api/"
 	uiPattern      = "/"
 )
 
 // machinePrefixes are the fallback patterns of the machine-facing routes. Any
 // path they match and no more specific handler serves gets a JSON 404.
 // "/mcp" is exact, so "/mcp/x" belongs to the UI.
-var machinePrefixes = []string{"/api/", "/mcp", "/oauth/", "/.well-known/", "/hooks/"}
+var machinePrefixes = []string{apiPattern, "/mcp", "/oauth/", "/.well-known/", "/hooks/"}
 
 // Router is the http.Handler of the public port. It wraps an http.ServeMux in
 // the middleware chain: request id, security headers, access log, recover,
@@ -32,9 +33,11 @@ type Router struct {
 // NewRouter builds the route table. logger is the base logger (nil means
 // slog.Default()); ready drives /healthz (nil means never ready); ui serves
 // every path no other route claims (nil means SPAHandler(nil), the built-in
-// placeholder page).
+// placeholder page); api serves every path under /api/ (nil means the JSON 404
+// of the other machine-facing routes). The caller wraps api in the single
+// /api guard (ADR 0007 §6); the router adds only the common middleware.
 // The UI handler only answers GET and HEAD.
-func NewRouter(logger *slog.Logger, ready *Readiness, ui http.Handler) *Router {
+func NewRouter(logger *slog.Logger, ready *Readiness, ui, api http.Handler) *Router {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -48,6 +51,10 @@ func NewRouter(logger *slog.Logger, ready *Readiness, ui http.Handler) *Router {
 	mux := http.NewServeMux()
 	mux.Handle(healthzPattern, healthHandler(ready))
 	for _, p := range machinePrefixes {
+		if p == apiPattern && api != nil {
+			mux.Handle(p, api)
+			continue
+		}
 		mux.Handle(p, http.HandlerFunc(notFound))
 	}
 	// "/" stays method-less: "GET /" would conflict with "/api/" and the other
@@ -75,7 +82,7 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 // notFound answers a machine-facing path that has no handler.
 func notFound(w http.ResponseWriter, _ *http.Request) {
-	writeJSONError(w, http.StatusNotFound, "not_found", "not found")
+	WriteJSONError(w, http.StatusNotFound, "not_found", "not found")
 }
 
 // isMachinePath reports whether the cleaned path p belongs to a machine-facing
@@ -100,8 +107,9 @@ type errorDetail struct {
 	Message string `json:"message"`
 }
 
-// writeJSONError writes status with a JSON error body.
-func writeJSONError(w http.ResponseWriter, status int, code, message string) {
+// WriteJSONError writes status with the JSON error envelope
+// {"error":{"code":..,"message":..}} and drops any Content-Length set before.
+func WriteJSONError(w http.ResponseWriter, status int, code, message string) {
 	body, err := json.Marshal(errorBody{Error: errorDetail{Code: code, Message: message}})
 	if err != nil {
 		// Marshalling two strings cannot fail; keep a valid body regardless.

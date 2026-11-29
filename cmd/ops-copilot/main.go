@@ -124,7 +124,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		logger.LogAttrs(ctx, slog.LevelWarn, "web UI not embedded; serving the placeholder page")
 	}
 	ready := &httpserver.Readiness{}
-	router := httpserver.NewRouter(logger, ready, httpserver.SPAHandler(ui))
+	router := httpserver.NewRouter(logger, ready, httpserver.SPAHandler(ui), nil)
 	srv := httpserver.NewServer(router, ready, logger)
 	serve := func(ctx context.Context) error { return srv.Run(ctx, ln) }
 	if err := runTogether(ctx, serve, sched.Run); err != nil {

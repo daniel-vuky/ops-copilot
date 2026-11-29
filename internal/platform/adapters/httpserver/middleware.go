@@ -178,7 +178,7 @@ func recoverPanic(next http.Handler) http.Handler {
 			}
 			h.Set("Cache-Control", "no-store")
 			if isMachinePath(cleanPath(r.URL.Path)) {
-				writeJSONError(w, http.StatusInternalServerError, "internal", "internal error")
+				WriteJSONError(w, http.StatusInternalServerError, "internal", "internal error")
 				return
 			}
 			http.Error(w, "internal error", http.StatusInternalServerError)
