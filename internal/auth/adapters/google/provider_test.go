@@ -1,6 +1,7 @@
 package google
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -8,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,7 +33,11 @@ const (
 	testRedirect = "https://ops.example.com/oauth/google/callback"
 	testVerifier = "verifier-0123456789abcdefghijklmnopqrstuvwxyzABC"
 	testNonce    = "nonce-value"
-	testCode     = "auth-code"
+	testCode     = "auth-code-4f9a7c"
+	testSecret   = "client-secret-for-tests"
+	// bodyDetail is in the token endpoint's error body and must never be
+	// logged or returned.
+	bodyDetail = "body-detail-text"
 )
 
 // fakeClock is a clock.Clock that tests move by hand.
@@ -71,9 +77,14 @@ type fakeOIDC struct {
 	gate        chan struct{} // when set, discovery waits for it to close
 	claims      map[string]any
 	tokenForm   url.Values
+	tokenAuthz  string
+	tokenCalls  int
 	tokenStatus int
+	tokenGate   chan struct{} // when set, the token endpoint waits for it
 	noIDToken   bool
 	signer      *rsa.PrivateKey // signs the ID token; key when nil
+
+	logs bytes.Buffer // the provider's log output
 }
 
 func newFakeOIDC(t *testing.T) *fakeOIDC {
@@ -133,8 +144,10 @@ func (f *fakeOIDC) serveToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.mu.Lock()
+	f.tokenCalls++
 	f.tokenForm = r.PostForm
-	status, noID := f.tokenStatus, f.noIDToken
+	f.tokenAuthz = r.Header.Get("Authorization")
+	status, noID, gate := f.tokenStatus, f.noIDToken, f.tokenGate
 	signer := f.signer
 	claims, err := json.Marshal(f.claims)
 	f.mu.Unlock()
@@ -142,10 +155,17 @@ func (f *fakeOIDC) serveToken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "claims", http.StatusInternalServerError)
 		return
 	}
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-r.Context().Done():
+			return
+		}
+	}
 	if status != 0 {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
-		_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+		_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"` + bodyDetail + `"}`))
 		return
 	}
 	if signer == nil {
@@ -179,10 +199,11 @@ func newTestProvider(f *fakeOIDC, clk *fakeClock) *Provider {
 	return New(Config{
 		Issuer:       f.srv.URL,
 		ClientID:     testClientID,
-		ClientSecret: config.NewSecret("client-secret-for-tests"),
+		ClientSecret: config.NewSecret(testSecret),
 		RedirectURL:  testRedirect,
 		HTTPClient:   f.srv.Client(),
 		Clock:        clk,
+		Logger:       slog.New(slog.NewTextHandler(&f.logs, nil)),
 	})
 }
 
@@ -217,6 +238,26 @@ func TestExchangeGoodToken(t *testing.T) {
 	if got := form.Get("grant_type"); got != "authorization_code" {
 		t.Errorf("grant_type = %q", got)
 	}
+	if form.Get("client_id") != testClientID || form.Get("client_secret") != testSecret {
+		t.Errorf("client credentials not in the form body: %v", form)
+	}
+	if f.tokenAuthz != "" {
+		t.Error("token request carries an Authorization header, want credentials in params")
+	}
+	if logs := f.logs.String(); logs != "" {
+		t.Errorf("successful exchange logged %q", logs)
+	}
+}
+
+// assertClean fails if text carries a secret the adapter must never log
+// or return.
+func assertClean(t *testing.T, what, text string) {
+	t.Helper()
+	for _, bad := range []string{testCode, testVerifier, testSecret, bodyDetail, "eyJ", "access"} {
+		if strings.Contains(text, bad) {
+			t.Errorf("%s contains %q: %s", what, bad, text)
+		}
+	}
 }
 
 func TestExchangeRefusesBadTokens(t *testing.T) {
@@ -225,30 +266,88 @@ func TestExchangeRefusesBadTokens(t *testing.T) {
 		t.Fatalf("GenerateKey: %v", err)
 	}
 	tests := []struct {
-		name   string
-		change func(f *fakeOIDC)
-		nonce  string
+		name     string
+		change   func(f *fakeOIDC)
+		nonce    string
+		category string
 	}{
-		{"wrong audience", func(f *fakeOIDC) { f.claims["aud"] = "someone-else.apps.example.test" }, testNonce},
-		{"wrong nonce", func(*fakeOIDC) {}, "another-nonce"},
-		{"missing nonce", func(f *fakeOIDC) { delete(f.claims, "nonce") }, testNonce},
-		{"empty expected nonce", func(f *fakeOIDC) { f.claims["nonce"] = "" }, ""},
-		{"expired", func(f *fakeOIDC) { f.claims["exp"] = testNow.Add(-time.Minute).Unix() }, testNonce},
-		{"wrong issuer", func(f *fakeOIDC) { f.claims["iss"] = "https://issuer.example.test" }, testNonce},
-		{"bad signature", func(f *fakeOIDC) { f.signer = other }, testNonce},
-		{"no id_token", func(f *fakeOIDC) { f.noIDToken = true }, testNonce},
-		{"no email", func(f *fakeOIDC) { delete(f.claims, "email") }, testNonce},
-		{"token endpoint error", func(f *fakeOIDC) { f.tokenStatus = http.StatusBadRequest }, testNonce},
+		{"wrong audience", func(f *fakeOIDC) { f.claims["aud"] = "someone-else.apps.example.test" }, testNonce, "id_token_invalid"},
+		{"wrong nonce", func(*fakeOIDC) {}, "another-nonce", "nonce_mismatch"},
+		{"missing nonce", func(f *fakeOIDC) { delete(f.claims, "nonce") }, testNonce, "nonce_mismatch"},
+		{"empty expected nonce", func(f *fakeOIDC) { f.claims["nonce"] = "" }, "", "nonce_mismatch"},
+		{"expired", func(f *fakeOIDC) { f.claims["exp"] = testNow.Add(-time.Minute).Unix() }, testNonce, "id_token_invalid"},
+		{"wrong issuer", func(f *fakeOIDC) { f.claims["iss"] = "https://issuer.example.test" }, testNonce, "id_token_invalid"},
+		{"bad signature", func(f *fakeOIDC) { f.signer = other }, testNonce, "id_token_invalid"},
+		{"no id_token", func(f *fakeOIDC) { f.noIDToken = true }, testNonce, "id_token_invalid"},
+		{"no email", func(f *fakeOIDC) { delete(f.claims, "email") }, testNonce, "missing_email"},
+		{"token endpoint error", func(f *fakeOIDC) { f.tokenStatus = http.StatusBadRequest }, testNonce, "token_endpoint"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			f, _, p := setup(t)
 			f.set(tc.change)
-			if id, err := p.Exchange(t.Context(), testCode, testVerifier, tc.nonce); err == nil {
+			id, err := p.Exchange(t.Context(), testCode, testVerifier, tc.nonce)
+			if err == nil {
 				t.Fatalf("Exchange succeeded with %+v, want an error", id)
 			}
+			assertClean(t, "error", err.Error())
+			logs := f.logs.String()
+			if strings.Count(logs, "\n") != 1 || !strings.Contains(logs, `msg="google sign-in exchange failed"`) {
+				t.Errorf("logs = %q, want one exchange-failed line", logs)
+			}
+			if !strings.Contains(logs, "category="+tc.category) {
+				t.Errorf("logs = %q, want category=%s", logs, tc.category)
+			}
+			if !strings.Contains(logs, "level=WARN") {
+				t.Errorf("logs = %q, want level=WARN", logs)
+			}
+			assertClean(t, "log", logs)
 		})
 	}
+}
+
+func TestExchangeTokenEndpointErrorLogsStatusAndCode(t *testing.T) {
+	f, _, p := setup(t)
+	f.set(func(f *fakeOIDC) { f.tokenStatus = http.StatusBadRequest })
+	if _, err := p.Exchange(t.Context(), testCode, testVerifier, testNonce); err == nil {
+		t.Fatal("Exchange succeeded, want an error")
+	}
+	f.mu.Lock()
+	calls := f.tokenCalls
+	f.mu.Unlock()
+	if calls != 1 {
+		t.Errorf("token requests = %d, want 1", calls)
+	}
+	logs := f.logs.String()
+	for _, want := range []string{"category=token_endpoint", "status=400", "oauth_error=invalid_grant"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("logs = %q, want %q", logs, want)
+		}
+	}
+	assertClean(t, "log", logs)
+}
+
+func TestExchangeTimeout(t *testing.T) {
+	f, _, p := setup(t)
+	gate := make(chan struct{})
+	t.Cleanup(func() { close(gate) })
+	// Discover first, so the deadline below hits the token request.
+	if _, err := p.AuthCodeURL(t.Context(), "s", testNonce, testVerifier); err != nil {
+		t.Fatalf("AuthCodeURL: %v", err)
+	}
+	f.set(func(f *fakeOIDC) { f.tokenGate = gate })
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	_, err := p.Exchange(ctx, testCode, testVerifier, testNonce)
+	if err == nil {
+		t.Fatal("Exchange succeeded while the token endpoint hangs")
+	}
+	assertClean(t, "error", err.Error())
+	logs := f.logs.String()
+	if !strings.Contains(logs, "category=timeout") {
+		t.Errorf("logs = %q, want category=timeout", logs)
+	}
+	assertClean(t, "log", logs)
 }
 
 func TestExchangeEmailNotVerifiedIsNotAnError(t *testing.T) {
@@ -363,6 +462,59 @@ func TestConcurrentFirstCallsDiscoverOnce(t *testing.T) {
 	}
 }
 
+func TestExchangeCallerCancelIsNotAWarning(t *testing.T) {
+	f, _, p := setup(t)
+	gate := make(chan struct{})
+	t.Cleanup(func() { close(gate) })
+	if _, err := p.AuthCodeURL(t.Context(), "s", testNonce, testVerifier); err != nil {
+		t.Fatalf("AuthCodeURL: %v", err)
+	}
+	f.set(func(f *fakeOIDC) { f.tokenGate = gate })
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Exchange(ctx, testCode, testVerifier, testNonce)
+		done <- err
+	}()
+	waitFor(t, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.tokenCalls >= 1
+	})
+	cancel()
+	err := <-done
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Exchange: err = %v, want context.Canceled", err)
+	}
+	assertClean(t, "error", err.Error())
+	if logs := f.logs.String(); strings.Contains(logs, "level=WARN") {
+		t.Errorf("a cancelled caller logged a warning: %q", logs)
+	}
+}
+
+func TestExchangeCallerCancelLogsAtDebug(t *testing.T) {
+	f, _, _ := setup(t)
+	var buf bytes.Buffer
+	p := New(Config{
+		Issuer:       f.srv.URL,
+		ClientID:     testClientID,
+		ClientSecret: config.NewSecret(testSecret),
+		RedirectURL:  testRedirect,
+		HTTPClient:   f.srv.Client(),
+		Clock:        &fakeClock{now: testNow},
+		Logger:       slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})),
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := p.fail(ctx, failTokenEndpoint, context.Canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("fail: err = %v, want context.Canceled", err)
+	}
+	logs := buf.String()
+	if !strings.Contains(logs, "level=DEBUG") || !strings.Contains(logs, "category=canceled") {
+		t.Errorf("logs = %q, want one debug line with category=canceled", logs)
+	}
+}
+
 func TestDiscoveryFailureBacksOff(t *testing.T) {
 	f, clk, p := setup(t)
 	f.set(func(f *fakeOIDC) { f.failDisc = true })
@@ -459,8 +611,18 @@ func TestNewDefaults(t *testing.T) {
 	if p.client == nil || p.client.Timeout != 10*time.Second {
 		t.Errorf("default client = %+v, want a 10 s timeout", p.client)
 	}
+	if p.client.CheckRedirect == nil {
+		t.Fatal("default client follows redirects")
+	}
+	req := httptest.NewRequest(http.MethodPost, "https://example.test/token", nil)
+	if err := p.client.CheckRedirect(req, []*http.Request{req}); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Errorf("CheckRedirect = %v, want http.ErrUseLastResponse", err)
+	}
 	if p.clock == nil {
 		t.Error("default clock is nil")
+	}
+	if p.logger == nil {
+		t.Error("default logger is nil")
 	}
 	if p.discoveryTimeout != 5*time.Second {
 		t.Errorf("discoveryTimeout = %v, want 5 s", p.discoveryTimeout)

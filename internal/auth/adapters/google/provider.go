@@ -8,6 +8,8 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -48,11 +50,17 @@ type Config struct {
 	// RedirectURL is PUBLIC_URL + "/oauth/google/callback".
 	RedirectURL string
 	// HTTPClient makes every request to the provider. Nil means a client
-	// with a 10 s timeout.
+	// with a 10 s timeout that never follows a redirect. A client supplied
+	// here must have a non-zero Timeout and should not follow redirects, so
+	// the token request body is never re-sent to another host.
 	HTTPClient *http.Client
 	// Clock checks ID token expiry and the discovery back-off. Nil means
 	// clock.System.
 	Clock clock.Clock
+	// Logger receives one warning per failed exchange, with a category and
+	// never a code, verifier, token, secret or response body. Nil means
+	// slog.Default().
+	Logger *slog.Logger
 }
 
 // Provider implements auth.IdentityProvider for Google. It discovers the
@@ -65,6 +73,7 @@ type Provider struct {
 	redirectURL  string
 	client       *http.Client
 	clock        clock.Clock
+	logger       *slog.Logger
 
 	discoveryTimeout time.Duration
 
@@ -91,11 +100,20 @@ type attempt struct {
 func New(cfg Config) *Provider {
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: clientTimeout}
+		client = &http.Client{
+			Timeout: clientTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	clk := cfg.Clock
 	if clk == nil {
 		clk = clock.System{}
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
 	}
 	return &Provider{
 		issuer:           cfg.Issuer,
@@ -104,6 +122,7 @@ func New(cfg Config) *Provider {
 		redirectURL:      cfg.RedirectURL,
 		client:           client,
 		clock:            clk,
+		logger:           logger,
 		discoveryTimeout: discoveryTimeout,
 	}
 }
@@ -131,10 +150,26 @@ type claims struct {
 	Name          string `json:"name"`
 }
 
+// Failure categories of Exchange, logged and put in its errors.
+const (
+	failTokenEndpoint  = "token_endpoint"
+	failIDTokenInvalid = "id_token_invalid"
+	failNonceMismatch  = "nonce_mismatch"
+	failMissingEmail   = "missing_email"
+	failTimeout        = "timeout"
+	// failCanceled is a caller that went away, logged at debug only: a
+	// client abort is not a provider problem.
+	failCanceled = "canceled"
+)
+
+// maxOAuthErrorLen bounds the OAuth error code copied into a log line.
+const maxOAuthErrorLen = 64
+
 // Exchange implements auth.IdentityProvider. It trades code for tokens with
 // verifier, verifies the ID token's signature, issuer, audience and expiry,
-// then compares its nonce with nonce. Errors never carry the code or a
-// token.
+// then compares its nonce with nonce. A failure is logged once at warn with
+// its category; neither the log line nor the error carries the code, the
+// verifier, a token, the client secret or a response body.
 func (p *Provider) Exchange(ctx context.Context, code, verifier, nonce string) (auth.Identity, error) {
 	d, err := p.discover(ctx)
 	if err != nil {
@@ -143,25 +178,39 @@ func (p *Provider) Exchange(ctx context.Context, code, verifier, nonce string) (
 	ctx = oidc.ClientContext(ctx, p.client)
 	tok, err := d.oauth.Exchange(ctx, code, oauth2.VerifierOption(verifier))
 	if err != nil {
-		return auth.Identity{}, fmt.Errorf("google: exchange code: %w", err)
+		if re, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
+			status := 0
+			if re.Response != nil {
+				status = re.Response.StatusCode
+			}
+			oauthErr := re.ErrorCode
+			if len(oauthErr) > maxOAuthErrorLen {
+				oauthErr = oauthErr[:maxOAuthErrorLen]
+			}
+			p.logFailure(ctx, failTokenEndpoint,
+				slog.Int("status", status), slog.String("oauth_error", oauthErr))
+			return auth.Identity{}, fmt.Errorf("google: %s: status %d, error %q",
+				failTokenEndpoint, status, oauthErr)
+		}
+		return auth.Identity{}, p.fail(ctx, failTokenEndpoint, err)
 	}
 	raw, ok := tok.Extra("id_token").(string)
 	if !ok || raw == "" {
-		return auth.Identity{}, errors.New("google: token response has no id_token")
+		return auth.Identity{}, p.fail(ctx, failIDTokenInvalid, errors.New("token response has no id_token"))
 	}
 	idt, err := d.verifier.Verify(ctx, raw)
 	if err != nil {
-		return auth.Identity{}, fmt.Errorf("google: verify id_token: %w", err)
+		return auth.Identity{}, p.fail(ctx, failIDTokenInvalid, err)
 	}
 	if nonce == "" || subtle.ConstantTimeCompare([]byte(idt.Nonce), []byte(nonce)) != 1 {
-		return auth.Identity{}, errors.New("google: id_token nonce does not match")
+		return auth.Identity{}, p.fail(ctx, failNonceMismatch, errors.New("id_token nonce does not match"))
 	}
 	var c claims
 	if err := idt.Claims(&c); err != nil {
-		return auth.Identity{}, fmt.Errorf("google: read id_token claims: %w", err)
+		return auth.Identity{}, p.fail(ctx, failIDTokenInvalid, err)
 	}
 	if c.Email == "" {
-		return auth.Identity{}, errors.New("google: id_token has no email")
+		return auth.Identity{}, p.fail(ctx, failMissingEmail, errors.New("id_token has no email"))
 	}
 	return auth.Identity{
 		Email:         c.Email,
@@ -169,6 +218,40 @@ func (p *Provider) Exchange(ctx context.Context, code, verifier, nonce string) (
 		HostedDomain:  c.HostedDomain,
 		Name:          c.Name,
 	}, nil
+}
+
+// fail logs a failed exchange under category, under failTimeout when err
+// is a timeout, or at debug under failCanceled when the caller's context
+// was cancelled, and returns err wrapped with that category. err must not
+// carry the code, the verifier or a token: go-oidc and the HTTP client
+// errors used here name neither.
+func (p *Provider) fail(ctx context.Context, category string, err error) error {
+	switch {
+	case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
+		category = failCanceled
+	case isTimeout(err):
+		category = failTimeout
+	}
+	p.logFailure(ctx, category)
+	return fmt.Errorf("google: %s: %w", category, err)
+}
+
+func (p *Provider) logFailure(ctx context.Context, category string, attrs ...slog.Attr) {
+	level := slog.LevelWarn
+	if category == failCanceled {
+		level = slog.LevelDebug
+	}
+	attrs = append([]slog.Attr{slog.String("category", category)}, attrs...)
+	p.logger.LogAttrs(ctx, level, "google sign-in exchange failed", attrs...)
+}
+
+// isTimeout reports whether err comes from a deadline or a network timeout.
+func isTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	ne, ok := errors.AsType[net.Error](err)
+	return ok && ne.Timeout()
 }
 
 // discover returns the discovered provider, running discovery if none has
@@ -216,11 +299,15 @@ func (p *Provider) run(ctx context.Context, a *attempt) {
 	if err != nil {
 		a.err = fmt.Errorf("google: discover provider: %w", err)
 	} else {
+		// Credentials in the form body: one token request per exchange,
+		// where AuthStyleAutoDetect retries a refused one.
+		endpoint := prov.Endpoint()
+		endpoint.AuthStyle = oauth2.AuthStyleInParams
 		a.d = &discovered{
 			oauth: oauth2.Config{
 				ClientID:     p.clientID,
 				ClientSecret: p.clientSecret.Reveal(),
-				Endpoint:     prov.Endpoint(),
+				Endpoint:     endpoint,
 				RedirectURL:  p.redirectURL,
 				Scopes:       []string{oidc.ScopeOpenID, "email", "profile"},
 			},
