@@ -8,13 +8,16 @@
 # read-only token and no secrets, and the `publish` job never runs for a PR.
 #
 # Token scopes: the workflow token is read-only (contents: read). Only the
-# `publish` job, which runs on push to main alone, adds packages: write, and
-# only its login step sees the token, through env. Steps read github.* values
-# from the runner's environment ($GITHUB_SHA and so on), never from
-# expressions inside `run:`.
+# `publish` job, which runs on push to main alone, adds packages: write. In
+# that job actions/checkout also receives the job token through its default
+# `token` input (persist-credentials: false, so it is not left in .git/config);
+# of the `run:` steps, only the login step sees it, through env. Steps read
+# github.* values from the runner's environment ($GITHUB_SHA and so on),
+# never from expressions inside `run:`.
 #
 # Concurrency: one group per PR (a new push cancels its superseded build) and
-# one per main commit with no cancel, so every main commit gets its SHA tags.
+# one per push to main with no cancel, so every push to main gets its SHA
+# tags (a push of several commits publishes only its head).
 #
 # Tip guard: build/image/publish.sh pushes the SHA tags, then moves `main`
 # and `main-cli` only if the commit is still the tip of main, so an older run
@@ -37,7 +40,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     concurrency:
-      group: images-pr-${{ github.event.pull_request.number }}
+      group: images-pr-${{ github.event.pull_request.number || github.sha }}
       cancel-in-progress: true
     steps:
       - name: Check out

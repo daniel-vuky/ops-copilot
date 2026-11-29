@@ -130,7 +130,7 @@ Include the final review's four sections in the PR body.
 - **Language.** Talk to Daniel in Vietnamese. Code, comments, docs, ADRs, commits, issues and PRs are in English.
 - **Public text.** The repository is public: issues, PRs, commits and files must not contain real hostnames, emails, tokens, webhook URLs or customer names.
 - **Verify before claiming.** Run the checks (`make check`) and read their output before saying something works.
-- **CI.** `.github/workflows/check.yml` runs `make check` through the same toolchain image on every PR to `main` and every push to `main`. `main` accepts changes only through a PR whose `make check` is green; direct pushes (docs-only ones included), force-pushes and deletion of `main` are rejected for everyone, admins included.
+- **CI.** `.github/workflows/check.yml` runs `make check` through the same toolchain image on every PR to `main` and every push to `main`. `main` accepts changes only through a PR whose `make check` is green; direct pushes (docs-only ones included), force-pushes and deletion of `main` are rejected for everyone, admins included. `.github/workflows/images.yml` builds and smoke-tests both images on every PR and publishes them to GHCR on every push to `main`.
 
 ## Architecture (from ADR 0001)
 

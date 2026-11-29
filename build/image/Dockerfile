@@ -104,8 +104,8 @@ USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/ops-copilot"]
 
-# Last, so a new commit changes only these layers. The binary stays
-# root-owned, so the runtime user cannot replace it.
+# Last, so that on a warm (cached) build a new commit changes only these
+# layers. The binary stays root-owned, so the runtime user cannot replace it.
 ARG VERSION
 LABEL org.opencontainers.image.title="ops-copilot" \
       org.opencontainers.image.source="https://github.com/daniel-vuky/ops-copilot" \
@@ -118,7 +118,10 @@ COPY --from=build /out/ops-copilot /ops-copilot
 # Tag: trixie-slim
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS ops-copilot-cli
 
-# Stable layers first: they change only with the toolchain or the CLI pin.
+# Stable layers first: on a warm (cached) build they change only with the
+# toolchain or the CLI pin. On a cold build (every CI run) directory mtimes
+# still give the Node and CLI layers new digests each time; a follow-up issue
+# tracks making them reproducible.
 # trixie-slim has no /etc/ssl. Both the Go binary (Google sign-in now; OSV,
 # New Relic, SMTP and Google Chat later) and the CLI talk HTTPS, and Go's
 # crypto/x509 reads this path.
@@ -166,7 +169,8 @@ ENV HOME=/home/ops-copilot
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/ops-copilot"]
 
-# Last, so a new commit changes only these layers.
+# Last, so that on a warm (cached) build a new commit changes only these
+# layers.
 ARG VERSION
 LABEL org.opencontainers.image.title="ops-copilot-cli" \
       org.opencontainers.image.source="https://github.com/daniel-vuky/ops-copilot" \
