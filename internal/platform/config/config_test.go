@@ -1,9 +1,13 @@
 package config_test
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
@@ -20,9 +24,22 @@ func env(m map[string]string) func(string) string {
 	return func(k string) string { return m[k] }
 }
 
-// withURL returns m plus a valid PUBLIC_URL unless m already sets one.
-func withURL(m map[string]string) map[string]string {
-	out := map[string]string{"PUBLIC_URL": validURL}
+// Valid example values for the required variables.
+const (
+	validClientID     = "123-abc.apps.googleusercontent.example"
+	validClientSecret = "example-client-secret-value"
+	validEmails       = "owner@example.com"
+)
+
+// withRequired returns m plus a valid value for every required variable that
+// m does not set. Setting a variable to "" in m leaves it unset.
+func withRequired(m map[string]string) map[string]string {
+	out := map[string]string{
+		"PUBLIC_URL":           validURL,
+		"GOOGLE_CLIENT_ID":     validClientID,
+		"GOOGLE_CLIENT_SECRET": validClientSecret,
+		"ALLOWED_EMAILS":       validEmails,
+	}
 	for k, v := range m {
 		out[k] = v
 	}
@@ -50,7 +67,7 @@ func varError(err error, name string) *config.VarError {
 func TestLoadDefaults(t *testing.T) {
 	t.Parallel()
 
-	cfg, err := config.Load(env(map[string]string{"PUBLIC_URL": validURL}))
+	cfg, err := config.Load(env(withRequired(nil)))
 	if err != nil {
 		t.Fatalf("Load: unexpected error: %v", err)
 	}
@@ -71,6 +88,15 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.DataDir != "/data" {
 		t.Errorf("DataDir = %q, want /data", cfg.DataDir)
+	}
+	if len(cfg.AllowedDomains) != 0 {
+		t.Errorf("AllowedDomains = %q, want none", cfg.AllowedDomains)
+	}
+	if len(cfg.AdminEmails) != 0 {
+		t.Errorf("AdminEmails = %q, want none", cfg.AdminEmails)
+	}
+	if cfg.TrustedIPHeader != "" {
+		t.Errorf("TrustedIPHeader = %q, want empty", cfg.TrustedIPHeader)
 	}
 }
 
@@ -94,7 +120,7 @@ func TestLoadPublicURLAccepted(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.in, func(t *testing.T) {
 			t.Parallel()
-			cfg, err := config.Load(env(map[string]string{"PUBLIC_URL": tt.in}))
+			cfg, err := config.Load(env(withRequired(map[string]string{"PUBLIC_URL": tt.in})))
 			if err != nil {
 				t.Fatalf("Load: unexpected error: %v", err)
 			}
@@ -140,7 +166,7 @@ func TestLoadPublicURLRejected(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := config.Load(env(map[string]string{"PUBLIC_URL": tt.in}))
+			_, err := config.Load(env(withRequired(map[string]string{"PUBLIC_URL": tt.in})))
 			ve := varError(err, "PUBLIC_URL")
 			if ve == nil {
 				t.Fatalf("Load(%q): want a PUBLIC_URL *VarError, got %v", tt.in, err)
@@ -161,7 +187,7 @@ func TestLoadPublicURLErrorHidesPassword(t *testing.T) {
 
 	// Built from parts: a literal URL with user info trips gosec G101.
 	raw := (&url.URL{Scheme: "https", User: url.UserPassword("u", "pw"), Host: "ops.example.test"}).String()
-	_, err := config.Load(env(map[string]string{"PUBLIC_URL": raw}))
+	_, err := config.Load(env(withRequired(map[string]string{"PUBLIC_URL": raw})))
 	if err == nil {
 		t.Fatal("Load: want an error for user info, got nil")
 	}
@@ -190,7 +216,7 @@ func TestLoadDisplayTZ(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.in, func(t *testing.T) {
 			t.Parallel()
-			cfg, err := config.Load(env(withURL(map[string]string{"DISPLAY_TZ": tt.in})))
+			cfg, err := config.Load(env(withRequired(map[string]string{"DISPLAY_TZ": tt.in})))
 			if !tt.ok {
 				if varError(err, "DISPLAY_TZ") == nil {
 					t.Fatalf("Load: want a DISPLAY_TZ *VarError, got %v", err)
@@ -230,7 +256,7 @@ func TestLoadListenAddr(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.in, func(t *testing.T) {
 			t.Parallel()
-			cfg, err := config.Load(env(withURL(map[string]string{"LISTEN_ADDR": tt.in})))
+			cfg, err := config.Load(env(withRequired(map[string]string{"LISTEN_ADDR": tt.in})))
 			if !tt.ok {
 				if varError(err, "LISTEN_ADDR") == nil {
 					t.Fatalf("Load: want a LISTEN_ADDR *VarError, got %v", err)
@@ -267,7 +293,7 @@ func TestLoadLogLevel(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.in, func(t *testing.T) {
 			t.Parallel()
-			cfg, err := config.Load(env(withURL(map[string]string{"LOG_LEVEL": tt.in})))
+			cfg, err := config.Load(env(withRequired(map[string]string{"LOG_LEVEL": tt.in})))
 			if !tt.ok {
 				if varError(err, "LOG_LEVEL") == nil {
 					t.Fatalf("Load: want a LOG_LEVEL *VarError, got %v", err)
@@ -306,7 +332,7 @@ func TestLoadDataDir(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.in, func(t *testing.T) {
 			t.Parallel()
-			cfg, err := config.Load(env(withURL(map[string]string{"DATA_DIR": tt.in})))
+			cfg, err := config.Load(env(withRequired(map[string]string{"DATA_DIR": tt.in})))
 			if !tt.ok {
 				if varError(err, "DATA_DIR") == nil {
 					t.Fatalf("Load: want a DATA_DIR *VarError, got %v", err)
@@ -339,25 +365,35 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 	}{
 		{
 			name:     "three bad",
-			env:      map[string]string{"DISPLAY_TZ": "Nope/Zone", "LOG_LEVEL": "loud"},
+			env:      map[string]string{"PUBLIC_URL": "", "DISPLAY_TZ": "Nope/Zone", "LOG_LEVEL": "loud"},
 			prefixes: []string{"PUBLIC_URL: ", "DISPLAY_TZ: ", "LOG_LEVEL: "},
 		},
 		{
-			name: "all five bad",
+			name: "all eleven bad",
 			env: map[string]string{
-				"PUBLIC_URL":  "http://ops.example.test",
-				"DISPLAY_TZ":  "Nope/Zone",
-				"LISTEN_ADDR": "nowhere",
-				"LOG_LEVEL":   "loud",
-				"DATA_DIR":    "relative/dir",
+				"PUBLIC_URL":           "http://ops.example.test",
+				"DISPLAY_TZ":           "Nope/Zone",
+				"LISTEN_ADDR":          "nowhere",
+				"LOG_LEVEL":            "loud",
+				"DATA_DIR":             "relative/dir",
+				"GOOGLE_CLIENT_ID":     "client id",
+				"GOOGLE_CLIENT_SECRET": "",
+				"ALLOWED_EMAILS":       "not-an-email",
+				"ALLOWED_DOMAINS":      "localhost",
+				"ADMIN_EMAILS":         "Admin <admin@example.com>",
+				"TRUSTED_IP_HEADER":    "X Forwarded",
 			},
-			prefixes: []string{"PUBLIC_URL: ", "DISPLAY_TZ: ", "LISTEN_ADDR: ", "LOG_LEVEL: ", "DATA_DIR: "},
+			prefixes: []string{
+				"PUBLIC_URL: ", "DISPLAY_TZ: ", "LISTEN_ADDR: ", "LOG_LEVEL: ", "DATA_DIR: ",
+				"GOOGLE_CLIENT_ID: ", "GOOGLE_CLIENT_SECRET: ", "ALLOWED_EMAILS: ", "ALLOWED_DOMAINS: ",
+				"ADMIN_EMAILS: ", "TRUSTED_IP_HEADER: ",
+			},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := config.Load(env(tt.env))
+			_, err := config.Load(env(withRequired(tt.env)))
 			if err == nil {
 				t.Fatal("Load: want an error, got nil")
 			}
@@ -371,7 +407,7 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 				}
 			}
 			for _, raw := range tt.env {
-				if strings.Contains(err.Error(), raw) {
+				if raw != "" && strings.Contains(err.Error(), raw) {
 					t.Errorf("error %q echoes raw value %q", err, raw)
 				}
 			}
@@ -391,7 +427,14 @@ func TestVarErrorMessage(t *testing.T) {
 func TestLogAttrs(t *testing.T) {
 	t.Parallel()
 
-	cfg, err := config.Load(env(map[string]string{"PUBLIC_URL": validURL, "LOG_LEVEL": "warn", "DATA_DIR": "/srv/ops/"}))
+	cfg, err := config.Load(env(withRequired(map[string]string{
+		"LOG_LEVEL":         "warn",
+		"DATA_DIR":          "/srv/ops/",
+		"ALLOWED_EMAILS":    "owner@example.com,member@example.com",
+		"ALLOWED_DOMAINS":   "example.test",
+		"ADMIN_EMAILS":      "owner@example.com",
+		"TRUSTED_IP_HEADER": "CF-Connecting-IP",
+	})))
 	if err != nil {
 		t.Fatalf("Load: unexpected error: %v", err)
 	}
@@ -401,19 +444,337 @@ func TestLogAttrs(t *testing.T) {
 		keys = append(keys, a.Key)
 		got[a.Key] = a.Value.String()
 	}
-	if want := []string{"public_url", "display_tz", "listen_addr", "log_level", "data_dir"}; strings.Join(keys, ",") != strings.Join(want, ",") {
+	want := []string{
+		"public_url", "display_tz", "listen_addr", "log_level", "data_dir",
+		"allowed_emails", "allowed_domains", "admin_emails", "trusted_ip_header",
+	}
+	if strings.Join(keys, ",") != strings.Join(want, ",") {
 		t.Errorf("keys = %v, want %v", keys, want)
 	}
-	want := map[string]string{
-		"public_url":  validURL,
-		"display_tz":  "Asia/Ho_Chi_Minh",
-		"listen_addr": ":8080",
-		"log_level":   "WARN",
-		"data_dir":    "/srv/ops",
+	wantValues := map[string]string{
+		"public_url":        validURL,
+		"display_tz":        "Asia/Ho_Chi_Minh",
+		"listen_addr":       ":8080",
+		"log_level":         "WARN",
+		"data_dir":          "/srv/ops",
+		"allowed_emails":    "2",
+		"allowed_domains":   "1",
+		"admin_emails":      "1",
+		"trusted_ip_header": "Cf-Connecting-Ip",
 	}
-	for k, v := range want {
+	for k, v := range wantValues {
 		if got[k] != v {
 			t.Errorf("%s = %q, want %q", k, got[k], v)
 		}
+	}
+
+	// The rendered line, as main writes it, holds no email and no secret.
+	var buf bytes.Buffer
+	slog.New(slog.NewJSONHandler(&buf, nil)).LogAttrs(context.Background(), slog.LevelInfo, "config loaded", cfg.LogAttrs()...)
+	if line := buf.String(); strings.Contains(line, "@") || strings.Contains(line, validClientSecret) {
+		t.Errorf("log line %q holds an email or the client secret", line)
+	}
+}
+
+func TestLoadGoogleClient(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := config.Load(env(withRequired(nil)))
+	if err != nil {
+		t.Fatalf("Load: unexpected error: %v", err)
+	}
+	if cfg.GoogleClientID != validClientID {
+		t.Errorf("GoogleClientID = %q, want %q", cfg.GoogleClientID, validClientID)
+	}
+	if got := cfg.GoogleClientSecret.Reveal(); got != validClientSecret {
+		t.Errorf("GoogleClientSecret.Reveal() = %q, want the configured value", got)
+	}
+	if s := fmt.Sprintf("%v %+v %#v", cfg, cfg, cfg); strings.Contains(s, validClientSecret) {
+		t.Errorf("formatted Config holds the client secret: %q", s)
+	}
+}
+
+func TestLoadGoogleClientRejected(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, key, in, want string
+	}{
+		{"missing id", "GOOGLE_CLIENT_ID", "", "GOOGLE_CLIENT_ID: is required"},
+		{"space in id", "GOOGLE_CLIENT_ID", "client id", "GOOGLE_CLIENT_ID: must be printable ASCII with no whitespace"},
+		{"tab in id", "GOOGLE_CLIENT_ID", "client\tid", "GOOGLE_CLIENT_ID: must be printable ASCII with no whitespace"},
+		{"leading space in id", "GOOGLE_CLIENT_ID", " clientid", "GOOGLE_CLIENT_ID: must be printable ASCII with no whitespace"},
+		{"non-ASCII id", "GOOGLE_CLIENT_ID", "clïent", "GOOGLE_CLIENT_ID: must be printable ASCII with no whitespace"},
+		{"DEL in id", "GOOGLE_CLIENT_ID", "client\x7f", "GOOGLE_CLIENT_ID: must be printable ASCII with no whitespace"},
+		{"missing secret", "GOOGLE_CLIENT_SECRET", "", "GOOGLE_CLIENT_SECRET: is required"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := config.Load(env(withRequired(map[string]string{tt.key: tt.in})))
+			if varError(err, tt.key) == nil {
+				t.Fatalf("Load: want a %s *VarError, got %v", tt.key, err)
+			}
+			if err.Error() != tt.want {
+				t.Errorf("error = %q, want the fixed phrase %q", err, tt.want)
+			}
+		})
+	}
+}
+
+// email254 is a syntactically valid email of exactly 254 bytes.
+var email254 = strings.Repeat("a", 64) + "@" + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 61)
+
+func TestLoadAllowedEmailsAccepted(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, in string
+		want     []string
+	}{
+		{"one", "owner@example.com", []string{"owner@example.com"}},
+		{"trimmed lower-cased deduplicated sorted",
+			" b@Example.COM , A@example.com,b@example.com\t", []string{"a@example.com", "b@example.com"}},
+		{"dots plus and subdomain", "First.Last+tag@sub.example.test", []string{"first.last+tag@sub.example.test"}},
+		{"atext symbols", "o'brien_x-y!#$%&*/=?^`{|}~@example.com", []string{"o'brien_x-y!#$%&*/=?^`{|}~@example.com"}},
+		{"punycode domain", "a@xn--fiq228c.test", []string{"a@xn--fiq228c.test"}},
+		{"254 bytes", email254, []string{email254}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := config.Load(env(withRequired(map[string]string{"ALLOWED_EMAILS": tt.in})))
+			if err != nil {
+				t.Fatalf("Load: unexpected error: %v", err)
+			}
+			if !slices.Equal(cfg.AllowedEmails, tt.want) {
+				t.Errorf("AllowedEmails = %q, want %q", cfg.AllowedEmails, tt.want)
+			}
+		})
+	}
+}
+
+// badEmails are entries that every email list refuses.
+var badEmails = []struct{ name, in string }{
+	{"no at", "owner.example.com"},
+	{"two ats", "a@b@example.com"},
+	{"empty local part", "@example.com"},
+	{"empty domain", "owner@"},
+	{"domain without a dot", "owner@localhost"},
+	{"underscore in domain", "owner@exa_mple.com"},
+	{"leading hyphen in domain", "owner@-example.com"},
+	{"trailing dot in domain", "owner@example.com."},
+	{"display-name form", "A <a@example.com>"},
+	{"angle brackets", "<a@example.com>"},
+	{"quoted local part", `"a b"@example.com`},
+	{"space in local part", "a b@example.com"},
+	{"comma-free semicolon list", "a@example.com;b@example.com"},
+	{"non-ASCII local part", "\u00e4@example.com"},
+	{"Kelvin sign", "\u212Aelvin@example.com"},
+	{"no-break space", "\u00a0a@example.com"},
+	{"non-ASCII domain", "a@ex\u00e4mple.com"},
+	{"control character", "a\x00@example.com"},
+	{"255 bytes", "a" + email254},
+	{"empty entry", "a@example.com,,b@example.com"},
+	{"trailing comma", "a@example.com,"},
+}
+
+func TestLoadAllowedEmailsRejected(t *testing.T) {
+	t.Parallel()
+
+	const want = "ALLOWED_EMAILS: must be a comma-separated list of ASCII email addresses with a dotted domain"
+	for _, tt := range badEmails {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := config.Load(env(withRequired(map[string]string{"ALLOWED_EMAILS": tt.in})))
+			if varError(err, "ALLOWED_EMAILS") == nil {
+				t.Fatalf("Load(%q): want an ALLOWED_EMAILS *VarError, got %v", tt.in, err)
+			}
+			if err.Error() != want {
+				t.Errorf("error = %q, want the fixed phrase %q", err, want)
+			}
+		})
+	}
+}
+
+func TestLoadAllowedDomains(t *testing.T) {
+	t.Parallel()
+
+	accepted := []struct {
+		name, in string
+		want     []string
+	}{
+		{"one", "example.com", []string{"example.com"}},
+		{"trimmed lower-cased deduplicated sorted",
+			" Example.TEST, example.com ,example.test", []string{"example.com", "example.test"}},
+		{"punycode", "xn--fiq228c.test", []string{"xn--fiq228c.test"}},
+	}
+	for _, tt := range accepted {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := config.Load(env(withRequired(map[string]string{"ALLOWED_DOMAINS": tt.in})))
+			if err != nil {
+				t.Fatalf("Load: unexpected error: %v", err)
+			}
+			if !slices.Equal(cfg.AllowedDomains, tt.want) {
+				t.Errorf("AllowedDomains = %q, want %q", cfg.AllowedDomains, tt.want)
+			}
+		})
+	}
+
+	const want = "ALLOWED_DOMAINS: must be a comma-separated list of host names with at least one dot"
+	rejected := []struct{ name, in string }{
+		{"no dot", "localhost"},
+		{"trailing dot", "example.com."},
+		{"leading hyphen", "-example.com"},
+		{"space", "exa mple.com"},
+		{"wildcard", "*.example.com"},
+		{"at sign", "@example.com"},
+		{"email", "a@example.com"},
+		{"url", "https://example.com"},
+		{"non-ASCII", "exämple.com"},
+		{"empty entry", "example.com,,example.test"},
+	}
+	for _, tt := range rejected {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := config.Load(env(withRequired(map[string]string{"ALLOWED_DOMAINS": tt.in})))
+			if varError(err, "ALLOWED_DOMAINS") == nil {
+				t.Fatalf("Load(%q): want an ALLOWED_DOMAINS *VarError, got %v", tt.in, err)
+			}
+			if err.Error() != want {
+				t.Errorf("error = %q, want the fixed phrase %q", err, want)
+			}
+		})
+	}
+}
+
+func TestLoadAllowlistNeedsOneList(t *testing.T) {
+	t.Parallel()
+
+	const want = "ALLOWED_EMAILS: is required when ALLOWED_DOMAINS is empty"
+	for _, emails := range []string{"", " "} {
+		_, err := config.Load(env(withRequired(map[string]string{"ALLOWED_EMAILS": emails})))
+		if varError(err, "ALLOWED_EMAILS") == nil {
+			t.Fatalf("Load(ALLOWED_EMAILS=%q): want an ALLOWED_EMAILS *VarError, got %v", emails, err)
+		}
+		if err.Error() != want {
+			t.Errorf("error = %q, want the fixed phrase %q", err, want)
+		}
+	}
+
+	cfg, err := config.Load(env(withRequired(map[string]string{"ALLOWED_EMAILS": "", "ALLOWED_DOMAINS": "example.com"})))
+	if err != nil {
+		t.Fatalf("Load with only ALLOWED_DOMAINS: unexpected error: %v", err)
+	}
+	if len(cfg.AllowedEmails) != 0 || !slices.Equal(cfg.AllowedDomains, []string{"example.com"}) {
+		t.Errorf("AllowedEmails = %q, AllowedDomains = %q, want none and [example.com]", cfg.AllowedEmails, cfg.AllowedDomains)
+	}
+
+	// A bad ALLOWED_DOMAINS is reported alone, not as a missing list.
+	_, err = config.Load(env(withRequired(map[string]string{"ALLOWED_EMAILS": "", "ALLOWED_DOMAINS": "localhost"})))
+	if err == nil || varError(err, "ALLOWED_EMAILS") != nil || varError(err, "ALLOWED_DOMAINS") == nil {
+		t.Errorf("Load with a bad ALLOWED_DOMAINS only: got %v, want one ALLOWED_DOMAINS error", err)
+	}
+}
+
+func TestLoadAdminEmails(t *testing.T) {
+	t.Parallel()
+
+	accepted := []struct {
+		name, allowed, admins string
+		want                  []string
+	}{
+		{"none", "owner@example.com", "", nil},
+		{"subset", "owner@example.com,member@example.com", " Owner@Example.com,owner@example.com ", []string{"owner@example.com"}},
+		{"all", "b@example.com,a@example.com", "b@example.com,a@example.com", []string{"a@example.com", "b@example.com"}},
+	}
+	for _, tt := range accepted {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := config.Load(env(withRequired(map[string]string{"ALLOWED_EMAILS": tt.allowed, "ADMIN_EMAILS": tt.admins})))
+			if err != nil {
+				t.Fatalf("Load: unexpected error: %v", err)
+			}
+			if !slices.Equal(cfg.AdminEmails, tt.want) {
+				t.Errorf("AdminEmails = %q, want %q", cfg.AdminEmails, tt.want)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name, domains, allowed, admins, want string
+	}{
+		{"two outside", "", "owner@example.com", "x@example.com, owner@example.com ,y@example.com",
+			"ADMIN_EMAILS: must be a subset of ALLOWED_EMAILS (2 not listed there)"},
+		{"inside an allowed domain only", "example.com", "owner@example.test", "boss@example.com",
+			"ADMIN_EMAILS: must be a subset of ALLOWED_EMAILS (1 not listed there)"},
+		{"display-name form", "", "admin@example.com", "Admin <admin@example.com>",
+			"ADMIN_EMAILS: must be a comma-separated list of ASCII email addresses with a dotted domain"},
+	}
+	for _, tt := range rejected {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := config.Load(env(withRequired(map[string]string{
+				"ALLOWED_DOMAINS": tt.domains, "ALLOWED_EMAILS": tt.allowed, "ADMIN_EMAILS": tt.admins,
+			})))
+			if varError(err, "ADMIN_EMAILS") == nil {
+				t.Fatalf("Load: want an ADMIN_EMAILS *VarError, got %v", err)
+			}
+			if err.Error() != tt.want {
+				t.Errorf("error = %q, want the fixed phrase %q", err, tt.want)
+			}
+			if strings.Contains(err.Error(), "@") {
+				t.Errorf("error %q holds an email", err)
+			}
+		})
+	}
+
+	for _, tt := range badEmails {
+		t.Run("bad "+tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := config.Load(env(withRequired(map[string]string{"ADMIN_EMAILS": tt.in})))
+			if varError(err, "ADMIN_EMAILS") == nil {
+				t.Fatalf("Load(ADMIN_EMAILS=%q): want an ADMIN_EMAILS *VarError, got %v", tt.in, err)
+			}
+		})
+	}
+}
+
+func TestLoadTrustedIPHeader(t *testing.T) {
+	t.Parallel()
+
+	accepted := []struct{ in, want string }{
+		{"", ""},
+		{"CF-Connecting-IP", "Cf-Connecting-Ip"},
+		{"x-forwarded-for", "X-Forwarded-For"},
+		{"X-Real-IP", "X-Real-Ip"},
+		{"X_Client~IP", "X_client~ip"},
+	}
+	for _, tt := range accepted {
+		t.Run("ok "+tt.in, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := config.Load(env(withRequired(map[string]string{"TRUSTED_IP_HEADER": tt.in})))
+			if err != nil {
+				t.Fatalf("Load: unexpected error: %v", err)
+			}
+			if cfg.TrustedIPHeader != tt.want {
+				t.Errorf("TrustedIPHeader = %q, want %q", cfg.TrustedIPHeader, tt.want)
+			}
+		})
+	}
+
+	const want = "TRUSTED_IP_HEADER: must be an HTTP header name (an RFC 9110 token)"
+	for _, in := range []string{"X Forwarded", " X-Real-IP", "X-Real-IP\n", "X-Forwarded:", "X-Ä", "X(IP)", "X/IP"} {
+		t.Run("bad "+in, func(t *testing.T) {
+			t.Parallel()
+			_, err := config.Load(env(withRequired(map[string]string{"TRUSTED_IP_HEADER": in})))
+			if varError(err, "TRUSTED_IP_HEADER") == nil {
+				t.Fatalf("Load(%q): want a TRUSTED_IP_HEADER *VarError, got %v", in, err)
+			}
+			if err.Error() != want {
+				t.Errorf("error = %q, want the fixed phrase %q", err, want)
+			}
+		})
 	}
 }

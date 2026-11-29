@@ -204,9 +204,12 @@ func TestRunExitCodes(t *testing.T) {
 	t.Run("serves until cancelled", func(t *testing.T) {
 		keepDefaultLogger(t)
 		env := envOf(map[string]string{
-			"PUBLIC_URL":  "https://ops.example.test",
-			"LISTEN_ADDR": freeAddr(t),
-			"DATA_DIR":    t.TempDir(),
+			"PUBLIC_URL":           "https://ops.example.test",
+			"GOOGLE_CLIENT_ID":     "123-abc.apps.googleusercontent.example",
+			"GOOGLE_CLIENT_SECRET": "example-client-secret-value",
+			"ALLOWED_EMAILS":       "owner@example.com",
+			"LISTEN_ADDR":          freeAddr(t),
+			"DATA_DIR":             t.TempDir(),
 		})
 
 		code, stdout, stderr := serveUntilHealthy(t, env)
@@ -225,6 +228,13 @@ func TestRunExitCodes(t *testing.T) {
 		if l["version"] != "dev" {
 			t.Errorf("config loaded version = %v, want %q", l["version"], "dev")
 		}
+		// JSON numbers decode as float64.
+		if l["allowed_emails"] != float64(1) {
+			t.Errorf("config loaded allowed_emails = %v, want 1", l["allowed_emails"])
+		}
+		if out := stdout.String(); strings.Contains(out, "owner@example.com") || strings.Contains(out, "example-client-secret-value") {
+			t.Errorf("stdout holds an allowed email or the client secret: %q", out)
+		}
 		if _, ok := findLine(lines, "stopped"); !ok {
 			t.Errorf("no %q line in stdout: %q", "stopped", stdout.String())
 		}
@@ -242,9 +252,12 @@ func TestRunListenError(t *testing.T) {
 
 	dataDir := t.TempDir()
 	env := envOf(map[string]string{
-		"PUBLIC_URL":  "https://ops.example.test",
-		"LISTEN_ADDR": addr,
-		"DATA_DIR":    dataDir,
+		"PUBLIC_URL":           "https://ops.example.test",
+		"GOOGLE_CLIENT_ID":     "123-abc.apps.googleusercontent.example",
+		"GOOGLE_CLIENT_SECRET": "example-client-secret-value",
+		"ALLOWED_EMAILS":       "owner@example.com",
+		"LISTEN_ADDR":          addr,
+		"DATA_DIR":             dataDir,
 	})
 	// The deadline only bounds a run that wrongly starts serving.
 	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
@@ -284,9 +297,12 @@ func TestRunCreatesDatabase(t *testing.T) {
 	keepDefaultLogger(t)
 	dataDir := t.TempDir()
 	env := envOf(map[string]string{
-		"PUBLIC_URL":  "https://ops.example.test",
-		"LISTEN_ADDR": freeAddr(t),
-		"DATA_DIR":    dataDir,
+		"PUBLIC_URL":           "https://ops.example.test",
+		"GOOGLE_CLIENT_ID":     "123-abc.apps.googleusercontent.example",
+		"GOOGLE_CLIENT_SECRET": "example-client-secret-value",
+		"ALLOWED_EMAILS":       "owner@example.com",
+		"LISTEN_ADDR":          freeAddr(t),
+		"DATA_DIR":             dataDir,
 	})
 
 	code, stdout, stderr := serveUntilHealthy(t, env)
@@ -344,9 +360,12 @@ func TestRunRefusesNewerSchema(t *testing.T) {
 	}
 
 	env := envOf(map[string]string{
-		"PUBLIC_URL":  "https://ops.example.test",
-		"LISTEN_ADDR": freeAddr(t),
-		"DATA_DIR":    dataDir,
+		"PUBLIC_URL":           "https://ops.example.test",
+		"GOOGLE_CLIENT_ID":     "123-abc.apps.googleusercontent.example",
+		"GOOGLE_CLIENT_SECRET": "example-client-secret-value",
+		"ALLOWED_EMAILS":       "owner@example.com",
+		"LISTEN_ADDR":          freeAddr(t),
+		"DATA_DIR":             dataDir,
 	})
 	// The deadline only bounds a run that wrongly starts serving.
 	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
@@ -410,9 +429,12 @@ func TestRunRequeuesJobsAtStart(t *testing.T) {
 	}
 
 	env := envOf(map[string]string{
-		"PUBLIC_URL":  "https://ops.example.test",
-		"LISTEN_ADDR": freeAddr(t),
-		"DATA_DIR":    dataDir,
+		"PUBLIC_URL":           "https://ops.example.test",
+		"GOOGLE_CLIENT_ID":     "123-abc.apps.googleusercontent.example",
+		"GOOGLE_CLIENT_SECRET": "example-client-secret-value",
+		"ALLOWED_EMAILS":       "owner@example.com",
+		"LISTEN_ADDR":          freeAddr(t),
+		"DATA_DIR":             dataDir,
 	})
 	code, stdout, stderr := serveUntilHealthy(t, env)
 	if code != 0 {
@@ -469,9 +491,12 @@ func TestRunJobRecoveryFailure(t *testing.T) {
 	}
 
 	env := envOf(map[string]string{
-		"PUBLIC_URL":  "https://ops.example.test",
-		"LISTEN_ADDR": freeAddr(t),
-		"DATA_DIR":    dataDir,
+		"PUBLIC_URL":           "https://ops.example.test",
+		"GOOGLE_CLIENT_ID":     "123-abc.apps.googleusercontent.example",
+		"GOOGLE_CLIENT_SECRET": "example-client-secret-value",
+		"ALLOWED_EMAILS":       "owner@example.com",
+		"LISTEN_ADDR":          freeAddr(t),
+		"DATA_DIR":             dataDir,
 	})
 	// The deadline only bounds a run that wrongly starts serving.
 	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
