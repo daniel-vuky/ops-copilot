@@ -40,9 +40,12 @@ name="oc-smoke-$$"
 started=0
 
 # Prints the logs of a failed run, then removes the container and its
-# anonymous volume (-v). Runs on every exit, including INT and TERM.
+# anonymous volume (-v). Runs on every exit, including INT and TERM; a second
+# signal or a failing command cannot skip the docker rm.
 cleanup() {
 	status=$?
+	trap '' INT TERM
+	set +e
 	if [ "$started" = 1 ]; then
 		if [ "$status" -ne 0 ]; then
 			echo "--- logs of $name ($IMAGE) ---" >&2
@@ -68,7 +71,7 @@ pass() {
 # probe <path>: GET http://127.0.0.1:8080<path> from inside the container's
 # network namespace and print the body.
 probe() {
-	docker run --rm --cap-drop ALL --security-opt no-new-privileges \
+	docker run --rm --pull=never --cap-drop ALL --security-opt no-new-privileges \
 		--network "container:$name" "$TOOLCHAIN_IMAGE" \
 		curl -fsS --max-time 5 "http://127.0.0.1:8080$1"
 }
@@ -76,7 +79,7 @@ probe() {
 # 1. Start as the image's own user, with no capabilities, on a fresh
 #    anonymous volume, so the image's /data ownership is what gets tested.
 started=1
-docker run -d --name "$name" \
+docker run -d --pull=never --name "$name" \
 	--cap-drop ALL --security-opt no-new-privileges \
 	-v /data \
 	-e PUBLIC_URL=https://ops.example.test \
@@ -89,15 +92,15 @@ docker run -d --name "$name" \
 #    exits.
 deadline=$(($(date +%s) + 60))
 while :; do
-	if body=$(probe /healthz 2>/dev/null) && [ "$body" = ok ]; then
-		break
-	fi
-	running=$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null || echo false)
+	# curl prints only the body on success, so stderr can share the capture;
+	# the last answer or error is shown if the wait runs out.
+	last=$(probe /healthz 2>&1) && [ "$last" = ok ] && break
+	running=$(docker container inspect -f '{{.State.Running}}' "$name" 2>/dev/null || echo false)
 	if [ "$running" != true ]; then
 		fail "the container stopped before /healthz answered ok"
 	fi
 	if [ "$(date +%s)" -ge "$deadline" ]; then
-		fail "/healthz did not answer ok within 60 s"
+		fail "/healthz did not answer ok within 60 s; last probe: $last"
 	fi
 	sleep 2
 done
@@ -119,15 +122,15 @@ esac
 pass "no UI or data dir warning in the logs"
 
 # 4. Runtime user and revision label.
-user=$(docker inspect -f '{{.Config.User}}' "$IMAGE")
+user=$(docker image inspect -f '{{.Config.User}}' "$IMAGE")
 [ "$user" = 65532:65532 ] || fail "Config.User is '$user', want 65532:65532"
 pass "Config.User is 65532:65532"
-revision=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")
+revision=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")
 [ "$revision" = "$VERSION" ] || fail "image revision $revision != VERSION $VERSION; rebuild with make images"
 pass "revision label is $VERSION"
 
 # 5. The binary reports the same version.
-got=$(docker run --rm "$IMAGE" version) || fail "ops-copilot version failed"
+got=$(docker run --rm --pull=never "$IMAGE" version) || fail "ops-copilot version failed"
 [ "$got" = "ops-copilot $VERSION" ] || fail "version printed '$got', want 'ops-copilot $VERSION'"
 pass "version prints ops-copilot $VERSION"
 
@@ -136,10 +139,10 @@ pass "version prints ops-copilot $VERSION"
 #    the cli image checks itself.
 if [ "$KIND" = app ]; then
 	want='/data 65532:65532 700'
-	got=$(docker run --rm --volumes-from "$name" "$TOOLCHAIN_IMAGE" stat -c '%n %u:%g %a' /data) || fail "stat /data failed"
+	got=$(docker run --rm --pull=never --volumes-from "$name" "$TOOLCHAIN_IMAGE" stat -c '%n %u:%g %a' /data) || fail "stat /data failed"
 else
 	want=$(printf '%s\n' '/data 65532:65532 700' '/home/ops-copilot 65532:65532 700' '/home/ops-copilot/.claude 65532:65532 700')
-	got=$(docker run --rm --volumes-from "$name" --entrypoint stat "$IMAGE" -c '%n %u:%g %a' /data /home/ops-copilot /home/ops-copilot/.claude) || fail "stat failed"
+	got=$(docker run --rm --pull=never --volumes-from "$name" --entrypoint stat "$IMAGE" -c '%n %u:%g %a' /data /home/ops-copilot /home/ops-copilot/.claude) || fail "stat failed"
 fi
 [ "$got" = "$want" ] || fail "directory owner or mode: got
 $got
@@ -147,16 +150,25 @@ want
 $want"
 pass "directories are 65532:65532 700"
 
-# 7. cli image: the pinned CLI runs, and the runtime user cannot change the
-#    CLI or the binary.
+# 7. cli image: the pinned CLI runs, its ~370 MB binary is stored once (the
+#    hard link survived), and the runtime user cannot change the CLI or the
+#    binary.
 if [ "$KIND" = cli ]; then
-	got=$(docker run --rm --entrypoint claude "$IMAGE" --version) || fail "claude --version failed"
+	got=$(docker run --rm --pull=never --entrypoint claude "$IMAGE" --version) || fail "claude --version failed"
 	case "$got" in
 	*"$CLAUDE_VERSION"*) pass "claude --version is $got" ;;
 	*) fail "claude --version printed '$got', want $CLAUDE_VERSION" ;;
 	esac
-	docker run --rm --entrypoint sh "$IMAGE" -c 'test ! -w /opt/claude-cli && test ! -w /usr/local/bin/claude && test ! -w /usr/local/bin/ops-copilot' ||
-		fail "the runtime user can write /opt/claude-cli, /usr/local/bin/claude or /usr/local/bin/ops-copilot"
+	big=$(docker run --rm --pull=never --entrypoint find "$IMAGE" /opt/claude-cli -type f -size +100M -links 1) || fail "find failed"
+	[ -z "$big" ] || fail "the CLI binary is stored more than once (hard link lost): $big"
+	pass "the CLI binary is stored once"
+	docker run --rm --pull=never --entrypoint sh "$IMAGE" -c '
+		for p in /opt/claude-cli /usr/local/bin/claude /usr/local/bin/ops-copilot; do
+			test -e "$p" || exit 1
+		done
+		test ! -w /usr/local/bin && test ! -w /opt/claude-cli &&
+			test ! -w /usr/local/bin/claude && test ! -w /usr/local/bin/ops-copilot' ||
+		fail "/opt/claude-cli, /usr/local/bin/claude or /usr/local/bin/ops-copilot is missing, or the runtime user can write it or /usr/local/bin"
 	pass "the CLI and the binary are read-only for the runtime user"
 fi
 

@@ -64,12 +64,19 @@ WORKDIR /opt/claude-cli
 # it can only link the platform binary npm already verified.
 COPY build/image/claude-cli/package.json build/image/claude-cli/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-RUN --network=none cd node_modules/@anthropic-ai/claude-code && node install.cjs
+#
 # Timestamps differ on every cold install; zeroing them (symlinks included)
 # keeps every file of the CLI layer the same across builds of the same
 # lockfile. Only the /opt entry the final COPY touches still carries the
-# build time.
-RUN --network=none find /opt/claude-cli -exec touch -h -d @0 {} +
+# build time. The touch must share this RUN with install.cjs: in a later RUN,
+# overlayfs copies each name of the hard-linked ~370 MB binary up on its own,
+# and the image would store it twice. The last line fails the build if that
+# ever happens.
+RUN --network=none set -eu; \
+    cd node_modules/@anthropic-ai/claude-code; \
+    node install.cjs; \
+    find /opt/claude-cli -exec touch -h -d @0 {} +; \
+    [ -z "$(find /opt/claude-cli -type f -size +100M -links 1)" ]
 
 # debian:trixie-slim lacks libatomic, which Node links on some architectures
 # (arm64, not amd64). Stage it only where ldd lists it; cp -L copies the file,
