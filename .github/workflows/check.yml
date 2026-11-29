@@ -31,7 +31,9 @@ jobs:
   check:
     name: make check
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # The first (cold) run took about 2 minutes: 10 is about twice that plus
+    # margin for slow image pulls.
+    timeout-minutes: 10
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
