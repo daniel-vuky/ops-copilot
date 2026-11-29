@@ -152,10 +152,10 @@ func TestSessionByHashExpired(t *testing.T) {
 		{"after expiry", s.ExpiresAt.Add(time.Hour), auth.ErrSessionNotFound},
 	}
 	for _, tt := range tests {
+		// Not parallel: the row count below must run after every lookup.
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 			_, err := st.SessionByHash(t.Context(), s.IDHash, tt.now)
-			if !errors.Is(err, tt.want) || (tt.want == nil && err != nil) {
+			if !errors.Is(err, tt.want) {
 				t.Errorf("SessionByHash at %v = %v, want %v", tt.now, err, tt.want)
 			}
 		})
@@ -293,11 +293,16 @@ func TestSessionsConstraints(t *testing.T) {
 		s    auth.Session
 		want string
 	}{
-		{"31-byte id", withID(bytes.Repeat([]byte{1}, 31)), "CHECK constraint failed"},
-		{"33-byte id", withID(bytes.Repeat([]byte{1}, 33)), "CHECK constraint failed"},
-		{"short email", func() auth.Session { s := newSession("y", ""); s.Email = "a@"; return s }(), "CHECK constraint failed"},
-		{"long name", func() auth.Session { s := newSession("z", ""); s.Name = strings.Repeat("n", 201); return s }(), "CHECK constraint failed"},
-		{"expiry not after creation", func() auth.Session { s := newSession("w", ""); s.ExpiresAt = s.CreatedAt; return s }(), "CHECK constraint failed"},
+		{"31-byte id", withID(bytes.Repeat([]byte{1}, 31)), "CHECK constraint failed: length(id_hash) = 32"},
+		{"33-byte id", withID(bytes.Repeat([]byte{1}, 33)), "CHECK constraint failed: length(id_hash) = 32"},
+		{"short email", func() auth.Session { s := newSession("y", ""); s.Email = "a@"; return s }(),
+			"CHECK constraint failed: length(email) BETWEEN 3 AND 254"},
+		{"long name", func() auth.Session { s := newSession("z", ""); s.Name = strings.Repeat("n", 201); return s }(),
+			"CHECK constraint failed: length(name) <= 200"},
+		{"long hosted domain", newSession("v", strings.Repeat("d", 254)),
+			"CHECK constraint failed: hosted_domain IS NULL OR length(hosted_domain) BETWEEN 1 AND 253"},
+		{"expiry not after creation", func() auth.Session { s := newSession("w", ""); s.ExpiresAt = s.CreatedAt; return s }(),
+			"CHECK constraint failed: expires_at > created_at"},
 	}
 	for _, tt := range tests {
 		if err := create(t, db, st, tt.s); err == nil || !strings.Contains(err.Error(), tt.want) {
