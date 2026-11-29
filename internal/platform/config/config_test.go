@@ -507,6 +507,10 @@ func TestLoadGoogleClientRejected(t *testing.T) {
 		{"non-ASCII id", "GOOGLE_CLIENT_ID", "clïent", "GOOGLE_CLIENT_ID: must be printable ASCII with no whitespace"},
 		{"DEL in id", "GOOGLE_CLIENT_ID", "client\x7f", "GOOGLE_CLIENT_ID: must be printable ASCII with no whitespace"},
 		{"missing secret", "GOOGLE_CLIENT_SECRET", "", "GOOGLE_CLIENT_SECRET: is required"},
+		{"trailing space in secret", "GOOGLE_CLIENT_SECRET", "secret-value ", reasonSecretPhrase},
+		{"trailing newline in secret", "GOOGLE_CLIENT_SECRET", "secret-value\n", reasonSecretPhrase},
+		{"inner tab in secret", "GOOGLE_CLIENT_SECRET", "secret\tvalue", reasonSecretPhrase},
+		{"non-ASCII secret", "GOOGLE_CLIENT_SECRET", "secr\u00e9t-value", reasonSecretPhrase},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -518,9 +522,16 @@ func TestLoadGoogleClientRejected(t *testing.T) {
 			if err.Error() != tt.want {
 				t.Errorf("error = %q, want the fixed phrase %q", err, tt.want)
 			}
+			if tt.in != "" && strings.Contains(err.Error(), strings.TrimSpace(tt.in)) {
+				t.Errorf("error %q echoes the value", err)
+			}
 		})
 	}
 }
+
+// reasonSecretPhrase is the fixed error for a GOOGLE_CLIENT_SECRET with a
+// byte outside printable ASCII.
+const reasonSecretPhrase = "GOOGLE_CLIENT_SECRET: must be printable ASCII with no whitespace"
 
 // email254 is a syntactically valid email of exactly 254 bytes.
 var email254 = strings.Repeat("a", 64) + "@" + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 61)
@@ -688,6 +699,15 @@ func TestLoadAllowlistNeedsOneList(t *testing.T) {
 		t.Errorf("AllowedEmails = %q, AllowedDomains = %q, want none and [example.com]", cfg.AllowedEmails, cfg.AllowedDomains)
 	}
 
+	// With both lists empty, ADMIN_EMAILS is not also reported as outside
+	// ALLOWED_EMAILS: the missing list is the one mistake.
+	_, err = config.Load(env(withRequired(map[string]string{
+		"ALLOWED_EMAILS": "", "ALLOWED_DOMAINS": "", "ADMIN_EMAILS": "boss@example.com",
+	})))
+	if err == nil || err.Error() != want {
+		t.Errorf("Load with no allow list and an admin: got %v, want only %q", err, want)
+	}
+
 	// A bad ALLOWED_DOMAINS is reported alone, not as a missing list.
 	_, err = config.Load(env(withRequired(map[string]string{"ALLOWED_EMAILS": "", "ALLOWED_DOMAINS": "localhost"})))
 	if err == nil || varError(err, "ALLOWED_EMAILS") != nil || varError(err, "ALLOWED_DOMAINS") == nil {
@@ -747,12 +767,16 @@ func TestLoadAdminEmails(t *testing.T) {
 		})
 	}
 
+	const wantSyntax = "ADMIN_EMAILS: must be a comma-separated list of ASCII email addresses with a dotted domain"
 	for _, tt := range badEmails {
 		t.Run("bad "+tt.name, func(t *testing.T) {
 			t.Parallel()
 			_, err := config.Load(env(withRequired(map[string]string{"ADMIN_EMAILS": tt.in})))
 			if varError(err, "ADMIN_EMAILS") == nil {
 				t.Fatalf("Load(ADMIN_EMAILS=%q): want an ADMIN_EMAILS *VarError, got %v", tt.in, err)
+			}
+			if err.Error() != wantSyntax {
+				t.Errorf("error = %q, want the fixed phrase %q", err, wantSyntax)
 			}
 		})
 	}

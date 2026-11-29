@@ -48,7 +48,7 @@ const (
 	reasonListenAddr = "must be host:port with a port from 1 to 65535"
 	reasonLogLevel   = "must be one of debug, info, warn, error"
 	reasonDataDir    = "must be an absolute path"
-	reasonClientID   = "must be printable ASCII with no whitespace"
+	reasonPrintable  = "must be printable ASCII with no whitespace"
 	reasonEmailList  = "must be a comma-separated list of ASCII email addresses with a dotted domain"
 	reasonDomainList = "must be a comma-separated list of host names with at least one dot"
 	reasonNoAllowed  = "is required when ALLOWED_DOMAINS is empty"
@@ -101,7 +101,7 @@ type Config struct {
 type VarError struct {
 	// Name is the environment variable name.
 	Name string
-	// Reason is a fixed phrase saying what is wrong. It never contains the
+	// Reason is a phrase saying what is wrong that never contains the
 	// variable's value.
 	Reason string
 }
@@ -290,20 +290,35 @@ func parseClientID(raw string) (string, error) {
 	if raw == "" {
 		return "", &VarError{Name: name, Reason: reasonRequired}
 	}
-	for i := 0; i < len(raw); i++ {
-		// Printable ASCII without the space: '!' (0x21) to '~' (0x7E).
-		if raw[i] < '!' || raw[i] > '~' {
-			return "", &VarError{Name: name, Reason: reasonClientID}
-		}
+	if !printableNoSpace(raw) {
+		return "", &VarError{Name: name, Reason: reasonPrintable}
 	}
 	return raw, nil
 }
 
+// parseClientSecret refuses a byte outside printable ASCII, such as a
+// trailing newline pasted with the secret, which Google would reject at the
+// first sign-in instead of at start.
 func parseClientSecret(raw string) (Secret, error) {
+	const name = "GOOGLE_CLIENT_SECRET"
 	if raw == "" {
-		return Secret{}, &VarError{Name: "GOOGLE_CLIENT_SECRET", Reason: reasonRequired}
+		return Secret{}, &VarError{Name: name, Reason: reasonRequired}
+	}
+	if !printableNoSpace(raw) {
+		return Secret{}, &VarError{Name: name, Reason: reasonPrintable}
 	}
 	return NewSecret(raw), nil
+}
+
+// printableNoSpace reports whether every byte of s is printable ASCII
+// without the space: '!' (0x21) to '~' (0x7E).
+func printableNoSpace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '!' || s[i] > '~' {
+			return false
+		}
+	}
+	return true
 }
 
 // parseAllowlist parses ALLOWED_EMAILS, ALLOWED_DOMAINS and ADMIN_EMAILS and
@@ -311,16 +326,18 @@ func parseClientSecret(raw string) (Secret, error) {
 // domains auth.NormalizeDomain, the one grammar of ADR 0007 §1. At least one of the two allow lists
 // must be non-empty, and every admin must be in ALLOWED_EMAILS (ADR 0002 §1).
 // Each check runs only when the lists it reads parsed cleanly, so one typo is
-// reported once.
+// reported once; with both allow lists empty, only that is reported, not the
+// admins outside them.
 func parseAllowlist(rawEmails, rawDomains, rawAdmins string) (emails, domains, admins []string, errs []error) {
 	emails, emailsOK := parseList(rawEmails, auth.NormalizeEmail)
 	domains, domainsOK := parseList(rawDomains, auth.NormalizeDomain)
 	admins, adminsOK := parseList(rawAdmins, auth.NormalizeEmail)
 
+	noList := emailsOK && domainsOK && len(emails) == 0 && len(domains) == 0
 	switch {
 	case !emailsOK:
 		errs = append(errs, &VarError{Name: "ALLOWED_EMAILS", Reason: reasonEmailList})
-	case domainsOK && len(emails) == 0 && len(domains) == 0:
+	case noList:
 		errs = append(errs, &VarError{Name: "ALLOWED_EMAILS", Reason: reasonNoAllowed})
 	}
 	if !domainsOK {
@@ -329,7 +346,7 @@ func parseAllowlist(rawEmails, rawDomains, rawAdmins string) (emails, domains, a
 	switch {
 	case !adminsOK:
 		errs = append(errs, &VarError{Name: "ADMIN_EMAILS", Reason: reasonEmailList})
-	case emailsOK:
+	case emailsOK && !noList:
 		missing := 0
 		for _, a := range admins {
 			if _, found := slices.BinarySearch(emails, a); !found {
