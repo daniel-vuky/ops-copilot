@@ -4,8 +4,10 @@ package httpserver
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 )
@@ -63,21 +65,60 @@ func NewRouter(logger *slog.Logger, ready *Readiness, ui, api http.Handler) *Rou
 
 	return &Router{
 		mux:     mux,
-		handler: requestID(logger, securityHeaders(accessLog(recoverPanic(mux)))),
+		handler: requestID(logger, securityHeaders(apiNoStore(accessLog(recoverPanic(mux))))),
 	}
 }
 
 // Handle registers h for pattern (http.ServeMux syntax). A more specific
-// pattern wins over the fallbacks, so "GET /api/ping" overrides the /api/ 404.
-// Like http.ServeMux.Handle, it panics when pattern conflicts with one already
-// registered; call it before the server starts.
+// pattern wins over the fallbacks, so "GET /oauth/google/start" overrides the
+// /oauth/ 404.
+//
+// Every /api route sits behind the single guard passed to NewRouter as api
+// (ADR 0007 §6), so Handle panics for a pattern whose path, after the
+// optional method and host, is /api or under /api/ (escapes decoded, the path
+// cleaned), and for one whose first path segment is a wildcard, which could
+// match "api". Like http.ServeMux.Handle, it also panics when pattern
+// conflicts with one already registered; call it before the server starts.
 func (r *Router) Handle(pattern string, h http.Handler) {
+	if mayMatchAPI(pattern) {
+		panic(fmt.Sprintf("httpserver: pattern %q could serve /api outside its guard (ADR 0007 §6); mount /api routes through the api handler", pattern))
+	}
 	r.mux.Handle(pattern, h)
 }
 
 // ServeHTTP runs the middleware chain and the route table.
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.handler.ServeHTTP(w, req)
+}
+
+// mayMatchAPI reports whether the http.ServeMux pattern "[METHOD ][HOST]/PATH"
+// could match a path at or under /api: its path, unescaped and cleaned, is
+// /api or under /api/, or its first segment is a wildcard other than {$}.
+// A pattern with no path is left to http.ServeMux, which rejects it.
+func mayMatchAPI(pattern string) bool {
+	rest := pattern
+	if i := strings.IndexAny(rest, " \t"); i >= 0 {
+		rest = strings.TrimLeft(rest[i:], " \t")
+	}
+	i := strings.IndexByte(rest, '/')
+	if i < 0 {
+		return false
+	}
+	p := rest[i:]
+	if u, err := url.PathUnescape(p); err == nil {
+		p = u
+	}
+	p = path.Clean(p)
+	if isAPIPath(p) {
+		return true
+	}
+	first, _, _ := strings.Cut(strings.TrimPrefix(p, "/"), "/")
+	return strings.HasPrefix(first, "{") && first != "{$}"
+}
+
+// isAPIPath reports whether the cleaned path p is /api or under /api/.
+func isAPIPath(p string) bool {
+	return p == "/api" || strings.HasPrefix(p, "/api/")
 }
 
 // notFound answers a machine-facing path that has no handler.

@@ -39,7 +39,7 @@ func TestRequestIDInContext(t *testing.T) {
 
 	r, buf := newTestRouter(t, true, nil)
 	var seen string
-	r.Handle("GET /api/ctx", http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	r.mux.Handle("GET /api/ctx", http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		seen = logging.RequestID(req.Context())
 		logging.FromContext(req.Context()).Info("x")
 		w.WriteHeader(http.StatusNoContent)
@@ -247,7 +247,7 @@ func TestRecoverWritesInternalError(t *testing.T) {
 			t.Parallel()
 
 			r, buf := newTestRouter(t, true, nil)
-			r.Handle("GET "+tt.target, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			r.mux.Handle("GET "+tt.target, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 				panic("kaboom-" + tt.name)
 			}))
 
@@ -350,7 +350,7 @@ func TestRecoverAfterResponseStarted(t *testing.T) {
 			t.Parallel()
 
 			r, buf := newTestRouter(t, true, nil)
-			r.Handle("GET /api/late", tt.handler)
+			r.mux.Handle("GET /api/late", tt.handler)
 
 			rec := &countingRecorder{ResponseRecorder: httptest.NewRecorder()}
 			serveExpectAbort(t, r, rec, "/api/late")
@@ -387,7 +387,7 @@ func TestRecoverInvalidWriteHeaderCode(t *testing.T) {
 	t.Parallel()
 
 	r, buf := newTestRouter(t, true, nil)
-	r.Handle("GET /api/zero", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	r.mux.Handle("GET /api/zero", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(0)
 	}))
 
@@ -408,7 +408,7 @@ func TestRecoverDropsContentHeaders(t *testing.T) {
 	t.Parallel()
 
 	r, _ := newTestRouter(t, true, nil)
-	r.Handle("GET /api/cached", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	r.mux.Handle("GET /api/cached", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		h := w.Header()
 		h.Set("Cache-Control", "public, max-age=3600")
 		h.Set("ETag", `"v1"`)
@@ -439,7 +439,7 @@ func TestRecoverRepanicsAbortHandler(t *testing.T) {
 	t.Parallel()
 
 	r, buf := newTestRouter(t, true, nil)
-	r.Handle("GET /api/abort", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	r.mux.Handle("GET /api/abort", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		panic(http.ErrAbortHandler)
 	}))
 
@@ -465,7 +465,7 @@ func TestHandlerWithoutWriteLoggedAs200(t *testing.T) {
 	t.Parallel()
 
 	r, buf := newTestRouter(t, true, nil)
-	r.Handle("GET /api/silent", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	r.mux.Handle("GET /api/silent", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 
 	rec := serve(r, http.MethodGet, "/api/silent", nil)
 	if rec.Code != http.StatusOK {
@@ -481,7 +481,7 @@ func TestFlushThroughWrapper(t *testing.T) {
 	t.Parallel()
 
 	r, _ := newTestRouter(t, true, nil)
-	r.Handle("GET /api/flush", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	r.mux.Handle("GET /api/flush", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "chunk")
 		w.(http.Flusher).Flush()
 	}))

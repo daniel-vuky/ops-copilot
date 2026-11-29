@@ -62,6 +62,20 @@ func securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+// apiNoStore sets Cache-Control: no-store before next runs on every request
+// whose cleaned path is /api or under /api/ (ADR 0007 §6), so the responses
+// the router makes itself there carry it too: the /api redirect, the mux's
+// path-cleaning redirects, the JSON 404 and the recovered 500. A handler may
+// still replace it.
+func apiNoStore(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isAPIPath(cleanPath(r.URL.Path)) {
+			w.Header().Set("Cache-Control", cacheNoStore)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // newRequestID returns 16 random bytes as 32 lowercase hex characters.
 func newRequestID() string {
 	var b [16]byte
