@@ -14,10 +14,20 @@ import (
 // libc bump on its own (for example by MVS through another dependency) must
 // fail the build (see the package comment in sqlite.go).
 func TestLibcMatchesSQLiteRequirement(t *testing.T) {
-	sqliteVersion := goOutput(t, exec.CommandContext(t.Context(),
-		"go", "list", "-m", "-f", "{{.Version}}", "modernc.org/sqlite"))
-	libcVersion := goOutput(t, exec.CommandContext(t.Context(),
-		"go", "list", "-m", "-f", "{{.Version}}", "modernc.org/libc"))
+	// The template prints " => <path> <version>" for a replaced module, which
+	// moduleVersion rejects.
+	sqliteVersion, err := moduleVersion("modernc.org/sqlite", goOutput(t, exec.CommandContext(t.Context(),
+		"go", "list", "-m", "-f", "{{.Version}}{{with .Replace}} => {{.Path}} {{.Version}}{{end}}",
+		"modernc.org/sqlite")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	libcVersion, err := moduleVersion("modernc.org/libc", goOutput(t, exec.CommandContext(t.Context(),
+		"go", "list", "-m", "-f", "{{.Version}}{{with .Replace}} => {{.Path}} {{.Version}}{{end}}",
+		"modernc.org/libc")))
+	if err != nil {
+		t.Fatal(err)
+	}
 	graph := goOutput(t, exec.CommandContext(t.Context(), "go", "mod", "graph"))
 
 	want, err := requiredLibc(graph, sqliteVersion)
@@ -82,6 +92,37 @@ func TestRequiredLibc(t *testing.T) {
 	}
 }
 
+func TestModuleVersion(t *testing.T) {
+	tests := []struct {
+		name    string
+		out     string
+		want    string
+		wantErr bool
+	}{
+		{name: "plain version", out: "v1.80.1", want: "v1.80.1"},
+		{name: "replaced by another version", out: "v1.80.1 => modernc.org/libc v1.80.0", wantErr: true},
+		{name: "replaced by a local directory", out: "v1.80.1 => ../libc ", wantErr: true},
+		{name: "empty output", out: "", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := moduleVersion("modernc.org/libc", tt.out)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("moduleVersion() = %q, want an error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("moduleVersion() error = %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("moduleVersion() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 // goOutput runs a go command and returns its trimmed standard output.
 func goOutput(t *testing.T, cmd *exec.Cmd) string {
 	t.Helper()
@@ -119,4 +160,19 @@ func requiredLibc(graph, sqliteVersion string) (string, error) {
 		return "", fmt.Errorf("go mod graph: no modernc.org/libc requirement for %s", from)
 	}
 	return found, nil
+}
+
+// moduleVersion returns the version from the output of
+// go list -m -f '{{.Version}}{{with .Replace}} => {{.Path}} {{.Version}}{{end}}'
+// for module. A replaced module fails: the version go list reports is not
+// the code that gets compiled, so the pin check would compare the wrong
+// versions.
+func moduleVersion(module, out string) (string, error) {
+	if strings.Contains(out, " => ") {
+		return "", fmt.Errorf("%s is replaced (%s): the pin check needs the unreplaced module", module, out)
+	}
+	if out == "" {
+		return "", fmt.Errorf("go list -m %s: no version", module)
+	}
+	return out, nil
 }
