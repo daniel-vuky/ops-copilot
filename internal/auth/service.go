@@ -41,6 +41,9 @@ const (
 	ReasonStoreError         = "store_error"
 	ReasonBusy               = "busy"
 	ReasonRateLimited        = "rate_limited"
+	// ReasonCancelled: the callback's context ended while it waited for
+	// an exchange slot, usually because the browser went away.
+	ReasonCancelled = "cancelled"
 )
 
 var (
@@ -81,8 +84,24 @@ type Service struct {
 	slotWait time.Duration
 }
 
-// NewService returns a Service over d.
+// NewService returns a Service over d. It panics when a required
+// dependency is nil, so a wiring mistake fails at start, not at the first
+// sign-in.
 func NewService(d ServiceDeps) *Service {
+	for _, dep := range []struct {
+		name    string
+		missing bool
+	}{
+		{"Sessions", d.Sessions == nil},
+		{"Provider", d.Provider == nil},
+		{"Tx", d.Tx == nil},
+		{"Clock", d.Clock == nil},
+		{"Sealer", d.Sealer == nil},
+	} {
+		if dep.missing {
+			panic("auth: NewService: ServiceDeps." + dep.name + " is nil")
+		}
+	}
 	return &Service{
 		sessions:  d.Sessions,
 		provider:  d.Provider,
@@ -181,7 +200,7 @@ func (s *Service) StartLogin(ctx context.Context, target ReturnTarget) (loginCoo
 //
 // In order: the cookie must open and be pending; state must match it,
 // compared in constant time before anything else is done with the
-// callback; oauthError must be empty; the code exchange must succeed
+// callback; oauthError must be empty and code set; the code exchange must succeed
 // within its slot (at most 4 at once, a 5 s wait for a slot, 10 s for the
 // exchange); the email must be verified; the allowlist must admit it. Only
 // then does one Write delete oldSession and insert the new session, valid 7
@@ -206,7 +225,8 @@ func (s *Service) FinishLogin(ctx context.Context, loginCookie, state, code, oau
 	if p.State == "" || subtle.ConstantTimeCompare([]byte(state), []byte(p.State)) != 1 {
 		return s.failed(returnTo, ReasonStateMismatch), loginFailed(ReasonStateMismatch)
 	}
-	if oauthError != "" {
+	// A callback without a code is a provider error too, and takes no slot.
+	if oauthError != "" || code == "" {
 		return s.failed(returnTo, ReasonProviderError), loginFailed(ReasonProviderError)
 	}
 
@@ -299,7 +319,8 @@ func (s *Service) SignInResult(loginCookie string) Result {
 // exchange runs the provider's code exchange in one of the maxExchanges
 // slots. It waits up to slotWait for a slot and gives the exchange
 // exchangeTimeout. It returns the identity, or a reason code: busy when no
-// slot came free, exchange_failed when the exchange failed. The provider's
+// slot came free, cancelled when ctx ended first, exchange_failed when the
+// exchange failed. The provider's
 // error is dropped here so its text cannot reach a log.
 func (s *Service) exchange(ctx context.Context, code, verifier, nonce string) (Identity, string) {
 	select {
@@ -312,7 +333,7 @@ func (s *Service) exchange(ctx context.Context, code, verifier, nonce string) (I
 		case <-timer.C:
 			return Identity{}, ReasonBusy
 		case <-ctx.Done():
-			return Identity{}, ReasonBusy
+			return Identity{}, ReasonCancelled
 		}
 	}
 	defer func() { <-s.slots }()
@@ -370,11 +391,17 @@ func (s *Service) failed(returnTo, reason string) Finish {
 	return Finish{OutcomeCookie: cookie, ReturnTo: to, Reason: reason}
 }
 
-// outcome seals p, an outcome payload, to open for 10 minutes. It returns
-// the cookie and p.ReturnTo, or an empty cookie and "/" when sealing fails.
+// outcome seals p, an outcome payload, to open for 10 minutes. When the
+// payload is too large for its target it is sealed again for "/", keeping
+// its kind and email, so a refusal is still shown. It returns the cookie
+// and the target it holds, or an empty cookie and "/" when sealing fails.
 func (s *Service) outcome(p LoginPayload) (cookie, returnTo string) {
 	p.Exp = s.clock.Now().Add(loginTTL)
 	cookie, err := s.seal(p)
+	if errors.Is(err, ErrSealTooLarge) {
+		p.ReturnTo = RootTarget().String()
+		cookie, err = s.seal(p)
+	}
 	if err != nil {
 		return "", RootTarget().String()
 	}

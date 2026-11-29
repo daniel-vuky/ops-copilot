@@ -524,6 +524,41 @@ func TestFinishLoginSealFailure(t *testing.T) {
 	}
 }
 
+// holdSlots makes the provider block and starts four FinishLogin calls that
+// hold every exchange slot. It returns once all four are inside Exchange.
+// release lets them finish and returns their errors.
+func holdSlots(t *testing.T, f *fixture) (release func() []error) {
+	t.Helper()
+	f.provider.mu.Lock()
+	f.provider.entered = make(chan struct{}, 8)
+	f.provider.block = make(chan struct{})
+	f.provider.mu.Unlock()
+
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range 4 {
+		cookie, state := f.start(t, "/alerts")
+		wg.Go(func() {
+			_, errs[i] = f.svc.FinishLogin(context.Background(), cookie, state, "c", "", "")
+		})
+	}
+	for range 4 {
+		select {
+		case <-f.provider.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("four exchanges did not start")
+		}
+	}
+	return func() []error {
+		f.provider.mu.Lock()
+		close(f.provider.block)
+		f.provider.block = nil
+		f.provider.mu.Unlock()
+		wg.Wait()
+		return errs
+	}
+}
+
 // TestFinishLoginBusy holds the four exchange slots and checks that a fifth
 // callback fails with busy after the slot wait, without calling Exchange.
 func TestFinishLoginBusy(t *testing.T) {
@@ -531,30 +566,13 @@ func TestFinishLoginBusy(t *testing.T) {
 	f := newFixture(t)
 	const wait = 50 * time.Millisecond
 	f.svc.SetSlotWaitForTest(wait)
-	f.provider.entered = make(chan struct{})
-	f.provider.block = make(chan struct{})
-
-	type login struct{ cookie, state string }
-	logins := make([]login, 6)
-	for i := range logins {
-		c, s := f.start(t, "/alerts")
-		logins[i] = login{c, s}
-	}
-
-	var wg sync.WaitGroup
-	errs := make([]error, 4)
-	for i := range 4 {
-		wg.Go(func() {
-			_, errs[i] = f.svc.FinishLogin(context.Background(), logins[i].cookie, logins[i].state, "c", "", "")
-		})
-	}
-	for range 4 {
-		<-f.provider.entered
-	}
+	cookie, state := f.start(t, "/alerts")
+	later, laterState := f.start(t, "/alerts")
+	release := holdSlots(t, f)
 
 	began := time.Now()
-	fin, err := f.svc.FinishLogin(context.Background(), logins[4].cookie, logins[4].state, "c", "", "")
-	if !errors.Is(err, auth.ErrLoginFailed) || fin.Reason != "busy" {
+	fin, err := f.svc.FinishLogin(context.Background(), cookie, state, "c", "", "")
+	if !errors.Is(err, auth.ErrLoginFailed) || fin.Reason != auth.ReasonBusy {
 		t.Errorf("fifth FinishLogin = %+v, %v; want busy", fin, err)
 	}
 	if waited := time.Since(began); waited < wait {
@@ -567,20 +585,168 @@ func TestFinishLoginBusy(t *testing.T) {
 		t.Errorf("Exchange calls = %d, want 4", n)
 	}
 
-	close(f.provider.block)
-	wg.Wait()
-	for i, err := range errs {
+	for i, err := range release() {
 		if err != nil {
 			t.Errorf("FinishLogin %d: %v", i, err)
 		}
 	}
 
 	// The slots are free again.
-	f.provider.mu.Lock()
-	f.provider.block = nil
-	f.provider.mu.Unlock()
-	if _, err := f.svc.FinishLogin(context.Background(), logins[5].cookie, logins[5].state, "c", "", ""); err != nil {
+	if _, err := f.svc.FinishLogin(context.Background(), later, laterState, "c", "", ""); err != nil {
 		t.Errorf("FinishLogin after the slots freed: %v", err)
+	}
+}
+
+// TestFinishLoginCancelledWhileWaiting checks that a callback whose context
+// ends while it waits for a slot fails as cancelled, not busy.
+func TestFinishLoginCancelledWhileWaiting(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.svc.SetSlotWaitForTest(time.Minute)
+	cookie, state := f.start(t, "/alerts")
+	release := holdSlots(t, f)
+	defer release()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+	fin, err := f.svc.FinishLogin(ctx, cookie, state, "c", "", "")
+	if !errors.Is(err, auth.ErrLoginFailed) || fin.Reason != auth.ReasonCancelled {
+		t.Errorf("FinishLogin = %+v, %v; want cancelled", fin, err)
+	}
+	if auth.ReasonCancelled != "cancelled" {
+		t.Errorf("ReasonCancelled = %q, want cancelled", auth.ReasonCancelled)
+	}
+	if fin.ReturnTo != "/alerts" {
+		t.Errorf("ReturnTo = %q, want /alerts", fin.ReturnTo)
+	}
+	if n := len(f.provider.Exchanges()); n != 4 {
+		t.Errorf("Exchange calls = %d, want 4", n)
+	}
+}
+
+// TestFinishLoginRefusedNearLimitTarget checks that a refused outcome too
+// large for its target falls back to "/" and keeps the refusal and email.
+func TestFinishLoginRefusedNearLimitTarget(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	// The longest valid email: 64 + 1 + 63 + 1 + 63 + 1 + 56 + 4 = 253 bytes.
+	email := strings.Repeat("a", 64) + "@" + strings.Repeat("b", 63) + "." +
+		strings.Repeat("c", 63) + "." + strings.Repeat("d", 56) + ".org"
+	if _, ok := auth.NormalizeEmail(email); !ok {
+		t.Fatal("test email does not normalise")
+	}
+	f.provider.identity = auth.Identity{Email: email, EmailVerified: true}
+
+	// The longest target of quotes (each escaped to two bytes in JSON) whose
+	// pending cookie still seals: the refused payload, whose email is
+	// longer than the pending state, nonce and verifier, then does not.
+	var cookie, state, target string
+	for n := auth.MaxSealedLen / 2; n > 0; n-- {
+		target = "/" + strings.Repeat(`"`, n)
+		c, _, err := f.svc.StartLogin(context.Background(), auth.ReturnTargetForTest(target))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.open(t, c).ReturnTo == target {
+			cookie, state = c, f.provider.LastAuth().state
+			break
+		}
+	}
+	if cookie == "" {
+		t.Fatal("no near-limit target found")
+	}
+	if _, err := f.sealer.Seal(auth.LoginPayload{
+		Kind: auth.LoginRefused, Email: email, ReturnTo: target, Exp: t0.Add(time.Minute),
+	}); !errors.Is(err, auth.ErrSealTooLarge) {
+		t.Fatalf("refused payload for the target seals (%v); the test needs it too large", err)
+	}
+
+	fin, err := f.svc.FinishLogin(context.Background(), cookie, state, "c", "", "")
+	if !errors.Is(err, auth.ErrNotAllowed) {
+		t.Fatalf("err = %v, want ErrNotAllowed", err)
+	}
+	if fin.ReturnTo != "/" || fin.Reason != auth.ReasonNotAllowed {
+		t.Errorf("Finish = {ReturnTo %q Reason %q}, want / and not_allowed", fin.ReturnTo, fin.Reason)
+	}
+	p := f.open(t, fin.OutcomeCookie)
+	if p.Kind != auth.LoginRefused || p.Email != email || p.ReturnTo != "/" {
+		t.Errorf("outcome = {%q %q %q}, want refused with the email for /", p.Kind, p.Email, p.ReturnTo)
+	}
+}
+
+func TestFinishLoginEmptyCode(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	cookie, state := f.start(t, "/alerts")
+
+	fin, err := f.svc.FinishLogin(context.Background(), cookie, state, "", "", "")
+	if !errors.Is(err, auth.ErrLoginFailed) || fin.Reason != auth.ReasonProviderError {
+		t.Errorf("FinishLogin = %+v, %v; want provider_error", fin, err)
+	}
+	if n := len(f.provider.Exchanges()); n != 0 {
+		t.Errorf("Exchange calls = %d, want 0", n)
+	}
+	if n := f.tx.Writes(); n != 0 {
+		t.Errorf("Writes = %d, want 0", n)
+	}
+}
+
+func TestFinishLoginRefusedEmailFallback(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct{ name, raw, want string }{
+		{"normalised", "Stranger@Example.ORG", "stranger@example.org"},
+		{"control and bidi characters dropped", "Bad\x00Name@Example.ORG\u202e", "badname@example.org"},
+		{"non-ASCII kept, never folded", "\u212Aelvin@Example.ORG", "\u212Aelvin@example.org"},
+		{"cut to 254 bytes", strings.Repeat("\u00e9", 200) + "@example.org", strings.Repeat("\u00e9", 127)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			f.provider.identity = auth.Identity{Email: tt.raw, EmailVerified: true}
+			cookie, state := f.start(t, "/")
+
+			fin, err := f.svc.FinishLogin(context.Background(), cookie, state, "c", "", "")
+			if !errors.Is(err, auth.ErrNotAllowed) {
+				t.Fatalf("err = %v, want ErrNotAllowed", err)
+			}
+			if got := f.svc.SignInResult(fin.OutcomeCookie); got != (auth.Result{State: auth.SignInRefused, Email: tt.want}) {
+				t.Errorf("SignInResult = %+v, want refused %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNewServicePanicsOnMissingDependency(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	full := auth.ServiceDeps{
+		Sessions: f.sessions, Provider: f.provider, Tx: f.tx,
+		Clock: f.clock, Allowlist: testAllowlist(), Sealer: f.sealer,
+	}
+	tests := []struct {
+		field string
+		clear func(d *auth.ServiceDeps)
+	}{
+		{"Sessions", func(d *auth.ServiceDeps) { d.Sessions = nil }},
+		{"Provider", func(d *auth.ServiceDeps) { d.Provider = nil }},
+		{"Tx", func(d *auth.ServiceDeps) { d.Tx = nil }},
+		{"Clock", func(d *auth.ServiceDeps) { d.Clock = nil }},
+		{"Sealer", func(d *auth.ServiceDeps) { d.Sealer = nil }},
+	}
+	for _, tt := range tests {
+		d := full
+		tt.clear(&d)
+		func() {
+			defer func() {
+				r := recover()
+				if msg, _ := r.(string); !strings.Contains(msg, tt.field) {
+					t.Errorf("NewService without %s: recovered %v, want a panic naming %s", tt.field, r, tt.field)
+				}
+			}()
+			auth.NewService(d)
+		}()
 	}
 }
 

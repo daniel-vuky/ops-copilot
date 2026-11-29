@@ -177,8 +177,10 @@ type fakeProvider struct {
 	authCalls   []authCodeCall
 	exchanges   []exchangeCall
 
-	// When block is set, Exchange sends on entered and waits for block to
-	// close (or ctx to end).
+	// When block is set, Exchange sends on entered (buffered, so an
+	// unexpected extra call never blocks there) and waits for block to
+	// close, ctx to end or blockLimit to pass, whichever comes first; the
+	// limit turns a regression into a failure instead of a hang.
 	entered chan struct{}
 	block   chan struct{}
 }
@@ -209,6 +211,8 @@ func (p *fakeProvider) Exchange(ctx context.Context, code, verifier, nonce strin
 		case <-block:
 		case <-ctx.Done():
 			return auth.Identity{}, ctx.Err()
+		case <-time.After(blockLimit):
+			return auth.Identity{}, errBlockedTooLong
 		}
 	}
 	return id, err
@@ -227,3 +231,8 @@ func (p *fakeProvider) Exchanges() []exchangeCall {
 }
 
 var errFake = errors.New("fake failure")
+
+// blockLimit bounds how long a blocking fake Exchange waits.
+const blockLimit = 2 * time.Second
+
+var errBlockedTooLong = errors.New("fake exchange blocked too long")

@@ -4,6 +4,10 @@ import "context"
 
 // IdentityProvider is the OpenID Connect provider people sign in with
 // (Google, ADR 0002 §4). The adapter lives in internal/auth/adapters/google.
+//
+// Both methods make network calls and must return promptly, with an error,
+// once ctx ends: the Service bounds each Exchange with a deadline and holds
+// one of a few exchange slots while it runs.
 type IdentityProvider interface {
 	// AuthCodeURL returns the URL that sends the browser to the provider
 	// with state, nonce and the S256 challenge the adapter derives from
