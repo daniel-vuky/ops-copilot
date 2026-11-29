@@ -1,6 +1,7 @@
 package httpapi_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/daniel-vuky/ops-copilot/internal/auth"
 	"github.com/daniel-vuky/ops-copilot/internal/auth/adapters/httpapi"
@@ -94,7 +96,7 @@ func TestStart(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 
-	for _, method := range []string{http.MethodGet, http.MethodHead} {
+	for _, method := range []string{http.MethodGet} {
 		resp := e.do(request(method, startPath+"?return_to=%2Fprojects%3Fx%3D1"))
 		if resp.StatusCode != http.StatusFound {
 			t.Fatalf("%s start status = %d, want 302", method, resp.StatusCode)
@@ -122,7 +124,8 @@ func TestStart(t *testing.T) {
 func TestStartProviderDown(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.provider.authErr = errors.New("discovery down")
+	// A long error text with a multi-byte rune across the 256-byte cut.
+	e.provider.authErr = errors.New("discovery down " + strings.Repeat("x", 240) + strings.Repeat("é", 20))
 
 	resp := e.do(request(http.MethodGet, startPath+"?return_to=%2Fprojects"))
 	if resp.StatusCode != http.StatusFound {
@@ -140,6 +143,58 @@ func TestStartProviderDown(t *testing.T) {
 	if got := e.result(loginOf(t, resp)); got["state"] != "failed" || len(got) != 1 {
 		t.Errorf("result = %v, want failed", got)
 	}
+
+	lines := signInLines(t, e.logs.String())
+	if len(lines) != 1 {
+		t.Fatalf("sign-in log lines = %v, want one", lines)
+	}
+	l := lines[0]
+	if l["outcome"] != "failed" || l["reason"] != "provider_unavailable" || l["level"] != "INFO" {
+		t.Errorf("sign-in line = %v, want INFO failed provider_unavailable", l)
+	}
+	msg, _ := l["error"].(string)
+	if !strings.HasPrefix(msg, "auth: identity provider unavailable") && !strings.Contains(msg, "discovery down") {
+		t.Errorf("error = %q, want the provider's error", msg)
+	}
+	if len(msg) > 256 || !utf8.ValidString(msg) || strings.ContainsRune(msg, utf8.RuneError) {
+		t.Errorf("error is %d bytes or invalid UTF-8, want at most 256 valid bytes: %q", len(msg), msg)
+	}
+}
+
+func TestStartProviderDownCancelledNotLogged(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.provider.authErr = errors.New("discovery down")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	resp := e.do(request(http.MethodGet, startPath+"?return_to=%2Fprojects").WithContext(ctx))
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want 302", resp.StatusCode)
+	}
+	if lines := signInLines(t, e.logs.String()); len(lines) != 0 {
+		t.Errorf("sign-in log lines = %v, want none for a cancelled request", lines)
+	}
+}
+
+func TestCallbackStoreErrorLoggedAtError(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.sessions.setCreateErr(errStore)
+	login, state := e.start("/projects")
+
+	resp := e.callback("192.0.2.1:1234", state, login)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want 302", resp.StatusCode)
+	}
+	if got := e.result(loginOf(t, resp)); got["state"] != "failed" {
+		t.Errorf("result = %v, want failed", got)
+	}
+	lines := signInLines(t, e.logs.String())
+	if len(lines) != 1 || lines[0]["level"] != "ERROR" || lines[0]["reason"] != auth.ReasonStoreError {
+		t.Errorf("sign-in lines = %v, want one ERROR store_error", lines)
+	}
+	assertLogsClean(t, e.logs.String(), state, login.Value)
 }
 
 func TestStartBadTargetGoesHome(t *testing.T) {
@@ -377,11 +432,14 @@ func TestOAuthRoutesRefuseOtherMethods(t *testing.T) {
 	e := newEnv(t)
 
 	for _, p := range []string{startPath, callbackPath, resultPath} {
-		for _, m := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		for _, m := range []string{http.MethodHead, http.MethodPost, http.MethodPut, http.MethodDelete} {
 			resp := e.do(request(m, p))
 			assertJSONError(t, resp, http.StatusMethodNotAllowed, "method_not_allowed")
-			if got := resp.Header.Get("Allow"); got != "GET, HEAD" {
-				t.Errorf("%s %s Allow = %q, want GET, HEAD", m, p, got)
+			if got := resp.Header.Get("Allow"); got != "GET" {
+				t.Errorf("%s %s Allow = %q, want GET", m, p, got)
+			}
+			if len(resp.Cookies()) != 0 {
+				t.Errorf("%s %s set cookies %v", m, p, resp.Header.Values("Set-Cookie"))
 			}
 			assertNoStore(t, resp)
 		}
@@ -391,15 +449,31 @@ func TestOAuthRoutesRefuseOtherMethods(t *testing.T) {
 	}
 }
 
-func TestCallbackHead(t *testing.T) {
+func TestHeadRefusedOnSignInRoutes(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	login, state := e.start("/projects")
 
-	req := request(http.MethodHead, callbackPath+"?state="+url.QueryEscape(state)+"&code=c", login)
-	resp := e.do(req)
-	if resp.StatusCode != http.StatusFound {
-		t.Fatalf("HEAD callback status = %d, want 302", resp.StatusCode)
+	for _, target := range []string{
+		startPath + "?return_to=%2Fprojects",
+		callbackPath + "?state=" + url.QueryEscape(state) + "&code=c",
+	} {
+		resp := e.do(request(http.MethodHead, target, login))
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("HEAD %s status = %d, want 405", target, resp.StatusCode)
+		}
+		if got := resp.Header.Get("Allow"); got != "GET" {
+			t.Errorf("HEAD %s Allow = %q, want GET", target, got)
+		}
+		if len(resp.Cookies()) != 0 {
+			t.Errorf("HEAD %s set cookies %v", target, resp.Header.Values("Set-Cookie"))
+		}
+		assertNoStore(t, resp)
 	}
-	assertNoStore(t, resp)
+	if e.provider.Exchanges() != 0 {
+		t.Errorf("exchanges = %d, want 0", e.provider.Exchanges())
+	}
+	if e.sessions.count() != 0 {
+		t.Error("HEAD callback stored a session")
+	}
 }

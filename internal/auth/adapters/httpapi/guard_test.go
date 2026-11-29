@@ -31,7 +31,6 @@ func TestGuardUnauthenticated(t *testing.T) {
 		name   string
 		cookie func(e *env) *http.Cookie
 	}{
-		{"no cookie", func(*env) *http.Cookie { return nil }},
 		{"empty", func(*env) *http.Cookie { return sessionC("") }},
 		{"malformed", func(*env) *http.Cookie { return sessionC("not-a-token") }},
 		{"unknown", func(*env) *http.Cookie {
@@ -59,6 +58,73 @@ func TestGuardUnauthenticated(t *testing.T) {
 			assertJSONError(t, resp, http.StatusUnauthorized, "unauthenticated")
 			assertCleared(t, resp, sessionCookie)
 			assertNoStore(t, resp)
+		})
+	}
+}
+
+// TestGuardNoCookieSetsNoCookie checks that a request without a session
+// cookie is not answered with a clearing Set-Cookie, which could race a
+// fresh session cookie from a concurrent callback.
+func TestGuardNoCookieSetsNoCookie(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+
+	for _, req := range []*http.Request{
+		request(http.MethodGet, "/api/me"),
+		request(http.MethodGet, "/api/me", reqCookie(loginCookie, "x")),
+	} {
+		resp := e.do(req)
+		assertJSONError(t, resp, http.StatusUnauthorized, "unauthenticated")
+		if got := resp.Header.Values("Set-Cookie"); len(got) != 0 {
+			t.Errorf("Set-Cookie = %q, want none without a session cookie", got)
+		}
+		assertNoStore(t, resp)
+	}
+}
+
+func TestSignOutStoreErrorKeepsCookie(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	id := e.session(memberEmail)
+	e.sessions.setDeleteErr(errStore)
+
+	req := request(http.MethodPost, "/api/auth/signout", sessionC(id))
+	req.Header.Set("X-CSRF-Token", auth.CSRFToken(id))
+	resp := e.do(req)
+	assertJSONError(t, resp, http.StatusInternalServerError, "internal")
+	if got := resp.Header.Values("Set-Cookie"); len(got) != 0 {
+		t.Errorf("Set-Cookie = %q, want the cookie kept", got)
+	}
+	assertNoStore(t, resp)
+	if !e.sessions.has(id) {
+		t.Error("session gone after a failed sign-out")
+	}
+}
+
+func TestHandleAPIRefusesPatternsOutsideAPI(t *testing.T) {
+	t.Parallel()
+
+	for _, p := range []string{
+		"/me", "GET /me", "/api", "GET /api", "/api/", "GET /api/", "example.com/api/",
+		"GET example.com/x", "/apix/y", "POST /oauth/google/x",
+	} {
+		t.Run(p, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			defer func() {
+				if recover() == nil {
+					t.Errorf("HandleAPI(%q) did not panic", p)
+				}
+			}()
+			e.h.HandleAPI(p, http.NotFoundHandler())
+		})
+	}
+
+	for _, p := range []string{"GET /api/x", "/api/y", "POST /api/z/{id}", "GET example.com/api/w"} {
+		t.Run(p, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			e.h.HandleAPI(p, http.NotFoundHandler())
 		})
 	}
 }

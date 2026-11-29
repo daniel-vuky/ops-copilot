@@ -63,9 +63,11 @@ func (fakeTx) Write(ctx context.Context, fn func(ctx context.Context) error) err
 // memSessions is an in-memory auth.SessionStore. When err is set,
 // SessionByHash fails with it.
 type memSessions struct {
-	mu   sync.Mutex
-	rows map[string]auth.Session
-	err  error
+	mu        sync.Mutex
+	rows      map[string]auth.Session
+	err       error // SessionByHash fails with it
+	createErr error // CreateSession fails with it
+	deleteErr error // DeleteSession fails with it
 }
 
 func newMemSessions() *memSessions {
@@ -75,6 +77,9 @@ func newMemSessions() *memSessions {
 func (m *memSessions) CreateSession(_ context.Context, s auth.Session) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.createErr != nil {
+		return m.createErr
+	}
 	m.rows[string(s.IDHash)] = s
 	return nil
 }
@@ -95,6 +100,9 @@ func (m *memSessions) SessionByHash(_ context.Context, idHash []byte, now time.T
 func (m *memSessions) DeleteSession(_ context.Context, idHash []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.deleteErr != nil {
+		return m.deleteErr
+	}
 	delete(m.rows, string(idHash))
 	return nil
 }
@@ -110,6 +118,18 @@ func (m *memSessions) count() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.rows)
+}
+
+func (m *memSessions) setCreateErr(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.createErr = err
+}
+
+func (m *memSessions) setDeleteErr(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.deleteErr = err
 }
 
 func (m *memSessions) setErr(err error) {

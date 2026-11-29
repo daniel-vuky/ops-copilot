@@ -6,8 +6,11 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/daniel-vuky/ops-copilot/internal/auth"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
@@ -16,8 +19,8 @@ import (
 )
 
 // Route patterns of this package. The /oauth/google/* patterns carry no
-// method, so a wrong method reaches oauthRoute and gets a 405 rather than
-// the router's /oauth/ 404.
+// method, so any method other than GET (HEAD included) reaches oauthRoute
+// and gets a 405 rather than the router's /oauth/ 404.
 const (
 	startPattern    = "/oauth/google/start"
 	callbackPattern = "/oauth/google/callback"
@@ -25,8 +28,20 @@ const (
 	mePattern       = "GET /api/me"
 	signOutPattern  = "POST /api/auth/signout"
 
-	// signInMessage is the message of the one log line per callback.
+	// signInMessage is the message of the one log line per sign-in outcome.
 	signInMessage = "sign-in"
+
+	// reasonProviderUnavailable is the reason of a start the provider could
+	// not serve; reasonStartFailed of a start that failed for any other
+	// reason (such as crypto/rand or sealing).
+	reasonProviderUnavailable = "provider_unavailable"
+	reasonStartFailed         = "start_failed"
+
+	// maxLoggedError is the most bytes of an error text a sign-in line keeps.
+	maxLoggedError = 256
+
+	// apiPrefix is the path prefix every HandleAPI pattern must have.
+	apiPrefix = "/api/"
 )
 
 // Options configure Handlers.
@@ -81,12 +96,34 @@ func (h *Handlers) RegisterOAuth(r *httpserver.Router) {
 	r.Handle(resultPattern, oauthRoute(h.result))
 }
 
-// HandleAPI registers handler for pattern (http.ServeMux syntax, a path
-// under /api/) on the inner mux behind the guard. Give the method in the
-// pattern so a wrong method answers JSON 405. Call it before the server
-// starts.
+// HandleAPI registers handler for pattern (http.ServeMux syntax) on the
+// inner mux behind the guard. Give the method in the pattern so a wrong
+// method answers JSON 405. Call it before the server starts.
+//
+// The pattern's path, after the optional method and host, must lie under
+// /api/ and must not be the /api/ subtree itself, which the JSON 404 and
+// 405 fallback owns; HandleAPI panics otherwise, since such a route would
+// never be reached or would replace the fallback. Like
+// http.ServeMux.Handle, it also panics on a conflicting pattern.
 func (h *Handlers) HandleAPI(pattern string, handler http.Handler) {
+	if p := patternPath(pattern); !strings.HasPrefix(p, apiPrefix) || p == apiPrefix {
+		panic(fmt.Sprintf("httpapi: pattern %q is not a route under %s", pattern, apiPrefix))
+	}
 	h.mux.Handle(pattern, handler)
+}
+
+// patternPath returns the path of the http.ServeMux pattern
+// "[METHOD ][HOST]/PATH", or "" when it has none.
+func patternPath(pattern string) string {
+	rest := pattern
+	if i := strings.IndexAny(rest, " \t"); i >= 0 {
+		rest = strings.TrimLeft(rest[i:], " \t")
+	}
+	i := strings.IndexByte(rest, '/')
+	if i < 0 {
+		return ""
+	}
+	return rest[i:]
 }
 
 // API returns the handler of all of /api: the guard in front of the inner
@@ -95,13 +132,15 @@ func (h *Handlers) API() http.Handler {
 	return h.guard(h.mux)
 }
 
-// oauthRoute sets Cache-Control: no-store and lets only GET and HEAD
-// through to next; any other method gets a JSON 405.
+// oauthRoute sets Cache-Control: no-store and lets only GET through to
+// next. Any other method, HEAD included, gets a JSON 405 with Allow: GET and
+// no cookie, so a HEAD (such as a link prefetcher's) never starts or
+// finishes a sign-in.
 func oauthRoute(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", cacheNoStore)
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
 			httpserver.WriteJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
 			return
 		}
@@ -117,11 +156,7 @@ func (h *Handlers) start(w http.ResponseWriter, r *http.Request) {
 	target := auth.SPAReturnTarget(r.URL.Query().Get("return_to"))
 	login, redirectURL, err := h.svc.StartLogin(r.Context(), target)
 	if err != nil {
-		// The error names the provider's fault (such as failed discovery),
-		// never a person, state or code.
-		h.requestLogger(r.Context()).LogAttrs(r.Context(), slog.LevelWarn, "sign-in start failed",
-			slog.Bool("provider_unavailable", errors.Is(err, auth.ErrProviderUnavailable)),
-			slog.String("error", err.Error()))
+		h.logStartFailure(r.Context(), err)
 		if login != "" {
 			setCookie(w, loginCookieName, login, loginMaxAge)
 		} else {
@@ -178,13 +213,49 @@ func (h *Handlers) callback(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, auth.ErrNotAllowed) {
 		outcome = "refused"
 	}
+	level := slog.LevelInfo
 	attrs := []slog.Attr{slog.String("outcome", outcome), slog.String("reason", fin.Reason)}
 	if fin.Reason == auth.ReasonStoreError && err != nil {
 		// Only a store error carries its cause; it holds no identity.
-		attrs = append(attrs, slog.String("error", err.Error()))
+		level = slog.LevelError
+		attrs = append(attrs, slog.String("error", loggedError(err)))
 	}
-	h.requestLogger(ctx).LogAttrs(ctx, slog.LevelInfo, signInMessage, attrs...)
+	h.requestLogger(ctx).LogAttrs(ctx, level, signInMessage, attrs...)
 	redirect(w, returnTo)
+}
+
+// logStartFailure writes the sign-in line of a start that failed: outcome
+// failed, reason provider_unavailable (info) or start_failed (error), and
+// the error text cut to maxLoggedError bytes. The error names the
+// provider's or the process's fault (such as failed discovery), never a
+// person, state or code. Nothing is logged once the request is cancelled:
+// the client left, and a discovery cut short says nothing about Google.
+func (h *Handlers) logStartFailure(ctx context.Context, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	level, reason := slog.LevelError, reasonStartFailed
+	if errors.Is(err, auth.ErrProviderUnavailable) {
+		level, reason = slog.LevelInfo, reasonProviderUnavailable
+	}
+	h.requestLogger(ctx).LogAttrs(ctx, level, signInMessage,
+		slog.String("outcome", "failed"),
+		slog.String("reason", reason),
+		slog.String("error", loggedError(err)))
+}
+
+// loggedError returns err's text as valid UTF-8 cut to maxLoggedError
+// bytes on a rune boundary.
+func loggedError(err error) string {
+	s := strings.ToValidUTF8(err.Error(), "")
+	if len(s) <= maxLoggedError {
+		return s
+	}
+	n := maxLoggedError
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // resultBody is the JSON of GET /oauth/google/result.

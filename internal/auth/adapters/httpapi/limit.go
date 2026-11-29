@@ -26,6 +26,10 @@ const (
 // limiter counts requests per client address in fixed windows, in memory.
 // IPv6 addresses count per /64, and the zero netip.Addr (an address that
 // could not be read) is one shared bucket. It is safe for concurrent use.
+//
+// Fixed windows can admit up to twice the limit (20) within 60 s across a
+// window boundary. That is accepted: the 4-slot exchange cap of the service
+// bounds the load either way.
 type limiter struct {
 	limit   int
 	window  time.Duration

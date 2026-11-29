@@ -83,7 +83,12 @@ func (h *Handlers) guard(next http.Handler) http.Handler {
 			return
 		}
 		if !ok {
-			clearCookie(w, sessionCookieName)
+			// Clear only a cookie the request presented: a clearing
+			// Set-Cookie on a cookie-less request could race, and erase, a
+			// fresh session cookie set by a concurrent callback.
+			if _, err := r.Cookie(sessionCookieName); err == nil {
+				clearCookie(w, sessionCookieName)
+			}
 			httpserver.WriteJSONError(w, http.StatusUnauthorized, "unauthenticated", "sign in required")
 			return
 		}
@@ -148,9 +153,10 @@ func (h *Handlers) signOut(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) fallback(w http.ResponseWriter, r *http.Request) {
 	var allow []string
 	for _, m := range probeMethods {
-		probe := r.Clone(r.Context())
+		// A shallow copy is enough: Handler only reads the request.
+		probe := *r
 		probe.Method = m
-		if _, pattern := h.mux.Handler(probe); pattern != "" && pattern != apiFallback {
+		if _, pattern := h.mux.Handler(&probe); pattern != "" && pattern != apiFallback {
 			allow = append(allow, m)
 		}
 	}
