@@ -97,6 +97,52 @@ describe("apiFetch", () => {
     expect(queryClient.getQueryData(meQueryKey)).toEqual(testMe);
   });
 
+  it("marks me stale on a 403 csrf so the next attempt gets a fresh token", async () => {
+    cacheMe();
+    mockFetch(() => apiError(403, "csrf"));
+
+    await expect(apiFetch("/api/thing", { method: "POST" })).rejects.toMatchObject({
+      status: 403,
+      code: "csrf",
+    });
+
+    const state = queryClient.getQueryState(meQueryKey);
+    expect(state?.isInvalidated).toBe(true);
+    expect(state?.status).toBe("success");
+    expect(queryClient.getQueryData(meQueryKey)).toEqual(testMe);
+  });
+
+  it("leaves me alone on a 403 forbidden", async () => {
+    cacheMe();
+    mockFetch(() => apiError(403, "forbidden"));
+    await expect(apiFetch("/api/thing", { method: "POST" })).rejects.toMatchObject({
+      code: "forbidden",
+    });
+    expect(queryClient.getQueryState(meQueryKey)?.isInvalidated).toBe(false);
+  });
+
+  it.each(["/oauth/google/result", "api/thing", "//evil.example.com/api/x", "/apix", "https://example.com/api/x"])(
+    "refuses the path %s without calling fetch",
+    async (path) => {
+      const calls = mockFetch(() => noContent());
+      await expect(apiFetch(path)).rejects.toThrow("apiFetch: path must start with /api/");
+      expect(calls).toHaveLength(0);
+    },
+  );
+
+  it("throws ApiError bad_response for a 200 that is not JSON", async () => {
+    mockFetch(() => new Response("<html>login</html>", { status: 200 }));
+    const err = await apiFetch("/api/thing").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err).toMatchObject({ status: 200, code: "bad_response" });
+  });
+
+  it("keeps an Accept header the caller set", async () => {
+    const calls = mockFetch(() => noContent());
+    await apiFetch("/api/thing", { headers: { Accept: "text/plain" } });
+    expect(calls[0].headers.get("Accept")).toBe("text/plain");
+  });
+
   it("does not touch me on a 401 when me has not succeeded", async () => {
     mockFetch(() => apiError(401, "unauthenticated"));
     await expect(apiFetch("/api/thing")).rejects.toMatchObject({ status: 401 });

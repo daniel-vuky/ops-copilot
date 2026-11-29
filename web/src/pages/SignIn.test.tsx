@@ -6,10 +6,10 @@ import { json, mockFetch, never } from "../test/fetch";
 import { SignIn } from "./SignIn";
 
 /** Renders SignIn alone with the app's query cache. */
-function renderSignIn() {
+function renderSignIn(focusTitle = false) {
   return render(
     <QueryClientProvider client={queryClient}>
-      <SignIn />
+      <SignIn focusTitle={focusTitle} />
     </QueryClientProvider>,
   );
 }
@@ -63,6 +63,22 @@ describe("SignIn", () => {
     ).toHaveClass("hint");
     expect(screen.getByText("Internal tool")).toBeInTheDocument();
     expect(document.title).toBe("Sign in · Ops Copilot");
+  });
+
+  it("does not move focus on a first load", () => {
+    mockFetch(() => json(200, { state: "none" }));
+    renderSignIn();
+    const title = screen.getByRole("heading", { level: 1, name: "Sign in to Ops Copilot" });
+    expect(title).not.toHaveFocus();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("focuses its title when it replaces the shell", () => {
+    mockFetch(() => json(200, { state: "none" }));
+    renderSignIn(true);
+    const title = screen.getByRole("heading", { level: 1, name: "Sign in to Ops Copilot" });
+    expect(title).toHaveFocus();
+    expect(title).toHaveAttribute("tabindex", "-1");
   });
 
   it("reads the outcome from /oauth/google/result with a plain same-origin GET", async () => {

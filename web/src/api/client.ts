@@ -67,12 +67,20 @@ async function toApiError(res: Response): Promise<ApiError> {
  * apiFetch calls an /api path and returns its JSON body, or undefined for an
  * empty answer such as 204. A non-GET request carries the cached person's
  * CSRF token. A 401 from any route but /api/me ends the session in the SPA
- * (resetMe); the gate then shows SignIn.
+ * (resetMe); the gate then shows SignIn. A 403 csrf marks me stale, so the
+ * gate refetches it in the background and the next attempt carries a fresh
+ * token. Only same-origin /api/ paths are accepted; anything else throws
+ * before a request is made.
  */
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  if (!path.startsWith("/api/")) {
+    throw new Error("apiFetch: path must start with /api/");
+  }
   const method = (init.method ?? "GET").toUpperCase();
   const headers = new Headers(init.headers);
-  headers.set("Accept", "application/json");
+  if (!headers.has("Accept")) {
+    headers.set("Accept", "application/json");
+  }
   if (typeof init.body === "string" && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
@@ -94,6 +102,8 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     const err = await toApiError(res);
     if (res.status === 401 && path !== mePath) {
       void resetMe();
+    } else if (res.status === 403 && err.code === "csrf") {
+      void queryClient.invalidateQueries({ queryKey: meQueryKey });
     }
     throw err;
   }
@@ -101,5 +111,12 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     return undefined as T;
   }
   const text = await res.text();
-  return (text === "" ? undefined : JSON.parse(text)) as T;
+  if (text === "") {
+    return undefined as T;
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new ApiError(res.status, "bad_response", "The server answered with something other than JSON");
+  }
 }

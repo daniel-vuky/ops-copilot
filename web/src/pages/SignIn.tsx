@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import type { SigninResult } from "../api/types";
 
 /**
@@ -75,16 +75,29 @@ function OutcomeBanner({ result }: { result: SigninResult | undefined }) {
   return null;
 }
 
+/** SignInProps: focusTitle is set when SignIn replaces a shell that was shown. */
+export type SignInProps = { focusTitle?: boolean };
+
 /**
  * SignIn is the screen for a browser without a session
  * (design/ui/SignIn.dc.html). It sits outside the router and the shell. The
  * Google button is a full navigation to the start route, which brings the
- * person back to the current path once signed in.
+ * person back to the current path once signed in. When it replaces the shell
+ * (sign-out or an expired session) it focuses its title, so focus does not
+ * drop to the page; on a first load it leaves focus alone.
  */
-export function SignIn() {
+export function SignIn({ focusTitle = false }: SignInProps) {
+  const titleRef = useRef<HTMLHeadingElement>(null);
+
   useEffect(() => {
     document.title = "Sign in · Ops Copilot";
   }, []);
+
+  useEffect(() => {
+    if (focusTitle) {
+      titleRef.current?.focus();
+    }
+  }, [focusTitle]);
 
   const result = useQuery({
     queryKey: ["signin-result"],
@@ -101,7 +114,9 @@ export function SignIn() {
       <div className="oc-signin-wrap">
         <main className="glass glass-strong signin-main oc-signin-main">
           <div>
-            <h1 className="h1">Sign in to Ops Copilot</h1>
+            <h1 className="h1 oc-signin-title" ref={titleRef} tabIndex={-1}>
+              Sign in to Ops Copilot
+            </h1>
             <p className="muted oc-signin-sub">
               Use the Google account an admin added to the allowlist.
             </p>

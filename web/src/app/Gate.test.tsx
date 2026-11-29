@@ -12,6 +12,7 @@ import {
   type FetchHandler,
 } from "../test/fetch";
 import { App } from "./App";
+import { meQueryKey, queryClient } from "./queryClient";
 
 /** Answers /oauth/google/result with "none" and everything else with handler. */
 function withResult(handler: FetchHandler): FetchHandler {
@@ -22,6 +23,30 @@ function withResult(handler: FetchHandler): FetchHandler {
 /** The main navigation of the shell. */
 function nav() {
   return screen.getByRole("navigation", { name: "Main navigation" });
+}
+
+/** Waits for the Cannot reach the server screen and returns its parts. */
+async function findUnreachable() {
+  const title = await screen.findByRole("heading", { level: 1, name: "Cannot reach the server" });
+  const main = screen.getByRole("main");
+  return {
+    title,
+    main,
+    alert: within(main).getByRole("alert"),
+    retry: within(main).getByRole("button", { name: "Retry" }),
+  };
+}
+
+/** Counts the /api/me requests. */
+function meCalls(calls: { url: string }[]) {
+  return calls.filter((c) => c.url === "/api/me").length;
+}
+
+/** Refetches me as a background refresh would. */
+async function refetchMe() {
+  await act(async () => {
+    await queryClient.refetchQueries({ queryKey: meQueryKey });
+  });
 }
 
 /** Waits for the sign-in screen. */
@@ -44,11 +69,13 @@ describe("Gate", () => {
     const calls = mockFetch(withResult(() => apiError(401, "unauthenticated")));
     render(<App />);
 
-    await findSignIn();
+    const title = await findSignIn();
     await waitFor(() =>
       expect(calls.some((c) => c.url === "/oauth/google/result")).toBe(true),
     );
     expect(screen.queryByRole("navigation")).toBeNull();
+    expect(title).not.toHaveFocus();
+    expect(document.activeElement).toBe(document.body);
     expect(calls.filter((c) => c.url === "/api/me")).toHaveLength(1);
   });
 
@@ -58,23 +85,127 @@ describe("Gate", () => {
     const user = userEvent.setup();
     render(<App />);
 
-    const panel = await screen.findByRole("alert");
-    expect(panel).toHaveTextContent("Cannot reach the server");
+    const { alert, retry } = await findUnreachable();
+    expect(alert).toHaveTextContent("Cannot reach the server");
+    expect(alert).not.toContainElement(retry);
+    expect(document.title).toBe("Cannot reach the server · Ops Copilot");
     expect(screen.queryByRole("navigation")).toBeNull();
     expect(screen.queryByRole("link", { name: "Sign in with Google" })).toBeNull();
-    expect(calls.filter((c) => c.url === "/api/me")).toHaveLength(1);
+    expect(meCalls(calls)).toBe(1);
 
     meAnswer = () => json(200, testMe);
-    await user.click(within(panel).getByRole("button", { name: "Retry" }));
+    await user.click(retry);
 
     expect(await screen.findByRole("navigation", { name: "Main navigation" })).toBeInTheDocument();
-    expect(calls.filter((c) => c.url === "/api/me")).toHaveLength(2);
+    expect(meCalls(calls)).toBe(2);
+  });
+
+  it("keeps the panel and focus on Retry while a retry is in flight", async () => {
+    let meAnswer: () => Response | Promise<Response> = () => apiError(500, "internal");
+    const calls = mockFetch(withResult(() => meAnswer()));
+    const user = userEvent.setup();
+    render(<App />);
+    const { retry } = await findUnreachable();
+
+    meAnswer = () => never();
+    await user.click(retry);
+
+    const again = await findUnreachable();
+    expect(again.retry).toBe(retry);
+    expect(retry).toHaveFocus();
+    expect(retry).toHaveAttribute("aria-disabled", "true");
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(meCalls(calls)).toBe(2);
+
+    await user.click(retry);
+    expect(meCalls(calls)).toBe(2);
+  });
+
+  it("shows the panel again when the retry fails too", async () => {
+    const calls = mockFetch(withResult(() => apiError(500, "internal")));
+    const user = userEvent.setup();
+    render(<App />);
+    const { retry } = await findUnreachable();
+
+    await user.click(retry);
+
+    await waitFor(() => expect(meCalls(calls)).toBe(2));
+    await waitFor(() => expect(retry).not.toHaveAttribute("aria-disabled", "true"));
+    expect((await findUnreachable()).retry).toBe(retry);
   });
 
   it("shows Cannot reach the server when the network fails", async () => {
     mockFetch(withResult(() => Promise.reject(new TypeError("Failed to fetch"))));
     render(<App />);
-    expect(await screen.findByRole("alert")).toHaveTextContent("Cannot reach the server");
+    const { alert } = await findUnreachable();
+    expect(alert).toHaveTextContent("Cannot reach the server");
+  });
+
+  it("replaces the shell with the Retry panel when a refetch of me answers 500", async () => {
+    let meAnswer = () => json(200, testMe);
+    mockFetch(withResult(() => meAnswer()));
+    render(<App />);
+    await screen.findByRole("navigation", { name: "Main navigation" });
+
+    meAnswer = () => apiError(500, "internal");
+    await refetchMe();
+
+    await findUnreachable();
+    expect(screen.queryByRole("navigation")).toBeNull();
+  });
+
+  it("replaces the shell with SignIn when a refetch of me answers 401", async () => {
+    let meAnswer = () => json(200, testMe);
+    mockFetch(withResult(() => meAnswer()));
+    render(<App />);
+    await screen.findByRole("navigation", { name: "Main navigation" });
+
+    meAnswer = () => apiError(401, "unauthenticated");
+    await refetchMe();
+
+    await findSignIn();
+    expect(screen.queryByRole("navigation")).toBeNull();
+  });
+
+  it("does not refetch me when the browser comes back online", async () => {
+    const calls = mockFetch(withResult(() => json(200, testMe)));
+    render(<App />);
+    await screen.findByRole("navigation", { name: "Main navigation" });
+
+    await act(async () => {
+      window.dispatchEvent(new Event("offline"));
+      window.dispatchEvent(new Event("online"));
+    });
+
+    expect(meCalls(calls)).toBe(1);
+  });
+
+  it("refreshes the CSRF token after a 403 csrf and keeps the shell", async () => {
+    let meAnswer = () => json(200, testMe);
+    let postAnswer = () => apiError(403, "csrf");
+    const calls = mockFetch(
+      withResult((url) => (url === "/api/me" ? meAnswer() : postAnswer())),
+    );
+    render(<App />);
+    await screen.findByRole("navigation", { name: "Main navigation" });
+
+    meAnswer = () => json(200, { ...testMe, csrfToken: "csrf-fresh-token" });
+    await act(async () => {
+      await apiFetch("/api/thing", { method: "POST" }).catch(() => undefined);
+    });
+    await waitFor(() => expect(meCalls(calls)).toBe(2));
+    expect(screen.getByRole("navigation", { name: "Main navigation" })).toBeInTheDocument();
+
+    postAnswer = () => noContent();
+    await waitFor(() =>
+      expect(queryClient.getQueryState(meQueryKey)?.fetchStatus).toBe("idle"),
+    );
+    await act(async () => {
+      await apiFetch("/api/thing", { method: "POST" });
+    });
+    const posts = calls.filter((c) => c.url === "/api/thing");
+    expect(posts[0].headers.get("X-CSRF-Token")).toBe("csrf-test-token");
+    expect(posts[1].headers.get("X-CSRF-Token")).toBe("csrf-fresh-token");
   });
 
   it("shows the shell with the person's name, role and initials", async () => {
@@ -113,7 +244,7 @@ describe("Gate", () => {
       await apiFetch("/api/thing").catch(() => undefined);
     });
 
-    await findSignIn();
+    expect(await findSignIn()).toHaveFocus();
     expect(screen.queryByRole("navigation")).toBeNull();
     expect(calls.filter((c) => c.url === "/api/me")).toHaveLength(2);
   });
@@ -130,7 +261,7 @@ describe("Gate", () => {
     meAnswer = () => apiError(401, "unauthenticated");
     await user.click(within(sidebar).getByRole("button", { name: "Sign out" }));
 
-    await findSignIn();
+    expect(await findSignIn()).toHaveFocus();
     const signout = calls.filter((c) => c.url === "/api/auth/signout");
     expect(signout).toHaveLength(1);
     expect(signout[0].method).toBe("POST");

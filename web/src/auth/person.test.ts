@@ -15,6 +15,10 @@ describe("initials", () => {
     ["", "x@example.com", "X"],
     ["", "1st.dev@example.com", "1S"],
     ["", "", "?"],
+    ["(Ada) Lovelace", "ada@example.com", "AL"],
+    ["— Ada Lovelace", "ada@example.com", "AL"],
+    ["e\u0301mile Zola", "emile@example.com", "\u00c9Z"],
+    ["!!! ???", "grace.hopper@example.com", "GR"],
   ])("initials(%j, %j) is %j", (name, email, want) => {
     expect(initials(name, email)).toBe(want);
   });
