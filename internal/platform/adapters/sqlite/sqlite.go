@@ -10,6 +10,7 @@
 // The driver is modernc.org/sqlite (no CGO). Its modernc.org/libc dependency
 // must stay at exactly the version modernc.org/sqlite's go.mod requires:
 // upgrade the two together, never libc on its own.
+// TestLibcMatchesSQLiteRequirement (libcpin_test.go) fails when they drift.
 package sqlite
 
 import (
