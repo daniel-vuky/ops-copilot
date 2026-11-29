@@ -16,7 +16,7 @@ function renderTopbar(mode: InvestigatorMode, section: string | null = "Operate"
             title="Dashboard"
             mode={mode}
             timeZoneLabel="ICT · UTC+7"
-            user={{ name: "Signed-in user", initials: "SU" }}
+            user={{ name: "Ada Lovelace", initials: "AL" }}
           />
         ),
       },
@@ -65,8 +65,11 @@ describe("Topbar", () => {
     expect(box).toHaveAttribute("name", "q");
   });
 
-  it("names the signed-in user for screen readers", () => {
-    renderTopbar("cli");
-    expect(screen.getByText("Signed in as Signed-in user")).toHaveClass("sr");
+  it("shows the initials and names the signed-in person for screen readers", () => {
+    const { container } = renderTopbar("cli");
+    expect(screen.getByText("Signed in as Ada Lovelace")).toHaveClass("sr");
+    const avatar = container.querySelector(".avatar");
+    expect(avatar?.textContent).toBe("AL");
+    expect(avatar).toHaveAttribute("aria-hidden", "true");
   });
 });

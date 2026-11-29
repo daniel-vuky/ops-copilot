@@ -1,8 +1,12 @@
-// Vitest setup: jest-dom matchers and a clean DOM between tests.
+// Vitest setup: jest-dom matchers, a clean DOM, the real fetch and an empty
+// query cache between tests (the app keeps one module-level queryClient).
 import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
-import { afterEach } from "vitest";
+import { afterEach, vi } from "vitest";
+import { queryClient } from "../app/queryClient";
 
 afterEach(() => {
   cleanup();
+  queryClient.clear();
+  vi.unstubAllGlobals();
 });

@@ -1,14 +1,16 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { describe, expect, it } from "vitest";
-import { placeholder } from "./placeholder";
-import { Sidebar } from "./Sidebar";
+import { describe, expect, it, vi } from "vitest";
+import { Sidebar, type SidebarProps } from "./Sidebar";
+
+/** The person the Sidebar tests show. */
+const person: SidebarProps["user"] = { name: "Ada Lovelace", initials: "AL", role: "Admin" };
 
 /** Renders the Sidebar alone in a memory router at path. */
-function renderAt(path: string) {
+function renderAt(path: string, onSignOut: SidebarProps["onSignOut"] = async () => {}) {
   const router = createMemoryRouter(
-    [{ path: "*", element: <Sidebar user={placeholder.user} /> }],
+    [{ path: "*", element: <Sidebar user={person} onSignOut={onSignOut} /> }],
     { initialEntries: [path] },
   );
   render(<RouterProvider router={router} />);
@@ -89,11 +91,53 @@ describe("Sidebar", () => {
     expect(panel.querySelector(".dot-ok")).toBeNull();
   });
 
-  it("shows the placeholder user and a disabled Sign out", () => {
+  it("shows the person and an enabled Sign out", () => {
     const nav = renderAt("/");
-    expect(within(nav).getByText("Signed-in user")).toBeInTheDocument();
-    expect(within(nav).getByText("Member")).toBeInTheDocument();
-    expect(within(nav).getByRole("button", { name: "Sign out" })).toBeDisabled();
+    expect(within(nav).getByText("Ada Lovelace")).toHaveClass("oc-user-name");
+    expect(within(nav).getByText("Admin")).toHaveClass("oc-user-role");
+    expect(nav.querySelector(".avatar")?.textContent).toBe("AL");
+    expect(within(nav).getByRole("button", { name: "Sign out" })).toBeEnabled();
+  });
+
+  it("calls onSignOut once and disables Sign out while it runs", async () => {
+    const user = userEvent.setup();
+    let finish: () => void = () => {};
+    const onSignOut = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const nav = renderAt("/", onSignOut);
+    const button = within(nav).getByRole("button", { name: "Sign out" });
+
+    await user.click(button);
+    expect(onSignOut).toHaveBeenCalledTimes(1);
+    expect(button).toBeDisabled();
+    await user.click(button);
+    expect(onSignOut).toHaveBeenCalledTimes(1);
+
+    await act(async () => finish());
+    expect(button).toBeEnabled();
+    expect(within(nav).queryByRole("alert")).toBeNull();
+  });
+
+  it("says when sign-out fails and lets the person try again", async () => {
+    const user = userEvent.setup();
+    const onSignOut = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error("boom-secret-detail"))
+      .mockResolvedValueOnce(undefined);
+    const nav = renderAt("/", onSignOut);
+
+    await user.click(within(nav).getByRole("button", { name: "Sign out" }));
+    const alert = await within(nav).findByRole("alert");
+    expect(alert).toHaveTextContent("Sign-out failed. Try again.");
+    expect(nav.textContent).not.toContain("boom-secret-detail");
+
+    await user.click(within(nav).getByRole("button", { name: "Sign out" }));
+    expect(onSignOut).toHaveBeenCalledTimes(2);
+    expect(within(nav).queryByRole("alert")).toBeNull();
   });
 
   it("shows the brand", () => {

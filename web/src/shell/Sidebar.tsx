@@ -5,17 +5,20 @@ import { navGroups } from "./nav";
 /** The System panel rows. No health API exists yet, so none shows a state. */
 const systemRows = ["Investigator", "Scheduler", "Company MCP", "Secret filter"];
 
-/** SidebarProps holds the signed-in user shown at the foot of the Sidebar. */
+/** SidebarProps holds the signed-in person shown at the foot of the Sidebar. */
 export type SidebarProps = {
   user: { name: string; initials: string; role: string };
+  /** onSignOut ends the session; it rejects when sign-out failed. */
+  onSignOut: () => Promise<void>;
 };
 
 /**
  * Sidebar is the main navigation (design/ui/Sidebar.dc.html): the brand, the
- * Operate and Configure links, the System panel and the user block. On narrow
- * screens the Menu button shows the list; any navigation closes it.
+ * Operate and Configure links, the System panel and the user block with Sign
+ * out. On narrow screens the Menu button shows the list; any navigation
+ * closes it.
  */
-export function Sidebar({ user }: SidebarProps) {
+export function Sidebar({ user, onSignOut }: SidebarProps) {
   const location = useLocation();
   const [open, setOpen] = useState(false);
   // Every navigation (a nav link, the Topbar search, an in-page link, back or
@@ -29,6 +32,22 @@ export function Sidebar({ user }: SidebarProps) {
     setOpen(false);
   }
   const close = () => setOpen(false);
+
+  // While sign-out runs the button is disabled; a failure is shown without
+  // its details and the person stays signed in.
+  const [signingOut, setSigningOut] = useState(false);
+  const [signOutFailed, setSignOutFailed] = useState(false);
+  const signOut = async () => {
+    setSigningOut(true);
+    setSignOutFailed(false);
+    try {
+      await onSignOut();
+    } catch {
+      setSignOutFailed(true);
+    } finally {
+      setSigningOut(false);
+    }
+  };
 
   return (
     <nav className="glass-dark oc-nav" aria-label="Main navigation">
@@ -115,10 +134,20 @@ export function Sidebar({ user }: SidebarProps) {
             <span className="oc-user-name">{user.name}</span>
             <span className="oc-user-role">{user.role}</span>
           </span>
-          <button className="linkbtn oc-signout" type="button" disabled>
+          <button
+            className="linkbtn oc-signout"
+            type="button"
+            disabled={signingOut}
+            onClick={() => void signOut()}
+          >
             Sign out
           </button>
         </div>
+        {signOutFailed && (
+          <p className="oc-signout-error" role="alert">
+            Sign-out failed. Try again.
+          </p>
+        )}
       </div>
     </nav>
   );
