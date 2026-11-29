@@ -97,19 +97,52 @@ describe("apiFetch", () => {
     expect(queryClient.getQueryData(meQueryKey)).toEqual(testMe);
   });
 
-  it("marks me stale on a 403 csrf so the next attempt gets a fresh token", async () => {
+  it("refetches me and retries once with the fresh token after a 403 csrf", async () => {
     cacheMe();
-    mockFetch(() => apiError(403, "csrf"));
+    let thingAnswer = () => apiError(403, "csrf");
+    const calls = mockFetch((url) => {
+      if (url === "/api/me") {
+        thingAnswer = () => json(200, { ok: true });
+        return json(200, { ...testMe, csrfToken: "csrf-fresh-token" });
+      }
+      return thingAnswer();
+    });
+
+    await expect(apiFetch("/api/thing", { method: "POST" })).resolves.toEqual({ ok: true });
+
+    expect(calls.map((c) => c.url)).toEqual(["/api/thing", "/api/me", "/api/thing"]);
+    expect(calls[0].headers.get("X-CSRF-Token")).toBe("csrf-test-token");
+    expect(calls[2].headers.get("X-CSRF-Token")).toBe("csrf-fresh-token");
+    expect(calls[2].method).toBe("POST");
+    expect(queryClient.getQueryData(meQueryKey)).toEqual({ ...testMe, csrfToken: "csrf-fresh-token" });
+  });
+
+  it("throws a second 403 csrf without retrying again", async () => {
+    cacheMe();
+    const calls = mockFetch((url) =>
+      url === "/api/me" ? json(200, { ...testMe, csrfToken: "csrf-fresh-token" }) : apiError(403, "csrf"),
+    );
 
     await expect(apiFetch("/api/thing", { method: "POST" })).rejects.toMatchObject({
       status: 403,
       code: "csrf",
     });
 
-    const state = queryClient.getQueryState(meQueryKey);
-    expect(state?.isInvalidated).toBe(true);
-    expect(state?.status).toBe("success");
-    expect(queryClient.getQueryData(meQueryKey)).toEqual(testMe);
+    expect(calls.map((c) => c.url)).toEqual(["/api/thing", "/api/me", "/api/thing"]);
+  });
+
+  it("throws the error of the me refetch and does not retry", async () => {
+    cacheMe();
+    const calls = mockFetch((url) =>
+      url === "/api/me" ? apiError(401, "unauthenticated") : apiError(403, "csrf"),
+    );
+
+    await expect(apiFetch("/api/thing", { method: "POST" })).rejects.toMatchObject({
+      status: 401,
+      code: "unauthenticated",
+    });
+
+    expect(calls.map((c) => c.url)).toEqual(["/api/thing", "/api/me"]);
   });
 
   it("leaves me alone on a 403 forbidden", async () => {

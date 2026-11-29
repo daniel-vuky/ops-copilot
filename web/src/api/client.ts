@@ -64,15 +64,45 @@ async function toApiError(res: Response): Promise<ApiError> {
 }
 
 /**
+ * fetchMe loads the signed-in person. It is the query function of me, used
+ * by the gate (useMe) and by the CSRF refresh below.
+ */
+export function fetchMe(): Promise<Me> {
+  return apiFetch<Me>(mePath);
+}
+
+/**
+ * refreshMe fetches me again now, even if it is cached and fresh, and puts the
+ * answer in the cache so the gate sees it. A fetch already in flight is
+ * shared. It rejects with the fetch's error; a 401 then lands in me, and the
+ * gate shows SignIn.
+ */
+function refreshMe(): Promise<Me> {
+  return queryClient.fetchQuery({
+    queryKey: meQueryKey,
+    queryFn: fetchMe,
+    staleTime: 0,
+    retry: false,
+  });
+}
+
+/**
  * apiFetch calls an /api path and returns its JSON body, or undefined for an
  * empty answer such as 204. A non-GET request carries the cached person's
  * CSRF token. A 401 from any route but /api/me ends the session in the SPA
- * (resetMe); the gate then shows SignIn. A 403 csrf marks me stale, so the
- * gate refetches it in the background and the next attempt carries a fresh
- * token. Only same-origin /api/ paths are accepted; anything else throws
- * before a request is made.
+ * (resetMe); the gate then shows SignIn. A 403 csrf (the session changed, for
+ * example after a sign-in in another tab) refetches me and retries the
+ * request once with the fresh token; a second 403, or a failed refetch,
+ * throws. A retried request is sent again with the same init, so its body
+ * must be a string or another body that can be sent twice. Only same-origin
+ * /api/ paths are accepted; anything else throws before a request is made.
  */
-export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+export function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  return send<T>(path, init, false);
+}
+
+/** send is apiFetch; retried says whether a 403 csrf was already retried. */
+async function send<T>(path: string, init: RequestInit, retried: boolean): Promise<T> {
   if (!path.startsWith("/api/")) {
     throw new Error("apiFetch: path must start with /api/");
   }
@@ -102,8 +132,9 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     const err = await toApiError(res);
     if (res.status === 401 && path !== mePath) {
       void resetMe();
-    } else if (res.status === 403 && err.code === "csrf") {
-      void queryClient.invalidateQueries({ queryKey: meQueryKey });
+    } else if (res.status === 403 && err.code === "csrf" && !retried) {
+      await refreshMe();
+      return send<T>(path, init, true);
     }
     throw err;
   }

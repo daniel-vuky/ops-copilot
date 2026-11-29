@@ -1,6 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { apiFetch } from "../api/client";
-import type { Me } from "../api/types";
+import { fetchMe } from "../api/client";
 import { meQueryKey } from "../app/queryClient";
 
 /**
@@ -13,7 +12,7 @@ import { meQueryKey } from "../app/queryClient";
 export function useMe() {
   return useQuery({
     queryKey: meQueryKey,
-    queryFn: () => apiFetch<Me>("/api/me"),
+    queryFn: fetchMe,
     retry: false,
     refetchOnReconnect: false,
   });

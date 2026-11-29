@@ -203,9 +203,14 @@ describe("Gate", () => {
     await act(async () => {
       await apiFetch("/api/thing", { method: "POST" });
     });
+    // The first call retried once with the fresh token and was refused
+    // again; the next call carries the fresh token from the start.
     const posts = calls.filter((c) => c.url === "/api/thing");
-    expect(posts[0].headers.get("X-CSRF-Token")).toBe("csrf-test-token");
-    expect(posts[1].headers.get("X-CSRF-Token")).toBe("csrf-fresh-token");
+    expect(posts.map((c) => c.headers.get("X-CSRF-Token"))).toEqual([
+      "csrf-test-token",
+      "csrf-fresh-token",
+      "csrf-fresh-token",
+    ]);
   });
 
   it("shows the shell with the person's name, role and initials", async () => {
@@ -267,6 +272,39 @@ describe("Gate", () => {
     expect(signout[0].method).toBe("POST");
     expect(signout[0].headers.get("X-CSRF-Token")).toBe("csrf-test-token");
     expect(calls.filter((c) => c.url === "/api/me")).toHaveLength(2);
+  });
+
+  it("signs out on the first click after a re-login in another tab", async () => {
+    // Another tab signed in again: the server now holds a new session, so the
+    // cached token is stale and only the fresh one is accepted.
+    let signedOut = false;
+    let meAnswer = () => json(200, testMe);
+    const calls = mockFetch(
+      withResult((url, init) => {
+        if (url === "/api/me") {
+          return signedOut ? apiError(401, "unauthenticated") : meAnswer();
+        }
+        const token = new Headers(init.headers).get("X-CSRF-Token");
+        if (token !== "csrf-fresh-token") {
+          return apiError(403, "csrf");
+        }
+        signedOut = true;
+        return noContent();
+      }),
+    );
+    const user = userEvent.setup();
+    render(<App />);
+    const sidebar = await screen.findByRole("navigation", { name: "Main navigation" });
+
+    meAnswer = () => json(200, { ...testMe, csrfToken: "csrf-fresh-token" });
+    await user.click(within(sidebar).getByRole("button", { name: "Sign out" }));
+
+    await findSignIn();
+    const signout = calls.filter((c) => c.url === "/api/auth/signout");
+    expect(signout.map((c) => c.headers.get("X-CSRF-Token"))).toEqual([
+      "csrf-test-token",
+      "csrf-fresh-token",
+    ]);
   });
 
   it("shows SignIn when sign-out answers 401", async () => {
