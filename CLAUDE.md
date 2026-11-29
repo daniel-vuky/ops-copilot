@@ -2,7 +2,7 @@
 
 A small internal tool for about 20 users and one engineer (Daniel). It watches New Relic, Azure alerts and CVEs in the stacks he runs, serves his documents to Claude over MCP, investigates alerts with Claude and suggests a fix. It never acts on the fix.
 
-It is one Go binary on SQLite with an embedded React SPA. See [ADR 0001](docs/decisions/0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) (architecture), [ADR 0002](docs/decisions/0002-sign-in-with-google-and-an-embedded-oauth-server.md) (sign-in and access) and [ADR 0003](docs/decisions/0003-investigate-through-a-locked-down-tool-surface.md) (investigator). It replaces the earlier multi-service attempt in the `opts-copilot` repository. Do not bring back anything from that design unless an ADR says so.
+It is one Go binary on SQLite with an embedded React SPA. See [ADR 0001](docs/decisions/0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) (architecture), [ADR 0002](docs/decisions/0002-sign-in-with-google-and-an-embedded-oauth-server.md) (sign-in and access), [ADR 0003](docs/decisions/0003-investigate-through-a-locked-down-tool-surface.md) (investigator) and [ADR 0007](docs/decisions/0007-set-conventions-for-web-sign-in-and-sessions.md) (web sign-in and sessions). It replaces the earlier multi-service attempt in the `opts-copilot` repository. Do not bring back anything from that design unless an ADR says so.
 
 ## Sources of truth
 
@@ -93,7 +93,7 @@ Include the final review's four sections in the PR body.
 
 | Area label | Covers (ADR and decision numbers) |
 |---|---|
-| `area:auth` | Allowlist, roles, Google sign-in, OAuth 2.1 server, API keys, webhook tokens (0002: 1–11, 13–14) |
+| `area:auth` | Allowlist, roles, Google sign-in, OAuth 2.1 server, API keys, webhook tokens (0002: 1–11, 13–14; 0007) |
 | `area:mcp` | Public `/mcp` docs tools (0002: 12) and the investigator's internal MCP endpoint (0003: 2–3) |
 | `area:knowledge` | Document upload, extraction, FTS5 search (0001: 9) |
 | `area:monitoring` | Projects, severity, webhook ingest and dedupe (0001: 7, 8, 10) |
@@ -143,9 +143,10 @@ Include the final review's four sections in the PR body.
 - The React + TypeScript + Vite SPA is embedded with `go:embed`. React Router and TanStack Query, hand-written API types, no UI kit.
 - Images are pushed to GHCR with a commit-SHA tag and a moving `main`/`main-cli` tag: `ops-copilot` (distroless, `api` investigator) and `ops-copilot-cli` (Node and pinned Claude CLI, `cli` investigator). A deployment runs one of them.
 
-## Security model (from ADR 0002 and 0003)
+## Security model (from ADR 0002, 0003 and 0007)
 
 - The allowlist (env) is checked on every request: sessions, OAuth tokens and API keys. Two roles: member and admin (`ADMIN_EMAILS`).
+- Web sign-in (ADR 0007): the in-progress login lives in the sealed `__Host-oc_login` cookie (per-process key, nothing written before the allowlist admits a verified email); the session is `__Host-oc_session` (7 days, no extension), stored as a SHA-256 hash. Every `/api` route sits behind one guard that checks session, allowlist, then CSRF (`X-CSRF-Token`, derived from the session, required on every method but GET, HEAD and OPTIONS); a public `/api` route needs a new ADR.
 - Public `/mcp` serves the document tools only. New Relic and the company MCP are reachable only from the investigator's internal endpoint on `127.0.0.1`, with a per-run token.
 - Session ids, OAuth codes and tokens, client secrets, API keys and webhook tokens are stored as SHA-256 hashes. Webhooks authenticate with a path token; the binary redacts it from every log line, and proxies in front must not log `/hooks/` paths.
 - The `cli` investigator runs `claude -p` with an allow-list of internal MCP tools only, no built-in tools and a strict MCP config, checked at start. No investigator tool writes to an external system; the only outbound writes are notifications.
