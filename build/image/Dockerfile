@@ -26,8 +26,15 @@ FROM ${TOOLCHAIN_IMAGE} AS build
 WORKDIR /src
 
 # Directories the final stages copy with their owner and mode, created empty
-# here because the distroless image has no shell to make them.
-RUN mkdir -p /out/rootfs/data /out/rootfs/home/ops-copilot/.claude
+# here because the distroless image has no shell to make them. Each sits one
+# level below the directory a final stage copies, because COPY keeps the mode
+# of the entries inside a source directory but not of the directory itself,
+# and `COPY --chmod` reaches a destination directory COPY has to create only
+# on newer BuildKit: 0.28 (Docker 29) applies it, 0.20 (Docker 28.0, the CI
+# runner) creates that directory 0755 and ignores --chmod for it.
+# Copying the parent into an existing destination (/ or /home) leaves that
+# destination's owner and mode alone.
+RUN install -d -m 0700 /out/data-root/data /out/home-root/ops-copilot /out/home-root/ops-copilot/.claude
 
 # Dependencies before sources, so a source edit reuses the install layer.
 COPY web/package.json web/pnpm-lock.yaml web/
@@ -97,8 +104,9 @@ RUN --network=none set -eu; \
 # Tag: static-debian13:nonroot
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS ops-copilot
 
-# The store refuses a data dir open to group or others.
-COPY --from=build --chown=65532:65532 --chmod=0700 /out/rootfs/data /data
+# The store warns about a data dir open to group or others; /data is 0700
+# (see the build stage for why the parent is copied).
+COPY --from=build --chown=65532:65532 /out/data-root/ /
 
 USER 65532:65532
 EXPOSE 8080
@@ -120,8 +128,8 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 
 # Stable layers first: on a warm (cached) build they change only with the
 # toolchain or the CLI pin. On a cold build (every CI run) directory mtimes
-# still give the Node and CLI layers new digests each time; a follow-up issue
-# tracks making them reproducible.
+# still give the Node and CLI layers new digests each time; issue #56 tracks
+# making them reproducible.
 # trixie-slim has no /etc/ssl. Both the Go binary (Google sign-in now; OSV,
 # New Relic, SMTP and Google Chat later) and the CLI talk HTTPS, and Go's
 # crypto/x509 reads this path.
@@ -160,10 +168,11 @@ RUN --network=none set -eu; \
     [ -n "$want" ] || { echo "no claude-code version in /opt/claude-cli/package.json" >&2; exit 1; }; \
     case "$got" in *"$want"*) ;; *) echo "want claude $want" >&2; exit 1 ;; esac
 
-# The store refuses a data dir open to group or others. The CLI keeps its
-# credentials under $HOME/.claude, where a volume can be mounted.
-COPY --from=build --chown=65532:65532 --chmod=0700 /out/rootfs/data /data
-COPY --from=build --chown=65532:65532 --chmod=0700 /out/rootfs/home/ops-copilot /home/ops-copilot
+# The store warns about a data dir open to group or others. The CLI keeps its
+# credentials under $HOME/.claude, where a volume can be mounted. All three
+# are 0700 (see the build stage for why the parents are copied).
+COPY --from=build --chown=65532:65532 /out/data-root/ /
+COPY --from=build --chown=65532:65532 /out/home-root/ /home/
 ENV HOME=/home/ops-copilot
 
 EXPOSE 8080

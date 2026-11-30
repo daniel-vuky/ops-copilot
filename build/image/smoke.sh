@@ -140,14 +140,14 @@ if [ "$KIND" = app ]; then
 	want='/data 65532:65532 700'
 	got=$(docker run --rm --pull=never --volumes-from "$name" "$TOOLCHAIN_IMAGE" stat -c '%n %u:%g %a' /data) || fail "stat /data failed"
 else
-	want=$(printf '%s\n' '/data 65532:65532 700' '/home/ops-copilot 65532:65532 700' '/home/ops-copilot/.claude 65532:65532 700')
-	got=$(docker run --rm --pull=never --volumes-from "$name" --entrypoint stat "$IMAGE" -c '%n %u:%g %a' /data /home/ops-copilot /home/ops-copilot/.claude) || fail "stat failed"
+	want=$(printf '%s\n' '/ 0:0 755' '/home 0:0 755' '/data 65532:65532 700' '/home/ops-copilot 65532:65532 700' '/home/ops-copilot/.claude 65532:65532 700')
+	got=$(docker run --rm --pull=never --volumes-from "$name" --entrypoint stat "$IMAGE" -c '%n %u:%g %a' / /home /data /home/ops-copilot /home/ops-copilot/.claude) || fail "stat failed"
 fi
 [ "$got" = "$want" ] || fail "directory owner or mode: got
 $got
 want
 $want"
-pass "directories are 65532:65532 700"
+pass "directories are 65532:65532 700 (and, in the cli image, / and /home stay root 755)"
 
 # 7. cli image: the pinned CLI runs, its ~370 MB binary is stored once (the
 #    hard link survived), and the runtime user cannot change the CLI or the
@@ -165,10 +165,11 @@ if [ "$KIND" = cli ]; then
 		for p in /opt/claude-cli /usr/local/bin/claude /usr/local/bin/ops-copilot; do
 			test -e "$p" || exit 1
 		done
-		test ! -w /usr/local/bin && test ! -w /opt/claude-cli &&
+		test ! -w / && test ! -w /home &&
+			test ! -w /usr/local/bin && test ! -w /opt/claude-cli &&
 			test ! -w /usr/local/bin/claude && test ! -w /usr/local/bin/ops-copilot' ||
-		fail "/opt/claude-cli, /usr/local/bin/claude or /usr/local/bin/ops-copilot is missing, or the runtime user can write it or /usr/local/bin"
-	pass "the CLI and the binary are read-only for the runtime user"
+		fail "/opt/claude-cli, /usr/local/bin/claude or /usr/local/bin/ops-copilot is missing, or the runtime user can write it, /, /home or /usr/local/bin"
+	pass "the CLI, the binary, / and /home are read-only for the runtime user"
 fi
 
 echo "smoke: $IMAGE: PASS"
