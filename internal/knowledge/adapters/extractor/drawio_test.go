@@ -192,23 +192,56 @@ func TestParseDrawioDecompressionBound(t *testing.T) {
 	})
 }
 
+// stripTagsTests are the stripTags cases, also the seeds of FuzzStripTags.
+var stripTagsTests = []struct {
+	in, want string
+}{
+	{in: `<span title="a>b">x</span>`, want: "x"},
+	{in: `<span title='a>b'>x</span>`, want: "x"},
+	{in: `a<!-- hidden <b>bold</b> -->b`, want: "ab"},
+	{in: `a<!-- never closed`, want: "a"},
+	{in: `keep <b>bold</b> and a < b`, want: "keep bold and a < b"},
+	{in: `<div>one</div><div>two</div>`, want: " one  two "},
+	{in: `<span title="never closed>x`, want: `<span title="never closed>x`},
+	// Empty comments and the "--!>" comment end.
+	{in: `a<!-->b`, want: "ab"},
+	{in: `a<!--->b`, want: "ab"},
+	{in: `a<!-- x --!>b`, want: "ab"},
+	// A quote opens a value only after an attribute name and '='.
+	{in: `<span class=a"b>text</span>`, want: "text"},
+	{in: `<span ">text</span>`, want: "text"},
+	{in: `<b title="x>y">text</b>`, want: "text"},
+	{in: `<a ="x>y">z`, want: `y">z`},
+	{in: `<a b=c="d>e">f`, want: `e">f`},
+	// Bogus comments end at the first '>', quotes or not.
+	{in: `</ x>y`, want: "y"},
+	{in: `<!DOCTYPE "x>y`, want: "y"},
+	// Unclosed bogus comments are kept as text, like an unclosed tag.
+	{in: `a<!DOCTYPE x`, want: `a<!DOCTYPE x`},
+	{in: `a<?x`, want: `a<?x`},
+	{in: `a</ x`, want: `a</ x`},
+	// Prose with '<' and quotes is kept whole.
+	{in: `a < b and 5" screen`, want: `a < b and 5" screen`},
+}
+
 func TestStripTags(t *testing.T) {
-	tests := []struct {
-		in, want string
-	}{
-		{in: `<span title="a>b">x</span>`, want: "x"},
-		{in: `<span title='a>b'>x</span>`, want: "x"},
-		{in: `a<!-- hidden <b>bold</b> -->b`, want: "ab"},
-		{in: `a<!-- never closed`, want: "a"},
-		{in: `keep <b>bold</b> and a < b`, want: "keep bold and a < b"},
-		{in: `<div>one</div><div>two</div>`, want: " one  two "},
-		{in: `<span title="never closed>x`, want: `<span title="never closed>x`},
-	}
-	for _, tt := range tests {
+	for _, tt := range stripTagsTests {
 		if got := stripTags(tt.in); got != tt.want {
 			t.Errorf("stripTags(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
+}
+
+func FuzzStripTags(f *testing.F) {
+	for _, tt := range stripTagsTests {
+		f.Add(tt.in)
+	}
+	f.Fuzz(func(t *testing.T, in string) {
+		got := stripTags(in)
+		if !strings.Contains(in, "<") && got != in {
+			t.Errorf("stripTags(%q) = %q, want the input unchanged", in, got)
+		}
+	})
 }
 
 func TestCollapseSpace(t *testing.T) {
