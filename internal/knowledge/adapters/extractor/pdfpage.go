@@ -78,9 +78,10 @@ func readPage(p pdf.Page, budget *textBudget) (text string, failed bool, err err
 	return text, failed, nil
 }
 
-// normalizePageText right-trims spaces and tabs from each line of s,
-// collapses runs of empty lines to one empty line and trims white space
-// around the whole text.
+// normalizePageText right-trims spaces, tabs and carriage returns from each
+// line of s, so a line holding only those is empty, collapses runs of empty
+// lines to one empty line and trims white space around the whole text. The
+// result is a copy that does not keep s or a larger buffer alive.
 func normalizePageText(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -88,7 +89,7 @@ func normalizePageText(s string) string {
 	for rest, more := s, true; more; {
 		var line string
 		line, rest, more = strings.Cut(rest, "\n")
-		line = strings.TrimRight(line, " \t")
+		line = strings.TrimRight(line, " \t\r")
 		if line == "" && prevEmpty {
 			continue
 		}
@@ -99,7 +100,7 @@ func normalizePageText(s string) string {
 		first = false
 		b.WriteString(line)
 	}
-	return strings.TrimSpace(b.String())
+	return strings.Clone(strings.TrimSpace(b.String()))
 }
 
 // pdf17Header is the header the PDF library is shown for a PDF 2.x file.

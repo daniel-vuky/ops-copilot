@@ -241,6 +241,7 @@ func TestRunPDF(t *testing.T) {
 }
 
 func TestRunPDFPanic(t *testing.T) {
+	// The only page fails, so the page rule refuses the file.
 	stubPageWalk(t, func(pdf.Page, *pageWriter) { panic("page walk crashed") })
 
 	code, stdout, stderr := runWith(bytes.NewReader(makePDF(pdfPageOne)), "pdf", "100000")
@@ -394,6 +395,16 @@ func TestParsePDFPageOutcome(t *testing.T) {
 			wantErr: knowledge.ErrUnparseable,
 		},
 		{
+			name: "one failed page of two is exactly half",
+			data: makePDF(`BT (a) Tj ET`, `BT (FAIL:) Tj ET`),
+			want: []Page{{Text: "a"}, {Text: ""}},
+		},
+		{
+			name: "a failed page's partial text counts as text",
+			data: makePDF(`BT (FAIL:part) Tj ET`, pdfImageOnly, pdfImageOnly),
+			want: []Page{{Text: "part"}, {Text: ""}, {Text: ""}},
+		},
+		{
 			name:    "a failed page with no text among image-only pages",
 			data:    makePDF(`BT (FAIL:) Tj ET`, pdfImageOnly, pdfImageOnly),
 			wantErr: knowledge.ErrUnparseable,
@@ -510,7 +521,9 @@ func TestNormalizePageText(t *testing.T) {
 		{in: "a\n  b", want: "a\n  b"},
 		{in: "a\n \t \n\t\nb", want: "a\n\nb"},
 		{in: "a\tb", want: "a\tb"},
-		{in: "a  \nb", want: "a \nb"},
+		{in: "a\u00a0 \nb", want: "a\u00a0\nb"},
+		{in: "a \r\n\r\n \t\r\n\r\nb\r", want: "a\n\nb"},
+		{in: "a\rb\r\n", want: "a\rb"},
 	}
 	for _, tt := range tests {
 		if got := normalizePageText(tt.in); got != tt.want {
@@ -557,9 +570,11 @@ func TestParsePDFNoContents(t *testing.T) {
 			}
 		})
 		t.Run(tt.name+", not walked", func(t *testing.T) {
+			// readPage recovers panics, so the stub reports a walk of a
+			// page without contents through t.Error instead.
 			stubPageWalk(t, func(p pdf.Page, w *pageWriter) {
 				if p.V.Key("Contents").IsNull() {
-					panic("walked a page without contents")
+					t.Error("walked a page without contents")
 				}
 				failingWalk(p, w)
 			})
