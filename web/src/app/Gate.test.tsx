@@ -274,6 +274,21 @@ describe("Gate", () => {
     expect(calls.filter((c) => c.url === "/api/me")).toHaveLength(2);
   });
 
+  it("drops the cached document list on sign-out", async () => {
+    let meAnswer = () => json(200, testMe);
+    mockFetch(withResult((url) => (url === "/api/me" ? meAnswer() : noContent())));
+    const user = userEvent.setup();
+    render(<App />);
+    const sidebar = await screen.findByRole("navigation", { name: "Main navigation" });
+    queryClient.setQueryData(["documents"], { documents: [], usage: {}, display_tz: "UTC" });
+
+    meAnswer = () => apiError(401, "unauthenticated");
+    await user.click(within(sidebar).getByRole("button", { name: "Sign out" }));
+
+    await findSignIn();
+    expect(queryClient.getQueryCache().find({ queryKey: ["documents"] })).toBeUndefined();
+  });
+
   it("signs out on the first click after a re-login in another tab", async () => {
     // Another tab signed in again: the server now holds a new session, so the
     // cached token is stale and only the fresh one is accepted.

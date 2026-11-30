@@ -31,6 +31,14 @@ export function UploadCard({ usage, onFiles, children }: UploadCardProps) {
     e.preventDefault();
     setOver(true);
   };
+  const onDragLeave = (e: DragEvent<HTMLLabelElement>) => {
+    // Moving onto a child of the zone also fires dragleave on the zone.
+    const to = e.relatedTarget;
+    if (to instanceof Node && e.currentTarget.contains(to)) {
+      return;
+    }
+    setOver(false);
+  };
   const onDrop = (e: DragEvent<HTMLLabelElement>) => {
     e.preventDefault();
     setOver(false);
@@ -54,7 +62,7 @@ export function UploadCard({ usage, onFiles, children }: UploadCardProps) {
         <label
           className={over ? "drop oc-drop-over" : "drop"}
           onDragOver={onDragOver}
-          onDragLeave={() => setOver(false)}
+          onDragLeave={onDragLeave}
           onDrop={onDrop}
         >
           <svg

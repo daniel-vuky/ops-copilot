@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent } from "react";
+import { useRef, useState, type ChangeEvent, type Ref } from "react";
 import type { DocumentJSON, DocumentState } from "../api/types";
 import { accept } from "./api";
 import { formatDay, formatSize, stateLabel, statePill, typeLabel } from "./format";
@@ -26,6 +26,10 @@ export type DocumentsCardProps = {
   displayTZ: string;
   /** loadError is why the list could not be loaded, when it could not. */
   loadError: string | null;
+  /** refreshFailed says the last refetch failed while an older list is shown. */
+  refreshFailed: boolean;
+  /** headingRef receives the card's heading, which takes focus after a delete. */
+  headingRef?: Ref<HTMLHeadingElement>;
   onRetry: () => void;
   /** busy holds the ids of documents with a replace or delete in flight. */
   busy: ReadonlySet<number>;
@@ -38,7 +42,8 @@ export type DocumentsCardProps = {
  * (filtered in the client). Names are always rendered as text.
  */
 export function DocumentsCard(props: DocumentsCardProps) {
-  const { documents, loadError, onRetry } = props;
+  const { documents, displayTZ, loadError, refreshFailed, headingRef, onRetry, busy } = props;
+  const { onReplace, onDelete } = props;
   const [filter, setFilter] = useState<Filter>("all");
 
   const count = (state: DocumentState) => documents?.filter((d) => d.state === state).length ?? 0;
@@ -108,6 +113,7 @@ export function DocumentsCard(props: DocumentsCardProps) {
               ? Array.from({ length: skeletonRows }, (_, i) => (
                   <tr key={i}>
                     <td colSpan={columns}>
+                      {i === 0 && <span className="sr">Loading documents…</span>}
                       <span className="skel oc-skel-line" />
                     </td>
                   </tr>
@@ -116,10 +122,10 @@ export function DocumentsCard(props: DocumentsCardProps) {
                   <DocumentRow
                     key={d.id}
                     doc={d}
-                    displayTZ={props.displayTZ}
-                    busy={props.busy.has(d.id)}
-                    onReplace={props.onReplace}
-                    onDelete={props.onDelete}
+                    displayTZ={displayTZ}
+                    busy={busy.has(d.id)}
+                    onReplace={onReplace}
+                    onDelete={onDelete}
                   />
                 ))}
           </tbody>
@@ -131,7 +137,7 @@ export function DocumentsCard(props: DocumentsCardProps) {
   return (
     <section className="glass" aria-labelledby="oc-kn-docs">
       <div className="card-h">
-        <h2 className="card-t" id="oc-kn-docs">
+        <h2 className="card-t oc-kn-docs-title" id="oc-kn-docs" ref={headingRef} tabIndex={-1}>
           Documents
           {documents !== undefined && (
             <>
@@ -146,6 +152,11 @@ export function DocumentsCard(props: DocumentsCardProps) {
           {tab("failed", "Failed", count("failed"))}
         </div>
       </div>
+      {refreshFailed && (
+        <p className="small bad-fg oc-kn-refresh">
+          Could not refresh the list; it may be out of date.
+        </p>
+      )}
       {body}
     </section>
   );

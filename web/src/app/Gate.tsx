@@ -10,9 +10,9 @@ import { SignIn } from "../pages/SignIn";
  * apiFetch has reset me, and resetMe here is a no-op. Any other failure
  * rejects, so the Sidebar can say so; the person stays signed in.
  *
- * Only me is cached today. Once screens cache their own data, sign-out (and
- * the 401 path in apiFetch) must also remove those queries, so the next
- * person in this tab never sees the previous person's data.
+ * resetMe (used here and by the 401 path in apiFetch) also removes every
+ * other cached query, such as the document list, so the next person in this
+ * tab never sees the previous person's data.
  */
 async function signOut(): Promise<void> {
   try {

@@ -214,6 +214,7 @@ describe("Knowledge list", () => {
     const { container } = renderKnowledge();
 
     expect(container.querySelectorAll(".skel").length).toBeGreaterThan(0);
+    expect(screen.getByText("Loading documents…")).toHaveClass("sr");
     expect(screen.queryByText("No documents yet")).toBeNull();
   });
 
@@ -324,6 +325,7 @@ describe("Knowledge upload", () => {
     expect(sentFile(one).name).toBe("a.md");
     expect(uploadInput().value).toBe("");
     expect(status()).toHaveTextContent("Uploading a.md (1 of 2)");
+    expect(status()).toHaveAttribute("aria-atomic", "false");
 
     // The second file waits for the first answer.
     await act(async () => {
@@ -432,6 +434,146 @@ describe("Knowledge upload", () => {
   });
 });
 
+describe("Knowledge upload queue", () => {
+  it("checks a quota refusal again against a fresh list before refusing", async () => {
+    let fetches = 0;
+    const sent = serve(
+      () => {
+        fetches += 1;
+        // The first answer is stale: the library had room by the time of the upload.
+        const used = fetches === 1 ? 199 * MB : 10 * MB;
+        return json(200, list([doc()], { usage: { used_bytes: used, limit_bytes: 200 * MB, max_file_bytes: 20 * MB } }));
+      },
+      { "POST /api/documents": () => json(201, doc({ id: 8, name: "big.pdf" })) },
+    );
+    renderKnowledge();
+    const user = userEvent.setup();
+    await screen.findByText("Payment gateway runbook.md");
+
+    await user.upload(uploadInput(), file("big.pdf", Math.round(1.5 * MB)));
+
+    await waitFor(() => expect(status()).toHaveTextContent("big.pdf uploaded as doc 8"));
+    expect(writes(sent)).toHaveLength(1);
+    expect(status()).not.toHaveTextContent("would take the library over");
+  });
+
+  it("checks a replace's quota refusal again against a fresh list", async () => {
+    let fetches = 0;
+    const sent = serve(
+      () => {
+        fetches += 1;
+        const used = fetches === 1 ? 199 * MB : 150 * MB;
+        return json(200, list([doc({ id: 14, name: "runbook.md", size_bytes: MB })], { usage: { used_bytes: used, limit_bytes: 200 * MB, max_file_bytes: 20 * MB } }));
+      },
+      { "PUT /api/documents/14/file": () => json(200, doc({ id: 14, name: "new.md" })) },
+    );
+    renderKnowledge();
+    const user = userEvent.setup();
+    await screen.findByText("runbook.md");
+
+    await user.upload(
+      row("runbook.md").querySelector('input[type="file"]') as HTMLInputElement,
+      file("new.md", 5 * MB),
+    );
+
+    await waitFor(() => expect(status()).toHaveTextContent("Replaced doc 14 with new.md"));
+    expect(writes(sent)).toHaveLength(1);
+  });
+
+  it("stops the queue when the session ends", async () => {
+    const sent = serve(() => json(200, list([])), {
+      "POST /api/documents": () => errorBody(401, "unauthenticated", "sign in again"),
+    });
+    renderKnowledge();
+    const user = userEvent.setup();
+    await screen.findByText("No documents yet");
+
+    await user.upload(uploadInput(), [file("a.md"), file("b.md"), file("c.md")]);
+
+    await waitFor(() => expect(status()).toHaveTextContent("a.md: sign in again"));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(writes(sent)).toHaveLength(1);
+    expect(status()).not.toHaveTextContent("b.md");
+  });
+
+  it("stops the queue when the screen is left", async () => {
+    const first = deferred();
+    const sent = serve(() => json(200, list([])), {
+      "POST /api/documents": () => first.promise,
+    });
+    const { unmount } = renderKnowledge();
+    const user = userEvent.setup();
+    await screen.findByText("No documents yet");
+
+    await user.upload(uploadInput(), [file("a.md"), file("b.md")]);
+    await waitFor(() => expect(writes(sent)).toHaveLength(1));
+
+    unmount();
+    first.resolve(json(201, doc({ id: 1, name: "a.md" })));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(writes(sent)).toHaveLength(1);
+  });
+});
+
+describe("Knowledge drag and drop", () => {
+  it("cancels dragover and drop anywhere on the screen, uploading only from the zone", async () => {
+    const sent = serve(() => json(200, list([doc()])));
+    renderKnowledge();
+    await screen.findByText("Payment gateway runbook.md");
+
+    expect(fireEvent.dragOver(dropZone(), { dataTransfer: { files: [] } })).toBe(false);
+    const table = screen.getByRole("table");
+    expect(fireEvent.dragOver(table, { dataTransfer: { files: [] } })).toBe(false);
+    expect(fireEvent.drop(table, { dataTransfer: { files: [file("near.md")] } })).toBe(false);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(writes(sent)).toHaveLength(0);
+  });
+
+  it("keeps the highlight while the pointer moves onto the zone's children", async () => {
+    serve(() => json(200, list([])));
+    renderKnowledge();
+    await screen.findByText("No documents yet");
+    const zone = dropZone();
+    const child = within(zone).getByText("Drop files here or choose files");
+
+    fireEvent.dragOver(zone, { dataTransfer: { files: [] } });
+    expect(zone).toHaveClass("oc-drop-over");
+
+    fireEvent(zone, new MouseEvent("dragleave", { bubbles: true, relatedTarget: child }));
+    expect(zone).toHaveClass("oc-drop-over");
+
+    fireEvent(zone, new MouseEvent("dragleave", { bubbles: true, relatedTarget: document.body }));
+    expect(zone).not.toHaveClass("oc-drop-over");
+  });
+});
+
+describe("Knowledge refresh", () => {
+  it("says when a refetch fails while the old list is shown", async () => {
+    let fail = false;
+    serve(() => (fail ? errorBody(500, "internal", "down") : json(200, list([doc()]))));
+    renderKnowledge();
+    await screen.findByText("Payment gateway runbook.md");
+    expect(screen.queryByText(/Could not refresh/)).toBeNull();
+
+    fail = true;
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ["documents"] });
+    });
+
+    expect(
+      await screen.findByText(/Could not refresh the list/, {}, { timeout: 3000 }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Payment gateway runbook.md")).toBeInTheDocument();
+  });
+});
+
 describe("Knowledge replace and delete", () => {
   /** The list most tests here use: one 5 MB document in a nearly full library. */
   function nearlyFull() {
@@ -493,7 +635,7 @@ describe("Knowledge replace and delete", () => {
   });
 
   it("shows a Replace error from the server in the status line", async () => {
-    serve(nearlyFull, {
+    const sent = serve(nearlyFull, {
       "PUT /api/documents/14/file": () =>
         errorBody(409, "duplicate", "already in the library as doc 3"),
     });
@@ -508,6 +650,8 @@ describe("Knowledge replace and delete", () => {
         "Could not replace runbook.md with other.md: already in the library as doc 3",
       ),
     );
+    // The list is fetched again after a failed replace too.
+    await waitFor(() => expect(gets(sent)).toBeGreaterThan(1));
   });
 
   it("deletes a document after the person confirms", async () => {
@@ -524,6 +668,7 @@ describe("Knowledge replace and delete", () => {
     expect(writes(sent)[0]).toMatchObject({ method: "DELETE", url: "/api/documents/14" });
     expect(writes(sent)[0].headers.get("X-CSRF-Token")).toBe(testMe.csrfToken);
     await waitFor(() => expect(status()).toHaveTextContent("Deleted runbook.md"));
+    expect(screen.getByRole("heading", { name: /^Documents/ })).toHaveFocus();
     await waitFor(() => expect(gets(sent)).toBeGreaterThan(1));
   });
 
@@ -541,7 +686,7 @@ describe("Knowledge replace and delete", () => {
 
   it("shows a Delete error in the status line", async () => {
     vi.spyOn(window, "confirm").mockReturnValue(true);
-    serve(nearlyFull, {
+    const sent = serve(nearlyFull, {
       "DELETE /api/documents/14": () => errorBody(404, "not_found", "no such document"),
     });
     renderKnowledge();
@@ -553,6 +698,7 @@ describe("Knowledge replace and delete", () => {
     await waitFor(() =>
       expect(status()).toHaveTextContent("Could not delete runbook.md: no such document"),
     );
+    await waitFor(() => expect(gets(sent)).toBeGreaterThan(1));
   });
 });
 

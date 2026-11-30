@@ -1,11 +1,13 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
 import { ApiError } from "../api/client";
 import type { DocumentJSON, DocumentsResponse } from "../api/types";
 import {
   checkFile,
   deleteDocument,
   documentsQueryKey,
+  fetchDocuments,
+  type Refusal,
   replaceDocument,
   uploadDocument,
   useDocuments,
@@ -21,11 +23,22 @@ function errorText(err: unknown): string {
   return err instanceof ApiError ? err.message : "something went wrong";
 }
 
+/** isSignedOut reports whether err is a 401: the session ended. */
+function isSignedOut(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 401;
+}
+
+/** cancelDrag keeps the browser from opening a file dropped next to the drop zone. */
+function cancelDrag(e: DragEvent) {
+  e.preventDefault();
+}
+
 /**
  * Knowledge is the Knowledge screen (UC-02): the upload card and the
  * documents table. Files upload one after another; every result, and every
  * replace or delete result, goes to one status line. A new action clears the
- * line unless an upload queue is still running.
+ * line unless an upload queue is still running. The queue stops when the
+ * session ends (401) or the screen is left.
  */
 export function Knowledge() {
   const queryClient = useQueryClient();
@@ -38,6 +51,15 @@ export function Knowledge() {
   const queue = useRef<File[]>([]);
   const running = useRef(false);
   const queued = useRef({ done: 0, total: 0 });
+  const alive = useRef(true);
+  const docsHeading = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
 
   const say = useCallback((text: string, error: boolean) => {
     nextLine.current += 1;
@@ -52,9 +74,31 @@ export function Knowledge() {
     }
   }, []);
 
-  /** usage is the latest library usage in the cache, read when a file is checked. */
-  const usage = useCallback(
-    () => queryClient.getQueryData<DocumentsResponse>(documentsQueryKey)?.usage,
+  /**
+   * check runs the client checks against the cached usage. A quota refusal
+   * may come from a stale list, so the list is fetched fresh once and the
+   * file checked again before it is refused.
+   */
+  const check = useCallback(
+    async (file: File, replacing?: DocumentJSON): Promise<Refusal | null> => {
+      const cached = queryClient.getQueryData<DocumentsResponse>(documentsQueryKey);
+      const refusal = checkFile(file, cached?.usage, replacing);
+      if (refusal?.kind !== "quota") {
+        return refusal;
+      }
+      try {
+        const fresh = await queryClient.fetchQuery({
+          queryKey: documentsQueryKey,
+          queryFn: fetchDocuments,
+          staleTime: 0,
+          retry: false,
+        });
+        const row = replacing && (fresh.documents.find((d) => d.id === replacing.id) ?? replacing);
+        return checkFile(file, fresh.usage, row);
+      } catch {
+        return refusal;
+      }
+    },
     [queryClient],
   );
 
@@ -75,32 +119,43 @@ export function Knowledge() {
     });
   }, []);
 
-  /** drain uploads the queued files one at a time until the queue is empty. */
+  /**
+   * drain uploads the queued files one at a time until the queue is empty,
+   * the screen is left, or the session ends.
+   */
   const drain = useCallback(async () => {
     running.current = true;
     try {
-      for (let file = queue.current.shift(); file; file = queue.current.shift()) {
+      while (alive.current && queue.current.length > 0) {
+        const file = queue.current.shift() as File;
         queued.current.done += 1;
-        const refusal = checkFile(file, usage());
+        const refusal = await check(file);
         if (refusal !== null) {
-          say(`${file.name}: ${refusal}`, true);
+          say(`${file.name}: ${refusal.message}`, true);
           continue;
+        }
+        if (!alive.current) {
+          break;
         }
         setCurrent(`Uploading ${file.name} (${queued.current.done} of ${queued.current.total})…`);
         try {
           const doc = await uploadDocument(file);
           say(`${file.name} uploaded as doc ${doc.id}.`, false);
-          refresh();
         } catch (err) {
           say(`${file.name}: ${errorText(err)}`, true);
+          if (isSignedOut(err)) {
+            break;
+          }
         }
+        refresh();
       }
     } finally {
+      queue.current = [];
       running.current = false;
       queued.current = { done: 0, total: 0 };
       setCurrent(null);
     }
-  }, [refresh, say, usage]);
+  }, [check, refresh, say]);
 
   const onFiles = useCallback(
     (files: File[]) => {
@@ -120,23 +175,23 @@ export function Knowledge() {
   const onReplace = useCallback(
     async (doc: DocumentJSON, file: File) => {
       startAction();
-      const refusal = checkFile(file, usage(), doc);
-      if (refusal !== null) {
-        say(`Could not replace ${doc.name} with ${file.name}: ${refusal}`, true);
-        return;
-      }
       setRowBusy(doc.id, true);
       try {
+        const refusal = await check(file, doc);
+        if (refusal !== null) {
+          say(`Could not replace ${doc.name} with ${file.name}: ${refusal.message}`, true);
+          return;
+        }
         const next = await replaceDocument(doc.id, file);
         say(`Replaced doc ${next.id} with ${next.name}.`, false);
-        refresh();
       } catch (err) {
         say(`Could not replace ${doc.name} with ${file.name}: ${errorText(err)}`, true);
       } finally {
         setRowBusy(doc.id, false);
+        refresh();
       }
     },
-    [refresh, say, setRowBusy, startAction, usage],
+    [check, refresh, say, setRowBusy, startAction],
   );
 
   const onDelete = useCallback(
@@ -149,11 +204,13 @@ export function Knowledge() {
       try {
         await deleteDocument(doc.id);
         say(`Deleted ${doc.name}.`, false);
-        refresh();
+        // The row and its buttons are gone; keep focus in the card.
+        docsHeading.current?.focus();
       } catch (err) {
         say(`Could not delete ${doc.name}: ${errorText(err)}`, true);
       } finally {
         setRowBusy(doc.id, false);
+        refresh();
       }
     },
     [refresh, say, setRowBusy, startAction],
@@ -161,9 +218,9 @@ export function Knowledge() {
 
   const data = documents.data;
   return (
-    <>
+    <div className="oc-kn" onDragOver={cancelDrag} onDrop={cancelDrag}>
       <UploadCard usage={data?.usage} onFiles={onFiles}>
-        <div className="small oc-kn-status" role="status">
+        <div className="small oc-kn-status" role="status" aria-atomic="false">
           {current !== null && <p className="muted">{current}</p>}
           {lines.map((line) => (
             <p key={line.id} className={line.error ? "bad-fg" : undefined}>
@@ -176,11 +233,13 @@ export function Knowledge() {
         documents={data?.documents}
         displayTZ={data?.display_tz ?? "UTC"}
         loadError={documents.error === null ? null : errorText(documents.error)}
+        refreshFailed={documents.isError && data !== undefined}
         onRetry={() => void documents.refetch()}
         busy={busy}
+        headingRef={docsHeading}
         onReplace={(doc, file) => void onReplace(doc, file)}
         onDelete={(doc) => void onDelete(doc)}
       />
-    </>
+    </div>
   );
 }

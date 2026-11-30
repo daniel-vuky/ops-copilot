@@ -89,6 +89,10 @@ body { margin: 0; }
 .oc-page-id { padding-top: 0; }
 
 /* ---------- Knowledge (design/ui/Knowledge.dc.html) ---------- */
+.oc-kn { display: flex; flex-direction: column; gap: var(--space-5, 20px); }
+/* Focused by script after a delete; it is not a control. */
+.oc-kn-docs-title:focus { outline: none; }
+.oc-kn-refresh { margin: 0; padding: 10px 20px 0; }
 .oc-kn-upload { display: flex; flex-direction: column; gap: 12px; }
 .oc-kn-note { margin: 0; }
 .oc-drop-over { border-color: var(--brand-blue, #295CA9); background: rgba(229, 236, 246, 0.85); }

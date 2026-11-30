@@ -72,28 +72,38 @@ function hasAcceptedExtension(name: string): boolean {
   return extensions.has(ext);
 }
 
+/** Refusal is why the client will not send a file; kind names the check that failed. */
+export type Refusal = { kind: "type" | "size" | "quota"; message: string };
+
 /**
  * checkFile returns why file cannot be sent, or null. It checks the extension
  * always, and, once usage is known, the file limit and the library limit. The
- * room left is limit − used, plus the replaced document's size on a replace.
+ * room left is limit − used, plus the replaced document's size on a replace;
+ * no room left refuses even an empty file, as the server does.
  */
 export function checkFile(
   file: File,
   usage: DocumentUsage | undefined,
   replacing?: DocumentJSON,
-): string | null {
+): Refusal | null {
   if (!hasAcceptedExtension(file.name)) {
-    return "only Markdown, PDF, DOCX and draw.io files can be added";
+    return { kind: "type", message: "only Markdown, PDF, DOCX and draw.io files can be added" };
   }
   if (usage === undefined) {
     return null;
   }
   if (file.size > usage.max_file_bytes) {
-    return `larger than the ${formatMB(usage.max_file_bytes)} MB limit for one file`;
+    return {
+      kind: "size",
+      message: `larger than the ${formatMB(usage.max_file_bytes)} MB limit for one file`,
+    };
   }
   const left = usage.limit_bytes - usage.used_bytes + (replacing?.size_bytes ?? 0);
   if (left <= 0 || file.size > left) {
-    return `would take the library over its ${formatMB(usage.limit_bytes)} MB limit`;
+    return {
+      kind: "quota",
+      message: `would take the library over its ${formatMB(usage.limit_bytes)} MB limit`,
+    };
   }
   return null;
 }
