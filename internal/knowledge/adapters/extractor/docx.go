@@ -39,7 +39,9 @@ type altFrame struct {
 
 // parseDOCX returns a DOCX file as one untitled page (ADR 0008 §4). Each
 // paragraph (w:p) is a line; inside a run, w:t is text, w:tab a tab and
-// w:br or w:cr a newline. Each mc:AlternateContent is read once: its
+// w:br or w:cr a newline. A paragraph nested in another one, as in a text
+// box, is a line too, and the text of the outer paragraph after it starts
+// a new line. Each mc:AlternateContent is read once: its
 // first mc:Choice, and its mc:Fallback only when that Choice wrote no w:t
 // text (a Choice that is only a w16se:symEx emoji, say); later Choices are
 // skipped and Requires is not evaluated. word/document.xml is read through
@@ -104,9 +106,19 @@ func docxText(r io.Reader, maxText int64) (string, error) {
 		depth      int    // open elements, skipped ones excluded
 		frames     []altFrame
 		paragraphs int
-		runDepth   int // open w:r elements
-		textDepth  int // open w:t elements
+		paraDepth  int  // open w:p elements
+		paraBreak  bool // a nested w:p closed: the outer one's next text starts a line
+		runDepth   int  // open w:r elements
+		textDepth  int  // open w:t elements
 	)
+	// breakLine writes the newline a closed nested paragraph left before
+	// the outer paragraph's next text.
+	breakLine := func() {
+		if paraBreak {
+			b.WriteByte('\n')
+			paraBreak = false
+		}
+	}
 	for {
 		tok, err := dec.Token()
 		if errors.Is(err, io.EOF) {
@@ -145,6 +157,8 @@ func docxText(r io.Reader, maxText int64) (string, error) {
 					b.WriteByte('\n')
 				}
 				paragraphs++
+				paraDepth++
+				paraBreak = false
 			case "r":
 				runDepth++
 			case "t":
@@ -152,10 +166,12 @@ func docxText(r io.Reader, maxText int64) (string, error) {
 			case "tab":
 				// A w:tab outside a run is a tab stop definition.
 				if runDepth > 0 {
+					breakLine()
 					b.WriteByte('\t')
 				}
 			case "br", "cr":
 				if runDepth > 0 {
+					breakLine()
 					b.WriteByte('\n')
 				}
 			}
@@ -173,18 +189,22 @@ func docxText(r io.Reader, maxText int64) (string, error) {
 				continue
 			}
 			switch t.Name.Local {
+			case "p":
+				paraDepth--
+				paraBreak = paraDepth > 0
 			case "r":
 				runDepth--
 			case "t":
 				textDepth--
 			}
 		case xml.CharData:
-			if runDepth > 0 && textDepth > 0 {
+			if runDepth > 0 && textDepth > 0 && len(t) > 0 {
+				breakLine()
 				if int64(b.Len())+int64(len(t)) > maxText {
 					return "", knowledge.ErrTextTooLarge
 				}
 				b.Write(t)
-				if n := len(frames); n > 0 && len(t) > 0 {
+				if n := len(frames); n > 0 {
 					frames[n-1].wroteText = true
 				}
 			}

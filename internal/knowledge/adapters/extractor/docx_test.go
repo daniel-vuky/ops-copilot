@@ -327,6 +327,28 @@ var docxAltContentTests = []struct {
 		want: "Before \nBox",
 	},
 	{
+		// The host paragraph is empty before its text box, so the text box
+		// paragraph starts on the second line; the host's own text after
+		// it starts on a third.
+		name: "host paragraph text after a text box is on its own line",
+		body: `<w:p><w:r><mc:AlternateContent>` +
+			`<mc:Choice Requires="wps"><w:drawing><wps:wsp><wps:txbx><w:txbxContent>` +
+			`<w:p><w:r><w:t>Box text</w:t></w:r></w:p>` +
+			`</w:txbxContent></wps:txbx></wps:wsp></w:drawing></mc:Choice>` +
+			`<mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent>` +
+			`<w:p><w:r><w:t>Box text</w:t></w:r></w:p>` +
+			`</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>` +
+			`</mc:AlternateContent></w:r><w:r><w:t>Host paragraph</w:t></w:r></w:p>`,
+		want: "\nBox text\nHost paragraph",
+	},
+	{
+		// The tab and the text after the text box share the new line.
+		name: "a tab after a text box starts the new line",
+		body: `<w:p><w:r><w:t>Host</w:t><w:txbxContent><w:p><w:r><w:t>Box</w:t></w:r></w:p>` +
+			`</w:txbxContent><w:tab/><w:t>after</w:t></w:r></w:p><w:p><w:r><w:t>Next</w:t></w:r></w:p>`,
+		want: "Host\nBox\n\tafter\nNext",
+	},
+	{
 		name: "nested alternate content is read once",
 		body: `<w:p><w:r><mc:AlternateContent><mc:Choice Requires="a">` +
 			`<mc:AlternateContent><mc:Choice Requires="b"><w:t>Inner</w:t></mc:Choice>` +
