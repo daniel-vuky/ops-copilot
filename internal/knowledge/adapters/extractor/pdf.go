@@ -52,6 +52,8 @@ var errPDF = fmt.Errorf("%w: malformed PDF", knowledge.ErrUnparseable)
 //     and their glyphs are joined with a space, their widths being
 //     unknown;
 //   - letter-spacing of half an em or more splits a word into its letters;
+//   - two one-glyph words spaced by less than half an em, with no space
+//     glyph between them (as in pdfTeX's [(I)-333(a)] TJ), are joined;
 //   - a small line directly under a much larger heading may be joined to it
 //     with a space: the baseline tolerance is half the larger em, by
 //     design, so that a superscript placed by Td stays on its line;

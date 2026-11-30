@@ -12,8 +12,9 @@ import (
 // two runs.
 const (
 	// wordGapEm is the gap along a line past which two runs are two
-	// words. Kerning and tracking stay below it; a space glyph (about a
-	// quarter of an em) and LaTeX's -333 word adjustment are above it.
+	// words. Kerning stays below it; a space glyph (about a quarter of an
+	// em) and LaTeX's -333 word adjustment are above it. Tracking between
+	// single glyphs is handled by trackingEm.
 	wordGapEm = 0.15
 	// trackingEm replaces wordGapEm between two runs that are each one
 	// glyph, as letter-spaced text is written (Chrome places each glyph
