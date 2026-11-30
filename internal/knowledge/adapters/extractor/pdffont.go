@@ -93,6 +93,9 @@ type pageFonts struct {
 	fonts      map[string]*pdfFont
 	widthFonts int // fonts whose width data was parsed
 	widthData  int // ranges plus widths kept for the page
+	// spans holds the code tables of resolveSpans, allocated on the page's
+	// first unsorted /W and reused by its other fonts.
+	spans spanScratch
 	// keys holds the names of the /Font dictionary, read on the first
 	// name that resolves to null.
 	keys map[string]bool
@@ -132,7 +135,7 @@ func (pf *pageFonts) get(name string) *pdfFont {
 	f := &pdfFont{enc: lib.Encoder()}
 	if pf.widthFonts < maxWidthFonts {
 		pf.widthFonts++
-		if w := readFontWidths(v); w != nil && w.size <= maxWidthData-pf.widthData {
+		if w := readFontWidths(v, &pf.spans); w != nil && w.size <= maxWidthData-pf.widthData {
 			pf.widthData += w.size
 			f.widths = w
 		}
@@ -158,14 +161,15 @@ func (pf *pageFonts) hasKey(name string) bool {
 // readFontWidths is parseFontWidths with a panic from the library, such as
 // one from a damaged /Widths or /FontDescriptor object, read as unknown
 // widths: the page loses spacing, not its text. The recovered value is
-// dropped, since library panics quote file bytes.
-func readFontWidths(font pdf.Value) (fw *fontWidths) {
+// dropped, since library panics quote file bytes. sc is passed on to
+// resolveSpans.
+func readFontWidths(font pdf.Value, sc *spanScratch) (fw *fontWidths) {
 	defer func() {
 		if recover() != nil {
 			fw = nil
 		}
 	}()
-	return parseFontWidths(font)
+	return parseFontWidths(font, sc)
 }
 
 // fontWidths are the glyph widths of a font, in thousandths of an em,
@@ -194,8 +198,9 @@ type cidSpan struct {
 // descendant's /W and /DW; see parseCIDWidths. Any other font has unknown
 // widths, and so has a font with a width that is not a number or is
 // larger than maxGlyphWidth. Font.Width and Font.Widths are never called:
-// they re-read the dictionary for every code.
-func parseFontWidths(font pdf.Value) *fontWidths {
+// they re-read the dictionary for every code. sc is passed on to
+// resolveSpans.
+func parseFontWidths(font pdf.Value, sc *spanScratch) *fontWidths {
 	switch font.Key("Subtype").Name() {
 	case "Type3":
 		return nil
@@ -207,7 +212,7 @@ func parseFontWidths(font pdf.Value) *fontWidths {
 		if desc.Kind() != pdf.Dict {
 			return nil
 		}
-		return parseCIDWidths(desc)
+		return parseCIDWidths(desc, sc)
 	}
 	return parseSimpleWidths(font)
 }
@@ -249,8 +254,9 @@ func parseSimpleWidths(font pdf.Value) *fontWidths {
 // forms of /W are read: "c [w1 w2 …]" and "cfirst clast w". Each entry is
 // clamped to codes 0 to maxCID, and the later entry wins where entries
 // overlap. Codes no entry covers have /DW, default defaultCIDWidth. A /W
-// past maxWidthData, or that is not well formed, gives unknown widths.
-func parseCIDWidths(desc pdf.Value) *fontWidths {
+// past maxWidthData, or that is not well formed, gives unknown widths. sc is
+// passed on to resolveSpans.
+func parseCIDWidths(desc pdf.Value, sc *spanScratch) *fontWidths {
 	dflt, ok := defaultWidth(desc.Key("DW"), defaultCIDWidth)
 	if !ok {
 		return nil
@@ -301,7 +307,7 @@ func parseCIDWidths(desc pdf.Value) *fontWidths {
 		}
 		i += 3
 	}
-	fw.spans = resolveSpans(spans)
+	fw.spans = resolveSpans(spans, sc)
 	fw.size = size
 	return fw
 }
@@ -317,12 +323,36 @@ func cidCode(v pdf.Value) (int64, bool) {
 	return int64(math.Trunc(min(max(f, -1-maxCID), 2*maxCID+2))), true
 }
 
+// spanScratch holds the two code-space tables resolveSpans paints with, so
+// that the fonts of a page allocate them once. The zero value is ready to
+// use; it is not safe for concurrent use.
+type spanScratch struct {
+	owner []int // span index + 1 of each code; 0 is unpainted
+	next  []int // next unpainted code at or after c
+}
+
+// tables returns the tables of sc, allocated on first use, with no code
+// painted.
+func (sc *spanScratch) tables() (owner, next []int) {
+	const codes = maxCID + 1
+	if sc.owner == nil {
+		sc.owner, sc.next = make([]int, codes), make([]int, codes+1)
+	} else {
+		clear(sc.owner)
+	}
+	for c := range sc.next {
+		sc.next[c] = c
+	}
+	return sc.owner, sc.next
+}
+
 // resolveSpans returns spans sorted by code and disjoint, where a later
 // span wins over an earlier one on the codes they share. Sorted, disjoint
 // input is returned as is. Otherwise the spans are painted from last to
 // first over the code space, skipping painted codes, so the work is linear
-// in the codes and the spans.
-func resolveSpans(spans []cidSpan) []cidSpan {
+// in the codes and the spans. The tables are taken from sc, or allocated
+// for this call when sc is nil.
+func resolveSpans(spans []cidSpan, sc *spanScratch) []cidSpan {
 	sorted := true
 	for i := 1; i < len(spans); i++ {
 		if spans[i].first <= spans[i-1].last {
@@ -333,12 +363,11 @@ func resolveSpans(spans []cidSpan) []cidSpan {
 	if sorted {
 		return spans
 	}
-	const codes = maxCID + 1
-	owner := make([]int, codes)  // span index + 1; 0 is unpainted
-	next := make([]int, codes+1) // next unpainted code at or after c
-	for c := range next {
-		next[c] = c
+	if sc == nil {
+		sc = new(spanScratch)
 	}
+	const codes = maxCID + 1
+	owner, next := sc.tables()
 	find := func(c int) int {
 		for next[c] != c {
 			next[c] = next[next[c]]

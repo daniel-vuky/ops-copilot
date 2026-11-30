@@ -3,6 +3,7 @@ package extractor
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -106,7 +107,7 @@ func TestFontWidthsSimple(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fw := parseFontWidths(fontValue(t, tt.font, tt.extra...))
+			fw := parseFontWidths(fontValue(t, tt.font, tt.extra...), nil)
 			if fw == nil {
 				t.Fatal("parseFontWidths() = nil, want widths")
 			}
@@ -133,7 +134,7 @@ func TestFontWidthsSimpleUnknown(t *testing.T) {
 	}
 	for name, font := range tests {
 		t.Run(name, func(t *testing.T) {
-			if fw := parseFontWidths(fontValue(t, font)); fw != nil {
+			if fw := parseFontWidths(fontValue(t, font), nil); fw != nil {
 				t.Errorf("parseFontWidths() = %+v, want nil", fw)
 			}
 		})
@@ -158,7 +159,7 @@ func TestFontWidthsSimpleCap(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fw := parseFontWidths(fontValue(t, `<< /Type /Font /Subtype /Type1 `+tt.font+` >>`))
+			fw := parseFontWidths(fontValue(t, `<< /Type /Font /Subtype /Type1 `+tt.font+` >>`), nil)
 			if fw == nil {
 				t.Fatal("parseFontWidths() = nil, want widths")
 			}
@@ -169,7 +170,7 @@ func TestFontWidthsSimpleCap(t *testing.T) {
 	}
 
 	// A negative FirstChar keeps only the entries of codes 0 and up.
-	fw := parseFontWidths(fontValue(t, `<< /Type /Font /Subtype /Type1 /FirstChar -2 /LastChar 1 /Widths [100 200 300 400] >>`))
+	fw := parseFontWidths(fontValue(t, `<< /Type /Font /Subtype /Type1 /FirstChar -2 /LastChar 1 /Widths [100 200 300 400] >>`), nil)
 	if got, want := measure(fw, "\x00\x01\x02"), (measured{700, 3, 0}); got != want {
 		t.Errorf("measure() = %+v, want %+v", got, want)
 	}
@@ -182,7 +183,7 @@ func type0(t *testing.T, desc string) *fontWidths {
 	return parseFontWidths(fontValue(t,
 		`<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts [3 0 R] >>`,
 		`<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X `+desc+` >>`,
-	))
+	), nil)
 }
 
 func TestFontWidthsType0(t *testing.T) {
@@ -335,7 +336,7 @@ func TestFontWidthsType0Unknown(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if fw := parseFontWidths(fontValue(t, tt.font, tt.extra...)); fw != nil {
+			if fw := parseFontWidths(fontValue(t, tt.font, tt.extra...), nil); fw != nil {
 				t.Errorf("parseFontWidths() = %+v, want nil", fw)
 			}
 		})
@@ -366,6 +367,43 @@ func TestFontWidthsType0Caps(t *testing.T) {
 				t.Errorf("size = %d, want %d", fw.size, maxWidthData)
 			}
 		})
+	}
+}
+
+func TestResolveSpansScratch(t *testing.T) {
+	sc := new(spanScratch)
+	first := []cidSpan{{0, 10, 1}, {5, 6, 2}}
+	if got, want := resolveSpans(first, sc), []cidSpan{{0, 4, 1}, {5, 6, 2}, {7, 10, 1}}; !slices.Equal(got, want) {
+		t.Errorf("resolveSpans(%v) = %v, want %v", first, got, want)
+	}
+	// The second call reuses the tables of the first: no code it painted
+	// may leak into this result.
+	second := []cidSpan{{3, 4, 7}, {0, 1, 8}}
+	if got, want := resolveSpans(second, sc), []cidSpan{{0, 1, 8}, {3, 4, 7}}; !slices.Equal(got, want) {
+		t.Errorf("resolveSpans(%v) = %v, want %v", second, got, want)
+	}
+	// With the tables kept, the only allocation is the one-span result.
+	same := []cidSpan{{0, 10, 1}, {0, 10, 2}}
+	if allocs := testing.AllocsPerRun(10, func() { resolveSpans(same, sc) }); allocs > 1 {
+		t.Errorf("resolveSpans() with kept tables allocates %v times, want at most 1", allocs)
+	}
+}
+
+func TestPageFontsShareSpanScratch(t *testing.T) {
+	desc := `<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X /W [5 [600] 1 [500]] >>`
+	font := `<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts [5 0 R] >>`
+	pf := newPageFonts(pdfValue(t, "<< /Font << /F1 3 0 R /F2 4 0 R >> >>", font, font, desc))
+	for _, name := range []string{"F1", "F2"} {
+		f := pf.get(name)
+		if f.widths == nil {
+			t.Fatalf("get(%q) widths = nil, want widths", name)
+		}
+		if got, want := measure(f.widths, "\x00\x01\x00\x05"), (measured{1100, 2, 0}); got != want {
+			t.Errorf("get(%q) measure = %+v, want %+v", name, got, want)
+		}
+	}
+	if len(pf.spans.owner) != maxCID+1 {
+		t.Errorf("page span tables hold %d codes, want %d", len(pf.spans.owner), maxCID+1)
 	}
 }
 
