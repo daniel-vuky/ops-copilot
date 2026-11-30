@@ -571,6 +571,17 @@ func TestUploadStoresAndQueues(t *testing.T) {
 	}
 }
 
+// MaxBodyBytes is the bound of an upload or a replacement request: the
+// file limit plus the multipart slack, which the /api drain limit follows
+// (ADR 0009 §3).
+func TestMaxBodyBytes(t *testing.T) {
+	t.Parallel()
+	svc := knowledge.NewService(knowledge.ServiceDeps{MaxFileBytes: 20 << 20, MaxTotalBytes: 200 << 20})
+	if got, want := svc.MaxBodyBytes(), int64(21<<20); got != want {
+		t.Errorf("MaxBodyBytes = %d, want %d", got, want)
+	}
+}
+
 func TestUploadAcceptsEmptyFile(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, 1000, 10000)

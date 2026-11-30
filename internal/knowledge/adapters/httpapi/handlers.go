@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"mime/multipart"
 	"net/http"
+	"os"
 	"strconv"
 	"time"
 
@@ -33,6 +34,12 @@ const (
 
 // fileField is the form name of the one multipart part that holds the file.
 const fileField = "file"
+
+// errStalled is a request body that took too long or stopped arriving: its
+// read passed the read deadline of the /api body policy (ADR 0009 §2). It
+// is a knowledge.ErrBadRequest, answered with its own message and no code of
+// its own.
+var errStalled = fmt.Errorf("httpapi: the upload took too long or stopped arriving: %w", knowledge.ErrBadRequest)
 
 // mb is the unit of DOCUMENT_MAX_FILE_MB and DOCUMENT_MAX_TOTAL_MB (ADR
 // 0008: 2^20 bytes).
@@ -179,25 +186,44 @@ func (hs *handlers) remove(w http.ResponseWriter, r *http.Request) {
 // withFile reads the multipart body of an upload or a replacement, streams
 // its file part to save, and answers status and the document it returns.
 //
-// A declared length over the file limit plus 1 MiB is refused with 413
-// too_large before the body is read. The body is bounded at that length
-// (http.MaxBytesReader) and read as a stream, never parsed into memory or
-// temporary files. A request that is not multipart, has no "file" part, or
-// whose body is malformed or cut short is refused with 400 bad_request; one
-// that passes the bound is 413 too_large. The first "file" part wins; later
-// parts are ignored.
+// A declared length over the service's MaxBodyBytes (the file limit plus
+// 1 MiB) is refused with 413 too_large before the body is read. The body is
+// bounded at that length (http.MaxBytesReader) and read as a stream, never
+// parsed into memory or temporary files. A request that is not multipart,
+// has no "file" part, or whose body is malformed or cut short is refused
+// with 400 bad_request; one that passes the bound is 413 too_large. A body
+// that arrives too slowly or stops arriving fails at the read deadline of
+// the /api body policy and is refused with 400 bad_request and its own
+// message (ADR 0009 §2).
+// The first "file" part wins; later parts are ignored.
+//
+// A refusal sent before the whole body is read, such as a deleted
+// document's or a wrong type's, reaches a client that sends everything
+// before reading only because the body policy around /api reads and
+// discards the rest of the body. Its drain limit is MaxBodyBytes, so a
+// declared length over the bound gets its 413 and the connection closes
+// (ADR 0009 §3).
 func (hs *handlers) withFile(w http.ResponseWriter, r *http.Request, op string,
 	save func(name string, body io.Reader) (knowledge.Document, error), status int,
 ) {
-	bound := hs.svc.MaxFileBytes() + knowledge.BodySlack
+	bound := hs.svc.MaxBodyBytes()
 	if r.ContentLength > bound {
 		hs.fail(w, r, op, knowledge.ErrTooLarge)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, bound)
+	bounded := http.MaxBytesReader(w, r.Body, bound)
+	// wire records the body's own first failure under the multipart
+	// parser, which can hide it: a read that stops inside a part's header
+	// line comes out as a malformed header (bufio.Reader.ReadLine returns
+	// the partial line and drops the error).
+	wire := &markedReader{r: bounded}
+	r.Body = readCloser{Reader: wire, Closer: bounded}
 
 	part, err := filePart(r)
 	if err != nil {
+		if wire.err != nil {
+			err = bodyError(wire.err)
+		}
 		hs.fail(w, r, op, err)
 		return
 	}
@@ -205,9 +231,14 @@ func (hs *handlers) withFile(w http.ResponseWriter, r *http.Request, op string,
 	d, err := save(part.FileName(), body)
 	if err != nil && body.err != nil {
 		// A read of the part failed: the body broke the bound or the
-		// multipart framing, or the client went away. That, not the
-		// service's wrapped read error, is the answer.
+		// multipart framing, took too long or stopped arriving, or the
+		// client went away. That, preferring the body's own failure, not
+		// the service's wrapped read error, is the answer. A stalled read
+		// also cancelled r.Context(), so nothing here may rely on it.
 		err = bodyError(body.err)
+		if wire.err != nil {
+			err = bodyError(wire.err)
+		}
 	}
 	if err != nil {
 		hs.fail(w, r, op, err)
@@ -218,8 +249,9 @@ func (hs *handlers) withFile(w http.ResponseWriter, r *http.Request, op string,
 
 // filePart returns the first part of r's multipart body whose form name is
 // "file", skipping any other part. It returns knowledge.ErrBadRequest when
-// the body is not multipart, is malformed or has no such part, and
-// knowledge.ErrTooLarge when it passes the bound.
+// the body is not multipart, is malformed or has no such part,
+// knowledge.ErrTooLarge when it passes the bound, and errStalled when it
+// stops arriving.
 func filePart(r *http.Request) (*multipart.Part, error) {
 	mr, err := r.MultipartReader()
 	if err != nil {
@@ -240,18 +272,24 @@ func filePart(r *http.Request) (*multipart.Part, error) {
 }
 
 // bodyError maps a failed read of the request body: past the bound is
-// knowledge.ErrTooLarge, anything else knowledge.ErrBadRequest.
+// knowledge.ErrTooLarge, past the read deadline errStalled, anything else
+// knowledge.ErrBadRequest.
 func bodyError(err error) error {
 	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) {
+	switch {
+	case errors.As(err, &tooLarge):
 		return knowledge.ErrTooLarge
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return errStalled
+	default:
+		return knowledge.ErrBadRequest
 	}
-	return knowledge.ErrBadRequest
 }
 
 // markedReader records the first error of its reader other than io.EOF, so
 // the handler can tell a broken request body from a fault of the upload
-// folder, which the BlobStore reports the same way.
+// folder, which the BlobStore reports the same way, and see a failure of
+// the body that the multipart parser hides.
 type markedReader struct {
 	r   io.Reader
 	err error
@@ -263,6 +301,12 @@ func (m *markedReader) Read(p []byte) (int, error) {
 		m.err = err
 	}
 	return n, err
+}
+
+// readCloser joins a Reader and the Closer of the body it reads.
+type readCloser struct {
+	io.Reader
+	io.Closer
 }
 
 // principal returns the person the guard signed in, or answers 500 when
@@ -296,6 +340,10 @@ func (hs *handlers) fail(w http.ResponseWriter, r *http.Request, op string, err 
 	switch {
 	case errors.As(err, &dup):
 		httpserver.WriteJSONError(w, http.StatusConflict, "duplicate", duplicateMessage(dup))
+	case errors.Is(err, errStalled):
+		// Before ErrBadRequest, which it wraps.
+		httpserver.WriteJSONError(w, http.StatusBadRequest, "bad_request",
+			"the upload took too long or stopped arriving; try again")
 	case errors.Is(err, knowledge.ErrBadRequest):
 		httpserver.WriteJSONError(w, http.StatusBadRequest, "bad_request",
 			"send one file, in a multipart part named file, with a valid name")

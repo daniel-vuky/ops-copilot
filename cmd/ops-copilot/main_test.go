@@ -788,3 +788,61 @@ func TestExtractChild(t *testing.T) {
 		}
 	})
 }
+
+// serveSignalling closes stopping when ctx ends, while serve is still
+// shutting down, and not before.
+func TestServeSignallingClosesOnCancel(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stopping := make(chan struct{})
+	running := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- serveSignalling(ctx, stopping, func(ctx context.Context) error {
+			close(running)
+			<-ctx.Done()
+			// The shutdown waits for the drains, which stopping ends.
+			select {
+			case <-stopping:
+				return nil
+			case <-time.After(waitTimeout):
+				return errors.New("stopping not closed while serve shut down")
+			}
+		})
+	}()
+
+	<-running
+	select {
+	case <-stopping:
+		t.Fatal("stopping closed while serve runs")
+	default:
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("serveSignalling() = %v", err)
+		}
+	case <-time.After(2 * waitTimeout):
+		t.Fatal("serveSignalling did not return after cancel")
+	}
+}
+
+// When serve returns on its own, stopping stays open, even once ctx ends.
+func TestServeSignallingServeReturnsFirst(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	stopping := make(chan struct{})
+	serveErr := errors.New("serve")
+	err := serveSignalling(ctx, stopping, func(context.Context) error { return serveErr })
+	if !errors.Is(err, serveErr) {
+		t.Errorf("serveSignalling() = %v, want %v", err, serveErr)
+	}
+	cancel()
+	select {
+	case <-stopping:
+		t.Error("stopping closed after serve returned")
+	case <-time.After(50 * time.Millisecond):
+	}
+}

@@ -3,6 +3,7 @@ package extractor
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -174,6 +175,119 @@ func TestFontWidthsSimpleCap(t *testing.T) {
 	if got, want := measure(fw, "\x00\x01\x02"), (measured{700, 3, 0}); got != want {
 		t.Errorf("measure() = %+v, want %+v", got, want)
 	}
+}
+
+// bigReal is 1e306 written out in full, a real the library reads: a
+// FontMatrix scale of it times 1000 is not finite.
+var bigReal = "1" + strings.Repeat("0", 306) + ".0"
+
+func TestFontWidthsType3(t *testing.T) {
+	// type3 returns a Type3 font with matrix and entries.
+	type3 := func(matrix, entries string) string {
+		return `<< /Type /Font /Subtype /Type3 /FontMatrix ` + matrix + ` ` + entries + ` >>`
+	}
+	tests := []struct {
+		name string
+		font string
+		raw  string
+		want measured
+	}{
+		{
+			// 1/2048 × 1000: 2048 units are one em, 528 are 257.8125.
+			name: "Skia matrix",
+			font: type3(`[.00048828125 0 0 -.00048828125 0 0]`, `/FirstChar 0 /LastChar 3 /Widths [2048 0 0 528]`),
+			raw:  "\x00\x03\x01",
+			want: measured{1000 + 257.8125, 3, 0},
+		},
+		{
+			name: "MissingWidth scaled",
+			font: type3(`[.25 0 0 .25 0 0]`, `/FirstChar 65 /LastChar 66 /Widths [2 4] /FontDescriptor << /MissingWidth 1.5 >>`),
+			raw:  "ABC",
+			want: measured{500 + 1000 + 375, 3, 0},
+		},
+		{
+			name: "no MissingWidth is 0",
+			font: type3(`[.25 0 0 .25 0 0]`, `/FirstChar 65 /LastChar 65 /Widths [2]`),
+			raw:  "AB",
+			want: measured{500, 2, 0},
+		},
+		{
+			name: "largest scaled width",
+			font: type3(`[1 0 0 1 0 0]`, `/FirstChar 32 /LastChar 32 /Widths [1000]`),
+			raw:  " ",
+			want: measured{1e6, 1, 1},
+		},
+		{
+			// c, d, e and f do not move a glyph along the baseline.
+			name: "shear, flip and translation ignored",
+			font: type3(`[.001 0 .5 -2 10 20]`, `/FirstChar 65 /LastChar 65 /Widths [500]`),
+			raw:  "A",
+			want: measured{500, 1, 0},
+		},
+		{
+			name: "indirect FontMatrix",
+			font: `<< /Type /Font /Subtype /Type3 /FontMatrix 3 0 R /FirstChar 65 /LastChar 65 /Widths [500] >>`,
+			raw:  "A",
+			want: measured{500, 1, 0},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fw := parseFontWidths(fontValue(t, tt.font, `[.001 0 0 .001 0 0]`), nil)
+			if fw == nil {
+				t.Fatal("parseFontWidths() = nil, want widths")
+			}
+			if got := measure(fw, tt.raw); got != tt.want {
+				t.Errorf("measure(%q) = %+v, want %+v", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFontWidthsType3Unknown(t *testing.T) {
+	const widths = `/FirstChar 32 /LastChar 32 /Widths [250]`
+	tests := map[string]string{
+		"no FontMatrix":                   ``,
+		"FontMatrix not an array":         `/FontMatrix 5`,
+		"FontMatrix of five numbers":      `/FontMatrix [.001 0 0 .001 0]`,
+		"FontMatrix of seven numbers":     `/FontMatrix [.001 0 0 .001 0 0 0]`,
+		"FontMatrix element not a number": `/FontMatrix [.001 0 0 /x 0 0]`,
+		"a = 0":                           `/FontMatrix [0 0 0 .001 0 0]`,
+		"negative a":                      `/FontMatrix [-.001 0 0 .001 0 0]`,
+		"b not 0":                         `/FontMatrix [.001 .0001 0 .001 0 0]`,
+		"a × 1000 not finite":             `/FontMatrix [` + bigReal + ` 0 0 1 0 0]`,
+	}
+	for name, matrix := range tests {
+		t.Run(name, func(t *testing.T) {
+			font := `<< /Type /Font /Subtype /Type3 ` + matrix + ` ` + widths + ` >>`
+			if fw := parseFontWidths(fontValue(t, font), nil); fw != nil {
+				t.Errorf("parseFontWidths() = %+v, want nil", fw)
+			}
+		})
+	}
+
+	scaled := map[string]string{
+		"scaled width past 1e6":        `/FirstChar 32 /LastChar 32 /Widths [1000.5]`,
+		"scaled MissingWidth past 1e6": widths + ` /FontDescriptor << /MissingWidth 1001 >>`,
+	}
+	for name, entries := range scaled {
+		t.Run(name, func(t *testing.T) {
+			font := `<< /Type /Font /Subtype /Type3 /FontMatrix [1 0 0 1 0 0] ` + entries + ` >>`
+			if fw := parseFontWidths(fontValue(t, font), nil); fw != nil {
+				t.Errorf("parseFontWidths() = %+v, want nil", fw)
+			}
+		})
+	}
+
+	// A real too large for the library to read panics while the matrix is
+	// resolved: the widths are unknown and the page goes on.
+	t.Run("FontMatrix element too large to read", func(t *testing.T) {
+		font := fontValue(t, `<< /Type /Font /Subtype /Type3 /FontMatrix 3 0 R `+widths+` >>`,
+			`[1`+strings.Repeat("0", 400)+`.0 0 0 1 0 0]`)
+		if fw := readFontWidths(font, nil); fw != nil {
+			t.Errorf("readFontWidths() = %+v, want nil", fw)
+		}
+	})
 }
 
 // type0 returns a Type0 Identity-H font whose descendant (object 3) has the
@@ -642,6 +756,202 @@ func TestPageFontsDamagedWidths(t *testing.T) {
 		}()
 		pf.get("F1")
 	})
+}
+
+// TestPageFontsCMapBudget checks the per-page ToUnicode budget: every
+// entry a CMap reads is charged, whatever its outcome, and once the page has
+// none left a font's ToUnicode is not read at all.
+func TestPageFontsCMapBudget(t *testing.T) {
+	type0 := func(toUnicode string) string {
+		return `<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /ToUnicode ` + toUnicode +
+			` /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X >>] >>`
+	}
+	cmap := func(blocks string) string {
+		return pdfStream("", cmapProgram("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"+blocks))
+	}
+	// full maps each of the maxCMapEntries two-byte codes to A.
+	full := cmap(bfcharEntries(maxCMapEntries))
+	// small maps the code 0007 to A, as our reader would decode it.
+	small := cmap(bfchars("<0007>", "<0041>"))
+
+	t.Run("five fonts of 65,536 entries", func(t *testing.T) {
+		// F1 to F4 use full (object 8); F5 uses small (object 9).
+		pf := newPageFonts(pdfValue(t, "<< /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R /F5 7 0 R >> >>",
+			type0("8 0 R"), type0("8 0 R"), type0("8 0 R"), type0("8 0 R"), type0("9 0 R"), full, small))
+		for _, name := range []string{"F1", "F2", "F3", "F4"} {
+			if got := pf.get(name).enc.Decode("\x00\x07"); got != "A" {
+				t.Errorf("get(%q) Decode() = %q, want %q", name, got, "A")
+			}
+		}
+		if pf.cmapLeft != 0 {
+			t.Errorf("cmapLeft = %d, want 0", pf.cmapLeft)
+		}
+		if got := pf.get("F5").enc.Decode("\x00\x07"); got != "\uFFFD" {
+			t.Errorf("get(F5) Decode() = %q, want %q", got, "\uFFFD")
+		}
+		if pf.cmapLeft != 0 {
+			t.Errorf("cmapLeft after F5 = %d, want 0", pf.cmapLeft)
+		}
+	})
+	t.Run("fewer entries left than the next CMap holds", func(t *testing.T) {
+		// F1 to F3 use full (object 8), F4 a CMap of 60,000 entries (object
+		// 9): 5,536 entries are left for F5's 10,000 (object 10).
+		pf := newPageFonts(pdfValue(t, "<< /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R /F5 7 0 R >> >>",
+			type0("8 0 R"), type0("8 0 R"), type0("8 0 R"), type0("9 0 R"), type0("10 0 R"),
+			full, cmap(bfcharEntries(60000)), cmap(bfcharEntries(10000))))
+		for _, name := range []string{"F1", "F2", "F3", "F4"} {
+			if got := pf.get(name).enc.Decode("\x00\x07"); got != "A" {
+				t.Errorf("get(%q) Decode() = %q, want %q", name, got, "A")
+			}
+		}
+		if want := maxPageCMapEntries - 3*maxCMapEntries - 60000; pf.cmapLeft != want {
+			t.Errorf("cmapLeft = %d, want %d", pf.cmapLeft, want)
+		}
+		if got := pf.get("F5").enc.Decode("\x00\x07"); got != "\uFFFD" {
+			t.Errorf("get(F5) Decode() = %q, want %q", got, "\uFFFD")
+		}
+		if pf.cmapLeft != 0 {
+			t.Errorf("cmapLeft after F5 = %d, want 0", pf.cmapLeft)
+		}
+	})
+
+	// dropped holds 1,000 entries whose dst has an odd length: none is
+	// kept, so the CMap is unusable.
+	dropped := strings.ReplaceAll(bfcharEntries(1000), "<0041>", "<41>")
+	tests := []struct {
+		name      string
+		toUnicode string
+		extra     []string
+		want      int
+	}{
+		{"usable", "4 0 R", []string{cmap(bfcharEntries(1000))}, maxPageCMapEntries - 1000},
+		{"unusable", "4 0 R", []string{cmap(dropped)}, maxPageCMapEntries - 1000},
+		{"capped", "4 0 R", []string{cmap(bfcharEntries(maxCMapEntries + 1))}, maxPageCMapEntries - maxCMapEntries},
+		{"not a stream", "<< >>", nil, maxPageCMapEntries},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name+" CMap charged", func(t *testing.T) {
+			pf := newPageFonts(pdfValue(t, "<< /Font << /F1 3 0 R >> >>", append([]string{type0(tt.toUnicode)}, tt.extra...)...))
+			pf.get("F1")
+			pf.get("F1")
+			if pf.cmapLeft != tt.want {
+				t.Errorf("cmapLeft = %d, want %d", pf.cmapLeft, tt.want)
+			}
+		})
+	}
+}
+
+// TestPageFontsToUnicodeStreamCap checks that a page parses the ToUnicode
+// streams of its first maxToUnicodeFonts fonts only: a later font's
+// ToUnicode counts as capped, is not read and charges nothing, so an
+// Identity-H font reads U+FFFD.
+func TestPageFontsToUnicodeStreamCap(t *testing.T) {
+	var names strings.Builder
+	for i := range maxToUnicodeFonts + 1 {
+		fmt.Fprintf(&names, "/F%d 3 0 R ", i)
+	}
+	// Every name is font 3, an Identity-H font whose ToUnicode, object 4,
+	// maps 0007 to A in one entry.
+	pf := newPageFonts(pdfValue(t, "<< /Font << "+names.String()+">> >>",
+		`<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /ToUnicode 4 0 R `+
+			`/DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X >>] >>`,
+		pdfStream("", cmapProgram(twoByteSpace+bfchars("<0007>", "<0041>")))))
+	for i := range maxToUnicodeFonts {
+		if got := pf.get(fmt.Sprintf("F%d", i)).enc.Decode("\x00\x07"); got != "A" {
+			t.Fatalf("get(F%d) Decode() = %q, want %q", i, got, "A")
+		}
+	}
+	if want := maxPageCMapEntries - maxToUnicodeFonts; pf.cmapLeft != want {
+		t.Errorf("cmapLeft = %d, want %d", pf.cmapLeft, want)
+	}
+	last := fmt.Sprintf("F%d", maxToUnicodeFonts)
+	if got := pf.get(last).enc.Decode("\x00\x07"); got != "\uFFFD" {
+		t.Errorf("get(%s) Decode() = %q, want %q", last, got, "\uFFFD")
+	}
+	if want := maxPageCMapEntries - maxToUnicodeFonts; pf.cmapLeft != want {
+		t.Errorf("cmapLeft after %s = %d, want %d", last, pf.cmapLeft, want)
+	}
+}
+
+// hostileCMap makes the library's uncapped readCmap allocate hundreds of
+// megabytes: it sizes its bfchar slice by the count. Our reader finds it
+// unusable.
+const hostileCMap = "3000000 beginbfchar endbfchar"
+
+// TestPageFontsHostileToUnicode checks that the library never reads a
+// ToUnicode stream our reader finds unusable, for the fonts whose library
+// decoder would read it: no /Encoding, or /Identity-H.
+func TestPageFontsHostileToUnicode(t *testing.T) {
+	tests := []struct {
+		name string
+		font string
+		raw  string
+		want string
+	}{
+		{
+			name: "Type0 Identity-H",
+			font: `<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /ToUnicode 4 0 R ` +
+				`/DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X >>] >>`,
+			raw:  "\x00\x41",
+			want: "\uFFFD",
+		},
+		{
+			name: "TrueType with no Encoding",
+			font: `<< /Type /Font /Subtype /TrueType /BaseFont /X /ToUnicode 4 0 R >>`,
+			raw:  "AB",
+			want: "\uFFFD\uFFFD",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := pdfValue(t, "<< /Font << /F1 3 0 R >> >>", tt.font, pdfStream("", hostileCMap))
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			got := newPageFonts(res).get("F1").enc.Decode(tt.raw)
+			runtime.ReadMemStats(&after)
+			if got != tt.want {
+				t.Errorf("Decode(%q) = %q, want %q", tt.raw, got, tt.want)
+			}
+			if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 16<<20 {
+				t.Errorf("get() allocated %d bytes, want at most 16 MiB", alloc)
+			}
+		})
+	}
+}
+
+// TestCMapDecoderAllocs checks that a string decoded through a bfrange, or
+// a run of codes taking the library fallback, allocates a fixed number of
+// times, not once per code.
+func TestCMapDecoderAllocs(t *testing.T) {
+	// F1 maps the printable ASCII codes through one bfrange; F2 maps only
+	// 7F, so every other byte reads through WinAnsi.
+	res := pdfValue(t, "<< /Font << /F1 3 0 R /F2 4 0 R >> >>",
+		`<< /Type /Font /Subtype /Type1 /BaseFont /X /Encoding /WinAnsiEncoding /ToUnicode 5 0 R >>`,
+		`<< /Type /Font /Subtype /Type1 /BaseFont /X /Encoding /WinAnsiEncoding /ToUnicode 6 0 R >>`,
+		pdfStream("", cmapProgram(oneByteSpace+"1 beginbfrange\n<20> <7E> <0020>\nendbfrange\n")),
+		pdfStream("", cmapProgram(oneByteSpace+bfchars("<7F>", "<0041>"))),
+	)
+	pf := newPageFonts(res)
+	raw := strings.Repeat("The quick brown fox jumps over the lazy dog. ", 4)
+	tests := []struct {
+		name string
+		font string
+		max  float64
+	}{
+		{"bfrange", "F1", 1},          // the builder
+		{"library fallback", "F2", 3}, // the builder, and one library Decode
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			enc := pf.get(tt.font).enc
+			if got := enc.Decode(raw); got != raw {
+				t.Fatalf("Decode() = %q, want %q", got, raw)
+			}
+			if allocs := testing.AllocsPerRun(10, func() { enc.Decode(raw) }); allocs > tt.max {
+				t.Errorf("Decode() of %d codes allocates %v times, want at most %v", len(raw), allocs, tt.max)
+			}
+		})
+	}
 }
 
 func TestMissingFontDecode(t *testing.T) {

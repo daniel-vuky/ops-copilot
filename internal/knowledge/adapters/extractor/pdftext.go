@@ -1,6 +1,7 @@
 package extractor
 
 import (
+	"errors"
 	"math"
 	"unicode"
 	"unicode/utf8"
@@ -17,10 +18,12 @@ const (
 	// single glyphs is handled by trackingEm.
 	wordGapEm = 0.15
 	// trackingEm replaces wordGapEm between two runs that are each one
-	// glyph, as letter-spaced text is written (Chrome places each glyph
-	// with its own Td, or a TJ number between glyphs): tracking up to half
-	// an em stays inside the word. Such text has real space glyphs between
-	// its words.
+	// glyph and are in the same text object, as letter-spaced text is
+	// written (Chrome places each glyph with its own Td, or a TJ number
+	// between glyphs): tracking up to half an em stays inside the word.
+	// Such text has real space glyphs between its words. Runs of separate
+	// text objects keep wordGapEm: Chrome writes each table cell, and may
+	// write each glyph, as its own BT … ET.
 	trackingEm = 0.5
 	// baselineEm is how far a run may start off the previous run's
 	// baseline and still be on its line.
@@ -141,12 +144,34 @@ type textWalker struct {
 	// a single rune that is not a breaking space. A run of codes with no
 	// text since makes it false.
 	prevGlyph bool
+	// newObject is true when a BT came since the last run with text, so
+	// the next run is in another text object than prev.
+	newObject bool
 }
+
+// maxContentStreams caps the elements of a page's /Contents array.
+const maxContentStreams = 4096
+
+// errContents is the value walkPage panics with when a page's /Contents
+// array is longer than maxContentStreams or holds an element that is
+// neither a stream nor null. readPage recovers it and fails the page.
+var errContents = errors.New("malformed /Contents array")
 
 // walkPage writes the text of page p to w. It interprets the page's
 // /Contents, keeping the text state and the CTM, and joins the runs of
 // text by their positions and the displacement between them; see write.
-// Library panics and the budget's errBudget propagate to readPage.
+//
+// A /Contents array is interpreted one stream at a time, in order, with
+// the walker's state carried from one stream to the next, so that a
+// stream ending with no white space does not run into the next one and
+// only one stream's reader is open at a time. A null element is skipped.
+// An element of any other kind fails the page when its turn comes,
+// keeping the text read before it; an array longer than maxContentStreams
+// fails the page before any element is read. The operands left at the end
+// of a stream are dropped (see parsePDF's limitations).
+//
+// Library panics, errContents and the budget's errBudget propagate to
+// readPage.
 func walkPage(p pdf.Page, w *pageWriter) {
 	t := &textWalker{
 		w:       w,
@@ -157,7 +182,25 @@ func walkPage(p pdf.Page, w *pageWriter) {
 		tlm:     identity,
 		tmExact: true,
 	}
-	pdf.Interpret(p.V.Key("Contents"), t.do)
+	contents := p.V.Key("Contents")
+	if contents.Kind() != pdf.Array {
+		pdf.Interpret(contents, t.do)
+		return
+	}
+	n := contents.Len()
+	if n > maxContentStreams {
+		panic(errContents)
+	}
+	for i := range n {
+		switch s := contents.Index(i); s.Kind() {
+		case pdf.Null:
+			// skipped, as a missing object reads
+		case pdf.Stream:
+			pdf.Interpret(s, t.do)
+		default:
+			panic(errContents)
+		}
+	}
 }
 
 // do pops every operand of op, so none is left for the next operator, and
@@ -230,6 +273,7 @@ func (t *textWalker) apply(op string) {
 		}
 	case "BT":
 		t.setTm(identity)
+		t.newObject = true
 	case "Tf":
 		name, size := t.operand(1), t.operand(0)
 		if f, ok := finite(size); ok && name.Kind() == pdf.Name {
@@ -428,7 +472,7 @@ func (t *textWalker) write(text string, g runGeom) {
 	glyph := isGlyph(text)
 	if t.wrote {
 		gapEm := wordGapEm
-		if glyph && t.prevGlyph {
+		if glyph && t.prevGlyph && !t.newObject {
 			gapEm = trackingEm
 		}
 		sep := t.separator(g, gapEm)
@@ -442,6 +486,7 @@ func (t *textWalker) write(text string, g runGeom) {
 	t.w.write(text)
 	t.wrote = true
 	t.prevGlyph = glyph
+	t.newObject = false
 	t.endsInSpace = endsWithSpace(text)
 	t.lineBreak = false
 	t.prev = g
@@ -465,7 +510,8 @@ func (t *textWalker) write(text string, g runGeom) {
 //     both known and the start is off that baseline or in another
 //     direction, else a space.
 //
-// gapEm is wordGapEm, or trackingEm between two single-glyph runs.
+// gapEm is wordGapEm, or trackingEm between two single-glyph runs of one
+// text object.
 func (t *textWalker) separator(g runGeom, gapEm float64) string {
 	p := t.prev
 	em := knownEm(p, g)
