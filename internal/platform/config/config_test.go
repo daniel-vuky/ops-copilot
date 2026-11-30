@@ -98,6 +98,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.TrustedIPHeader != "" {
 		t.Errorf("TrustedIPHeader = %q, want empty", cfg.TrustedIPHeader)
 	}
+	if cfg.DocumentMaxFileBytes != 20<<20 {
+		t.Errorf("DocumentMaxFileBytes = %d, want %d", cfg.DocumentMaxFileBytes, 20<<20)
+	}
+	if cfg.DocumentMaxTotalBytes != 200<<20 {
+		t.Errorf("DocumentMaxTotalBytes = %d, want %d", cfg.DocumentMaxTotalBytes, 200<<20)
+	}
 }
 
 func TestLoadPublicURLAccepted(t *testing.T) {
@@ -369,24 +375,27 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 			prefixes: []string{"PUBLIC_URL: ", "DISPLAY_TZ: ", "LOG_LEVEL: "},
 		},
 		{
-			name: "all eleven bad",
+			name: "all thirteen bad",
 			env: map[string]string{
-				"PUBLIC_URL":           "http://ops.example.test",
-				"DISPLAY_TZ":           "Nope/Zone",
-				"LISTEN_ADDR":          "nowhere",
-				"LOG_LEVEL":            "loud",
-				"DATA_DIR":             "relative/dir",
-				"GOOGLE_CLIENT_ID":     "client id",
-				"GOOGLE_CLIENT_SECRET": "",
-				"ALLOWED_EMAILS":       "not-an-email",
-				"ALLOWED_DOMAINS":      "localhost",
-				"ADMIN_EMAILS":         "Admin <admin@example.com>",
-				"TRUSTED_IP_HEADER":    "X Forwarded",
+				"PUBLIC_URL":            "http://ops.example.test",
+				"DISPLAY_TZ":            "Nope/Zone",
+				"LISTEN_ADDR":           "nowhere",
+				"LOG_LEVEL":             "loud",
+				"DATA_DIR":              "relative/dir",
+				"GOOGLE_CLIENT_ID":      "client id",
+				"GOOGLE_CLIENT_SECRET":  "",
+				"ALLOWED_EMAILS":        "not-an-email",
+				"ALLOWED_DOMAINS":       "localhost",
+				"ADMIN_EMAILS":          "Admin <admin@example.com>",
+				"TRUSTED_IP_HEADER":     "X Forwarded",
+				"DOCUMENT_MAX_FILE_MB":  "101",
+				"DOCUMENT_MAX_TOTAL_MB": "1025",
 			},
 			prefixes: []string{
 				"PUBLIC_URL: ", "DISPLAY_TZ: ", "LISTEN_ADDR: ", "LOG_LEVEL: ", "DATA_DIR: ",
 				"GOOGLE_CLIENT_ID: ", "GOOGLE_CLIENT_SECRET: ", "ALLOWED_EMAILS: ", "ALLOWED_DOMAINS: ",
-				"ADMIN_EMAILS: ", "TRUSTED_IP_HEADER: ",
+				"ADMIN_EMAILS: ", "TRUSTED_IP_HEADER: ", "DOCUMENT_MAX_FILE_MB: ",
+				"DOCUMENT_MAX_TOTAL_MB: ",
 			},
 		},
 	}
@@ -428,12 +437,14 @@ func TestLogAttrs(t *testing.T) {
 	t.Parallel()
 
 	cfg, err := config.Load(env(withRequired(map[string]string{
-		"LOG_LEVEL":         "warn",
-		"DATA_DIR":          "/srv/ops/",
-		"ALLOWED_EMAILS":    "owner@example.com,member@example.com",
-		"ALLOWED_DOMAINS":   "example.test",
-		"ADMIN_EMAILS":      "owner@example.com",
-		"TRUSTED_IP_HEADER": "CF-Connecting-IP",
+		"LOG_LEVEL":             "warn",
+		"DATA_DIR":              "/srv/ops/",
+		"ALLOWED_EMAILS":        "owner@example.com,member@example.com",
+		"ALLOWED_DOMAINS":       "example.test",
+		"ADMIN_EMAILS":          "owner@example.com",
+		"TRUSTED_IP_HEADER":     "CF-Connecting-IP",
+		"DOCUMENT_MAX_FILE_MB":  "5",
+		"DOCUMENT_MAX_TOTAL_MB": "1024",
 	})))
 	if err != nil {
 		t.Fatalf("Load: unexpected error: %v", err)
@@ -447,20 +458,23 @@ func TestLogAttrs(t *testing.T) {
 	want := []string{
 		"public_url", "display_tz", "listen_addr", "log_level", "data_dir",
 		"allowed_emails", "allowed_domains", "admin_emails", "trusted_ip_header",
+		"document_max_file_bytes", "document_max_total_bytes",
 	}
 	if strings.Join(keys, ",") != strings.Join(want, ",") {
 		t.Errorf("keys = %v, want %v", keys, want)
 	}
 	wantValues := map[string]string{
-		"public_url":        validURL,
-		"display_tz":        "Asia/Ho_Chi_Minh",
-		"listen_addr":       ":8080",
-		"log_level":         "WARN",
-		"data_dir":          "/srv/ops",
-		"allowed_emails":    "2",
-		"allowed_domains":   "1",
-		"admin_emails":      "1",
-		"trusted_ip_header": "Cf-Connecting-Ip",
+		"public_url":               validURL,
+		"display_tz":               "Asia/Ho_Chi_Minh",
+		"listen_addr":              ":8080",
+		"log_level":                "WARN",
+		"data_dir":                 "/srv/ops",
+		"allowed_emails":           "2",
+		"allowed_domains":          "1",
+		"admin_emails":             "1",
+		"trusted_ip_header":        "Cf-Connecting-Ip",
+		"document_max_file_bytes":  "5242880",
+		"document_max_total_bytes": "1073741824",
 	}
 	for k, v := range wantValues {
 		if got[k] != v {
@@ -815,6 +829,68 @@ func TestLoadTrustedIPHeader(t *testing.T) {
 			}
 			if err.Error() != want {
 				t.Errorf("error = %q, want the fixed phrase %q", err, want)
+			}
+		})
+	}
+}
+
+func TestLoadDocumentLimits(t *testing.T) {
+	t.Parallel()
+
+	accepted := []struct {
+		file, total         string
+		wantFile, wantTotal int64
+	}{
+		{"", "", 20 << 20, 200 << 20},
+		{"1", "1", 1 << 20, 1 << 20},
+		{"100", "1024", 100 << 20, 1024 << 20},
+		{"64", "512", 64 << 20, 512 << 20},
+	}
+	for _, tt := range accepted {
+		t.Run("ok "+tt.file+"/"+tt.total, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := config.Load(env(withRequired(map[string]string{
+				"DOCUMENT_MAX_FILE_MB":  tt.file,
+				"DOCUMENT_MAX_TOTAL_MB": tt.total,
+			})))
+			if err != nil {
+				t.Fatalf("Load: unexpected error: %v", err)
+			}
+			if cfg.DocumentMaxFileBytes != tt.wantFile {
+				t.Errorf("DocumentMaxFileBytes = %d, want %d", cfg.DocumentMaxFileBytes, tt.wantFile)
+			}
+			if cfg.DocumentMaxTotalBytes != tt.wantTotal {
+				t.Errorf("DocumentMaxTotalBytes = %d, want %d", cfg.DocumentMaxTotalBytes, tt.wantTotal)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name, raw, want string
+	}{
+		{"DOCUMENT_MAX_FILE_MB", "0", "DOCUMENT_MAX_FILE_MB: must be a whole number of MB from 1 to 100"},
+		{"DOCUMENT_MAX_FILE_MB", "101", "DOCUMENT_MAX_FILE_MB: must be a whole number of MB from 1 to 100"},
+		{"DOCUMENT_MAX_FILE_MB", "abc", "DOCUMENT_MAX_FILE_MB: must be a whole number of MB from 1 to 100"},
+		{"DOCUMENT_MAX_FILE_MB", "-5", "DOCUMENT_MAX_FILE_MB: must be a whole number of MB from 1 to 100"},
+		{"DOCUMENT_MAX_FILE_MB", "+5", "DOCUMENT_MAX_FILE_MB: must be a whole number of MB from 1 to 100"},
+		{"DOCUMENT_MAX_FILE_MB", " 5", "DOCUMENT_MAX_FILE_MB: must be a whole number of MB from 1 to 100"},
+		{"DOCUMENT_MAX_FILE_MB", "2.5", "DOCUMENT_MAX_FILE_MB: must be a whole number of MB from 1 to 100"},
+		{"DOCUMENT_MAX_FILE_MB", "99999999999999999999", "DOCUMENT_MAX_FILE_MB: must be a whole number of MB from 1 to 100"},
+		{"DOCUMENT_MAX_TOTAL_MB", "0", "DOCUMENT_MAX_TOTAL_MB: must be a whole number of MB from 1 to 1024"},
+		{"DOCUMENT_MAX_TOTAL_MB", "1025", "DOCUMENT_MAX_TOTAL_MB: must be a whole number of MB from 1 to 1024"},
+		{"DOCUMENT_MAX_TOTAL_MB", "abc", "DOCUMENT_MAX_TOTAL_MB: must be a whole number of MB from 1 to 1024"},
+		{"DOCUMENT_MAX_TOTAL_MB", "200MB", "DOCUMENT_MAX_TOTAL_MB: must be a whole number of MB from 1 to 1024"},
+	}
+	for _, tt := range rejected {
+		t.Run("bad "+tt.name+"="+tt.raw, func(t *testing.T) {
+			t.Parallel()
+			_, err := config.Load(env(withRequired(map[string]string{tt.name: tt.raw})))
+			if varError(err, tt.name) == nil {
+				t.Fatalf("Load(%s=%q): want a %s *VarError, got %v", tt.name, tt.raw, tt.name, err)
+			}
+			// The fixed phrase, so the reason never carries the raw value.
+			if err.Error() != tt.want {
+				t.Errorf("error = %q, want the fixed phrase %q", err, tt.want)
 			}
 		})
 	}

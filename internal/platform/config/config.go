@@ -33,6 +33,15 @@ const (
 	defaultDataDir    = "/data"
 )
 
+// Document limits of ADR 0008 §6, in MB of 2^20 bytes.
+const (
+	defaultDocumentMaxFileMB  = 20
+	maxDocumentMaxFileMB      = 100
+	defaultDocumentMaxTotalMB = 200
+	maxDocumentMaxTotalMB     = 1024
+	bytesPerMB                = 1 << 20
+)
+
 // hostnamePattern is the character set allowed in a PUBLIC_URL host name:
 // lower-case ASCII letters, digits, dots and hyphens, starting and ending
 // with a letter or digit. Internationalised names must be given in punycode.
@@ -53,6 +62,8 @@ const (
 	reasonDomainList = "must be a comma-separated list of host names with at least one dot"
 	reasonNoAllowed  = "is required when ALLOWED_DOMAINS is empty"
 	reasonHeaderName = "must be an HTTP header name (an RFC 9110 token)"
+	reasonFileMB     = "must be a whole number of MB from 1 to 100"
+	reasonTotalMB    = "must be a whole number of MB from 1 to 1024"
 )
 
 // asciiSpace is the ASCII whitespace trimmed around each list entry.
@@ -95,6 +106,14 @@ type Config struct {
 	// TrustedIPHeader is the canonical name of the header the proxy in front
 	// sets to the client IP (ADR 0002 §7), or "" to use the peer address.
 	TrustedIPHeader string
+	// DocumentMaxFileBytes is DOCUMENT_MAX_FILE_MB in bytes: the largest
+	// uploaded file, and the most extracted text one file may give
+	// (ADR 0008 §4 and §6).
+	DocumentMaxFileBytes int64
+	// DocumentMaxTotalBytes is DOCUMENT_MAX_TOTAL_MB in bytes: the most the
+	// files of live documents, and separately their extracted text, may
+	// take in total (ADR 0008 §4 and §6).
+	DocumentMaxTotalBytes int64
 }
 
 // VarError reports one environment variable with a bad value.
@@ -115,7 +134,7 @@ func (e *VarError) Error() string {
 // the error joins one *VarError per bad variable, in the order PUBLIC_URL,
 // DISPLAY_TZ, LISTEN_ADDR, LOG_LEVEL, DATA_DIR, GOOGLE_CLIENT_ID,
 // GOOGLE_CLIENT_SECRET, ALLOWED_EMAILS, ALLOWED_DOMAINS, ADMIN_EMAILS,
-// TRUSTED_IP_HEADER.
+// TRUSTED_IP_HEADER, DOCUMENT_MAX_FILE_MB, DOCUMENT_MAX_TOTAL_MB.
 func Load(getenv func(string) string) (Config, error) {
 	var (
 		cfg  Config
@@ -151,6 +170,14 @@ func Load(getenv func(string) string) (Config, error) {
 	if cfg.TrustedIPHeader, err = parseTrustedIPHeader(getenv("TRUSTED_IP_HEADER")); err != nil {
 		errs = append(errs, err)
 	}
+	if cfg.DocumentMaxFileBytes, err = parseMB(getenv("DOCUMENT_MAX_FILE_MB"),
+		"DOCUMENT_MAX_FILE_MB", defaultDocumentMaxFileMB, maxDocumentMaxFileMB, reasonFileMB); err != nil {
+		errs = append(errs, err)
+	}
+	if cfg.DocumentMaxTotalBytes, err = parseMB(getenv("DOCUMENT_MAX_TOTAL_MB"),
+		"DOCUMENT_MAX_TOTAL_MB", defaultDocumentMaxTotalMB, maxDocumentMaxTotalMB, reasonTotalMB); err != nil {
+		errs = append(errs, err)
+	}
 
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
@@ -172,6 +199,8 @@ func (c Config) LogAttrs() []slog.Attr {
 		slog.Int("allowed_domains", len(c.AllowedDomains)),
 		slog.Int("admin_emails", len(c.AdminEmails)),
 		slog.String("trusted_ip_header", c.TrustedIPHeader),
+		slog.Int64("document_max_file_bytes", c.DocumentMaxFileBytes),
+		slog.Int64("document_max_total_bytes", c.DocumentMaxTotalBytes),
 	}
 }
 
@@ -396,6 +425,24 @@ func parseTrustedIPHeader(raw string) (string, error) {
 		return "", &VarError{Name: "TRUSTED_IP_HEADER", Reason: reasonHeaderName}
 	}
 	return textproto.CanonicalMIMEHeaderKey(raw), nil
+}
+
+// parseMB returns raw, or def when it is empty, as a number of MB from 1 to
+// limit, converted to bytes. Only ASCII digits are allowed, so a sign, a
+// space, a fraction or a unit is refused with reason, which never quotes
+// raw.
+func parseMB(raw, name string, def, limit int64, reason string) (int64, error) {
+	if raw == "" {
+		return def * bytesPerMB, nil
+	}
+	if strings.Trim(raw, "0123456789") != "" {
+		return 0, &VarError{Name: name, Reason: reason}
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 1 || n > limit {
+		return 0, &VarError{Name: name, Reason: reason}
+	}
+	return n * bytesPerMB, nil
 }
 
 // validPort reports whether s is a decimal port from 1 to 65535. Only ASCII
