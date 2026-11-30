@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
 )
@@ -747,6 +749,102 @@ func TestOpenRefusesNonRegularFinalName(t *testing.T) {
 				t.Errorf("Open err = %v, want it not to read as missing", err)
 			}
 		})
+	}
+}
+
+// Open does not follow a symlink that replaces the final name after its
+// Lstat: the open fails with ELOOP and no byte of the target is read.
+func TestOpenRefusesSymlinkSwap(t *testing.T) {
+	t.Parallel()
+	s, dir := newStore(t)
+	data := []byte("open me")
+	st, _ := publish(t, s, data)
+	final := finalPath(dir, st.Hash)
+	target := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(target, []byte("secret target bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var hooked []string
+	s.beforeOpen = func(path string) {
+		hooked = append(hooked, path)
+		if err := os.Remove(path); err != nil {
+			t.Errorf("remove final name: %v", err)
+		}
+		if err := os.Symlink(target, path); err != nil {
+			t.Errorf("plant symlink: %v", err)
+		}
+	}
+
+	rc, err := s.Open(st.Hash)
+	if err == nil {
+		got, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		t.Fatalf("Open succeeded and read %q, want an error", got)
+	}
+	if rc != nil {
+		t.Errorf("Open returned a reader with err = %v, want nil", err)
+	}
+	if !errors.Is(err, syscall.ELOOP) {
+		t.Errorf("Open err = %v, want ELOOP", err)
+	}
+	if len(hooked) != 1 || hooked[0] != final {
+		t.Errorf("beforeOpen calls = %q, want [%q]", hooked, final)
+	}
+}
+
+// Open does not hang on a FIFO that replaces the final name after its
+// Lstat: it opens without waiting for a writer and refuses the FIFO as
+// not a regular file.
+func TestOpenRefusesFIFOSwap(t *testing.T) {
+	t.Parallel()
+	s, dir := newStore(t)
+	data := []byte("open me")
+	st, _ := publish(t, s, data)
+	final := finalPath(dir, st.Hash)
+	s.beforeOpen = func(path string) {
+		if err := os.Remove(path); err != nil {
+			t.Errorf("remove final name: %v", err)
+		}
+		if err := syscall.Mkfifo(path, 0o600); err != nil {
+			t.Errorf("plant FIFO: %v", err)
+		}
+	}
+
+	type result struct {
+		rc  io.ReadCloser
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		rc, err := s.Open(st.Hash)
+		done <- result{rc, err}
+	}()
+	var res result
+	select {
+	case res = <-done:
+	case <-time.After(time.Second):
+		// Release the blocked open: a writer lets a FIFO reader's open return.
+		if w, err := os.OpenFile(final, os.O_WRONLY, 0); err == nil { //nolint:gosec // G304: test path
+			_ = w.Close()
+		}
+		res = <-done
+		if res.rc != nil {
+			_ = res.rc.Close()
+		}
+		t.Fatalf("Open blocked on a FIFO for over 1s (then err = %v), want an error at once", res.err)
+	}
+	if res.err == nil {
+		_ = res.rc.Close()
+		t.Fatal("Open succeeded on a FIFO, want an error")
+	}
+	if res.rc != nil {
+		t.Errorf("Open returned a reader with err = %v, want nil", res.err)
+	}
+	if !strings.Contains(res.err.Error(), "is not a regular file") {
+		t.Errorf("Open err = %v, want a not-a-regular-file error", res.err)
+	}
+	if errors.Is(res.err, fs.ErrNotExist) {
+		t.Errorf("Open err = %v, want it not to read as missing", res.err)
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
 )
@@ -49,6 +50,10 @@ type Store struct {
 
 	// sync flushes a file or directory to disk. Tests replace it.
 	sync func(*os.File) error
+	// beforeOpen, when not nil, runs in Open between the Lstat of a final
+	// name and its open. It is nil in production; tests set it to swap
+	// the final name in that window.
+	beforeOpen func(path string)
 }
 
 var _ knowledge.BlobStore = (*Store)(nil)
@@ -224,6 +229,14 @@ func (s *Store) Remove(hash string) error {
 // Open opens the file under the final name of hash for reading. A missing
 // file gives an error matching fs.ErrNotExist. It refuses anything but a
 // regular file, a symlink included.
+//
+// The Lstat gives a clear error for what is already there. The open itself
+// does not follow a symlink at the final name (O_NOFOLLOW: one swapped in
+// after the Lstat fails with ELOOP) and does not wait for a writer
+// (O_NONBLOCK: a FIFO swapped in opens at once), and the Stat on the
+// handle refuses anything but a regular file. O_NONBLOCK does not change
+// reads of a regular file. A swapped <hh> directory is still followed;
+// that needs write access to uploads/ as the server's user (ADR 0008 §1).
 func (s *Store) Open(hash string) (io.ReadCloser, error) {
 	if !validHash(hash) {
 		return nil, ErrInvalidHash
@@ -236,7 +249,10 @@ func (s *Store) Open(hash string) (io.ReadCloser, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("blobfs: upload %s is not a regular file", hash)
 	}
-	f, err := os.Open(path) //nolint:gosec // G304: path is the upload folder plus a validated hash
+	if s.beforeOpen != nil {
+		s.beforeOpen(path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // G304: path is the upload folder plus a validated hash
 	if err != nil {
 		return nil, fmt.Errorf("blobfs: open upload: %w", err)
 	}
