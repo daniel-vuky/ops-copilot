@@ -64,7 +64,11 @@ var errPDF = fmt.Errorf("%w: malformed PDF", knowledge.ErrUnparseable)
 //   - invisible text (Tr 3, such as an OCR layer) is kept on purpose;
 //   - the library tokenises inline images (BI … ID … EI), so a stray
 //     delimiter in their data fails that page;
-//   - the library joins the streams of a /Contents array with no separator;
+//   - the streams of a /Contents array are read one at a time, so an
+//     operator whose operands sit at the end of the previous stream is
+//     skipped (PDF 32000 §7.8.2 lets a split fall between any two tokens);
+//   - for the same reason, a TJ array opened in one stream and closed in
+//     the next is not shown;
 //   - an unmapped glyph reads as U+FFFD;
 //   - a font's decoder is parsed again on every page that uses it, as
 //     before, and its width data is now parsed on every page too;

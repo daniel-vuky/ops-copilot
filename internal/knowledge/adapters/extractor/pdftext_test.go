@@ -581,8 +581,9 @@ func TestParsePDFDegenerateEm(t *testing.T) {
 	runPDFTextTests(t, map[string][]string{"F1": helveticaFont}, pdfDegenerateEmTests)
 }
 
-// Content streams of TestParsePDFContentsArray. The library joins the
-// streams of an array with no separator, so each ends with a newline.
+// Content streams of TestParsePDFContentsArray. Each ends with a newline,
+// as most producers write them; TestParsePDFContentsArrayNoSeparator has
+// streams that end with no white space.
 const (
 	pdfContentsOne = "BT /F1 10 Tf 72 700 Td (one) Tj ET\n"
 	pdfContentsTwo = "BT /F1 10 Tf 72 680 Td (two) Tj ET\n"
@@ -603,6 +604,201 @@ func TestParsePDFContentsArray(t *testing.T) {
 	}
 	if want := []Page{{Text: "one\ntwo"}}; !reflect.DeepEqual(pages, want) {
 		t.Errorf("parsePDF() = %q, want %q", pages, want)
+	}
+}
+
+// contentsPDF returns a three-page PDF whose pages have widthsFont as F1
+// and macRomanFont as F2. Page 1 shows "a" and page 3 shows "c"; page 2's
+// /Contents is contents, in which {1}, {2} and so on refer to streams, in
+// order.
+func contentsPDF(contents string, streams ...string) []byte {
+	objs := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>",
+		"<< /Type /Page /Parent 2 0 R /Resources 9 0 R /Contents 4 0 R >>",
+		pdfStream("", `BT /F1 10 Tf 72 700 Td (a) Tj ET`),
+		"<< /Type /Page /Parent 2 0 R /Resources 9 0 R /Contents 6 0 R >>",
+		"", // page 2's /Contents, filled in below
+		"<< /Type /Page /Parent 2 0 R /Resources 9 0 R /Contents 8 0 R >>",
+		pdfStream("", `BT /F1 10 Tf 72 700 Td (c) Tj ET`),
+		"<< /Font << /F1 10 0 R /F2 11 0 R >> >>",
+		widthsFont[0],
+		macRomanFont[0],
+	}
+	for i := len(streams); i >= 1; i-- {
+		contents = strings.ReplaceAll(contents, fmt.Sprintf("{%d}", i), fmt.Sprintf("%d 0 R", len(objs)+i))
+	}
+	objs[5] = contents
+	for _, s := range streams {
+		objs = append(objs, pdfStream("", s))
+	}
+	return writePDF(objs)
+}
+
+// checkContentsPDF checks that data, from contentsPDF, reads as pages and
+// that its page 2 failed as wantFailed says.
+func checkContentsPDF(t *testing.T, data []byte, want []Page, wantFailed bool) {
+	t.Helper()
+	pages, err := parsePDF(data, 100000)
+	if err != nil {
+		t.Fatalf("parsePDF() error = %v, want %q", err, want)
+	}
+	if !reflect.DeepEqual(pages, want) {
+		t.Errorf("parsePDF() = %q, want %q", pages, want)
+	}
+	text, failed, err := readPage(pdfPages(t, data)[1], &textBudget{left: 100000})
+	if err != nil || failed != wantFailed || text != want[1].Text {
+		t.Errorf("readPage(page 2) = %q, %v, %v, want %q, %v, nil", text, failed, err, want[1].Text, wantFailed)
+	}
+}
+
+// TestParsePDFContentsArrayNoSeparator checks that the streams of a
+// /Contents array are read one at a time: a stream that ends with no white
+// space does not run into the next one.
+func TestParsePDFContentsArrayNoSeparator(t *testing.T) {
+	tests := []struct {
+		name     string
+		one, two string
+		want     string
+	}{
+		{
+			name: "a text object across the two streams",
+			one:  `BT /F1 10 Tf 72 700 Td (one) Tj`,
+			two:  `ET BT /F1 10 Tf 72 680 Td (two) Tj ET`,
+			want: "one\ntwo",
+		},
+		{
+			// "one" ends at 87; BT resets the line matrix, so "two" starts
+			// at 90, a word gap further on the same line.
+			name: "ET at the end of one stream, BT at the start of the next",
+			one:  `BT /F1 10 Tf 72 700 Td (one) Tj ET`,
+			two:  `BT /F1 10 Tf 90 700 Td (two) Tj ET`,
+			want: "one two",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := contentsPDF("[{1} {2}]", tt.one, tt.two)
+			checkContentsPDF(t, data, []Page{{Text: "a"}, {Text: tt.want}, {Text: "c"}}, false)
+		})
+	}
+}
+
+// TestParsePDFContentsArrayState checks that the text state and the CTM
+// set in one stream of a /Contents array hold in the next.
+func TestParsePDFContentsArrayState(t *testing.T) {
+	tests := []struct {
+		name     string
+		one, two string
+		want     string
+	}{
+		{
+			// \351 is È in F2's MacRomanEncoding, and é with no font.
+			name: "the font",
+			one:  `BT /F2 10 Tf 72 700 Td`,
+			two:  `(caf\351) Tj ET`,
+			want: "cafÈ",
+		},
+		{
+			// The CTM doubles everything: "ab" ends at 46 in text space,
+			// where "cd" starts. Without the CTM "cd" would be far below.
+			name: "the CTM",
+			one:  `2 0 0 2 0 0 cm BT /F1 10 Tf 36 350 Td (ab) Tj ET`,
+			two:  `BT /F1 10 Tf 46 350 Td (cd) Tj ET`,
+			want: "abcd",
+		},
+		{
+			// The Q of the second stream restores the CTM saved by the q
+			// of the first: "cd" is placed in the doubled space again,
+			// not 200 units lower.
+			name: "the q stack",
+			one:  `2 0 0 2 0 0 cm BT /F1 10 Tf 36 350 Td (ab) Tj ET q 1 0 0 1 0 -100 cm`,
+			two:  `Q BT /F1 10 Tf 46 350 Td (cd) Tj ET`,
+			want: "abcd",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The first stream ends with a newline, so that only the
+			// state carried between the streams is checked.
+			data := contentsPDF("[{1} {2}]", tt.one+"\n", tt.two)
+			checkContentsPDF(t, data, []Page{{Text: "a"}, {Text: tt.want}, {Text: "c"}}, false)
+		})
+	}
+}
+
+// TestParsePDFContentsArrayElements checks the kinds and the number of the
+// elements of a /Contents array. A null element is skipped. Any other
+// element that is not a stream fails the page when its turn comes, keeping
+// the text read before it. An array longer than maxContentStreams fails
+// the page before any element is read.
+func TestParsePDFContentsArrayElements(t *testing.T) {
+	const b, x = `BT /F1 10 Tf 72 700 Td (b) Tj ET`, `BT /F1 10 Tf 72 680 Td (x) Tj ET`
+	tests := []struct {
+		name       string
+		contents   string
+		want       string
+		wantFailed bool
+	}{
+		{name: "null elements", contents: "[null {1} null]", want: "b"},
+		{name: "a number", contents: "[{1} 5 {2}]", want: "b", wantFailed: true},
+		{name: "a nested array", contents: "[{1} [{2}] {2}]", want: "b", wantFailed: true},
+		{name: "a dictionary", contents: "[{1} << /A 1 >> {2}]", want: "b", wantFailed: true},
+		{name: "a name", contents: "[{1} /X {2}]", want: "b", wantFailed: true},
+		{name: "an empty array", contents: "[]", want: ""},
+		{
+			name:     "maxContentStreams elements",
+			contents: "[{1}" + strings.Repeat(" null", maxContentStreams-1) + "]",
+			want:     "b",
+		},
+		{
+			name:       "one element past maxContentStreams",
+			contents:   "[{1}" + strings.Repeat(" null", maxContentStreams) + "]",
+			want:       "",
+			wantFailed: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := contentsPDF(tt.contents, b, x)
+			checkContentsPDF(t, data, []Page{{Text: "a"}, {Text: tt.want}, {Text: "c"}}, tt.wantFailed)
+		})
+	}
+}
+
+// TestParsePDFContentsArraySplit characterises the limitations of reading
+// a /Contents array one stream at a time: operands left at the end of one
+// stream are dropped, so the operator that takes them in the next stream
+// is skipped, and so is a TJ whose array is closed in the next stream.
+func TestParsePDFContentsArraySplit(t *testing.T) {
+	tests := []struct {
+		name     string
+		one, two string
+		want     string
+	}{
+		{
+			// Td has no operands left: "y" follows "x" on its line.
+			name: "Td operands in the first stream",
+			one:  `BT /F1 10 Tf 72 700 Td (x) Tj 0 -20`,
+			two:  `Td (y) Tj ET`,
+			want: "xy",
+		},
+		{
+			// The first stream's array ends with it; the stray ] of the
+			// second reads as null, which TJ does not show.
+			name: "a TJ array closed in the second stream",
+			one:  `BT /F1 10 Tf 72 700 Td (x) Tj [ (a) 10`,
+			two:  `(b) ] TJ (y) Tj ET`,
+			want: "xy",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The first stream ends with a newline, so that the split, not a
+			// missing separator, is what is checked.
+			data := contentsPDF("[{1} {2}]", tt.one+"\n", tt.two)
+			checkContentsPDF(t, data, []Page{{Text: "a"}, {Text: tt.want}, {Text: "c"}}, false)
+		})
 	}
 }
 
