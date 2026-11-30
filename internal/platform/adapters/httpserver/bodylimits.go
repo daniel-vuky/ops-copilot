@@ -96,6 +96,9 @@ type BodyLimits struct {
 	observe func(bodyReport)
 	// onDrain, when set (tests only), runs when a drain starts.
 	onDrain func()
+	// afterDrainRead, when set (tests only), runs when the drain's read
+	// returns, as a Done closing at that moment would.
+	afterDrainRead func()
 }
 
 // skipReason says why no drain ran for a body.
@@ -290,9 +293,31 @@ func (m *bodyLimiter) drain(d *readDeadline, declared int64, body *countingBody)
 	// handler read. Errors only end the drain. Wrap keeps DrainLimit below
 	// math.MaxInt64, and skip keeps body.n at most DrainLimit, so the
 	// count does not overflow.
-	n, err := io.CopyN(io.Discard, body.ReadCloser, l.DrainLimit-body.n+1)
-	d.finishDrain()
+	n, err := io.CopyN(io.Discard, drainReader{r: body.ReadCloser, d: d}, l.DrainLimit-body.n+1)
+	if l.afterDrainRead != nil {
+		l.afterDrainRead()
+	}
+	d.finishDrain() // the drain also ends at its limit, with no failed read
 	return n, errors.Is(err, io.EOF)
+}
+
+// drainReader is the body as a drain reads it: a read that fails or ends
+// the body records the end of the drain's read before it returns, so
+// stopDrain sets no deadline once CopyN has seen the end. The read itself
+// runs without d.mu, or stopDrain could not interrupt it; stopDrain may
+// still run between net/http reaching the end of the body inside that read
+// and its return.
+type drainReader struct {
+	r io.Reader
+	d *readDeadline
+}
+
+func (r drainReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if err != nil {
+		r.d.finishDrain()
+	}
+	return n, err
 }
 
 // cut bounds what net/http may still read of a body that is not at its end

@@ -827,6 +827,45 @@ func TestBodyLimitsDoneStopsDrain(t *testing.T) {
 	checkReport(t, bs.report(t), bodyReport{window: 30*time.Second + 250*time.Millisecond, cut: true})
 }
 
+// deadlineWriter is a ResponseWriter that records the read deadlines set
+// through http.ResponseController.
+type deadlineWriter struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func (w *deadlineWriter) SetReadDeadline(t time.Time) error {
+	w.deadlines = append(w.deadlines, t)
+	return nil
+}
+
+// TestBodyLimitsStopAfterDrainEnd checks that a Done closing once the
+// drain's read has reached the end of the body sets no deadline: net/http's
+// background read has started by then, and a deadline would cancel the
+// connection's context.
+func TestBodyLimitsStopAfterDrainEnd(t *testing.T) {
+	t.Parallel()
+
+	const rest = "the rest of the body"
+	w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+	d := &readDeadline{rc: http.NewResponseController(w)}
+	body := &countingBody{ReadCloser: io.NopCloser(strings.NewReader(rest))}
+	m := &bodyLimiter{limits: BodyLimits{
+		DrainLimit: 1 << 20, Base: time.Second, MinRate: 1 << 20,
+		// Done closes, and its goroutine stops the drain, right after the
+		// drain's last read.
+		afterDrainRead: d.stopDrain,
+	}}
+	n, complete := m.drain(d, int64(len(rest)), body)
+	if n != int64(len(rest)) || !complete {
+		t.Errorf("drain() = %d, %v, want %d, true", n, complete, len(rest))
+	}
+	// Only the drain's own deadline was set.
+	if len(w.deadlines) != 1 {
+		t.Errorf("read deadlines set: %v, want only the drain's", w.deadlines)
+	}
+}
+
 func TestBodyLimitsRecorder(t *testing.T) {
 	t.Parallel()
 
