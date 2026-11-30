@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strconv"
 	"sync"
 
 	"github.com/daniel-vuky/ops-copilot/internal/auth"
@@ -49,13 +50,13 @@ type ServiceDeps struct {
 	Logger *slog.Logger
 }
 
-// Service is the document library: upload, list and delete, and the start
-// sweep of the upload folder (ADR 0008).
+// Service is the document library: upload, replace, list and delete, and
+// the start sweep of the upload folder (ADR 0008).
 //
 // It holds the one lock of ADR 0008 §1. Every Publish and Remove of a
-// final name runs under it, and an upload keeps it from Publish until its
-// Write has returned, so a removal's live-use check never races an upload
-// of the same bytes. The lock order is always this lock, then the writer
+// final name runs under it, and an upload or a replacement keeps it from
+// Publish until its Write has returned, so a removal's live-use check never
+// races an upload of the same bytes. The lock order is always this lock, then the writer
 // connection; nothing that holds the writer takes this lock.
 type Service struct {
 	repo     Repository
@@ -118,30 +119,13 @@ func (s *Service) Upload(ctx context.Context, p auth.Principal, rawName string, 
 		return Document{}, err
 	}
 
-	// The file limit is checked first, so a file over it is too_large
-	// even when the library is full.
-	if contentLength > s.maxFile+bodySlack {
-		return Document{}, ErrTooLarge
-	}
-	used, err := s.repo.LiveBytes(ctx)
+	quotaLeft, err := s.preCheck(ctx, "upload", contentLength, 0)
 	if err != nil {
-		return Document{}, fmt.Errorf("knowledge: upload: %w", err)
+		return Document{}, err
 	}
-	quotaLeft := s.maxTotal - used
-	if quotaLeft <= 0 || contentLength >= 0 && contentLength-bodySlack > quotaLeft {
-		return Document{}, ErrQuotaExceeded
-	}
-
-	staged, err := s.blobs.Stage(body, min(s.maxFile, quotaLeft))
-	if errors.Is(err, ErrTooLarge) {
-		// The smaller limit names the code; a tie is too_large.
-		if s.maxFile <= quotaLeft {
-			return Document{}, ErrTooLarge
-		}
-		return Document{}, ErrQuotaExceeded
-	}
+	staged, err := s.stage("upload", body, quotaLeft)
 	if err != nil {
-		return Document{}, fmt.Errorf("knowledge: upload: %w", err)
+		return Document{}, err
 	}
 	defer s.blobs.Discard(staged)
 
@@ -201,6 +185,46 @@ func (s *Service) Upload(ctx context.Context, p auth.Principal, rawName string, 
 	return d, nil
 }
 
+// preCheck refuses, before the body is read, a file that its declared
+// length or the library's size already decides (ADR 0008 §6), and returns
+// the room left for it. contentLength is -1 when unknown. replaced is the
+// size of the file a replacement subtracts, 0 for an upload. op names the
+// operation in a wrapped error.
+func (s *Service) preCheck(ctx context.Context, op string, contentLength, replaced int64) (int64, error) {
+	// The file limit is checked first, so a file over it is too_large
+	// even when the library is full.
+	if contentLength > s.maxFile+bodySlack {
+		return 0, ErrTooLarge
+	}
+	used, err := s.repo.LiveBytes(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("knowledge: %s: %w", op, err)
+	}
+	quotaLeft := s.maxTotal - used + replaced
+	if quotaLeft <= 0 || contentLength >= 0 && contentLength-bodySlack > quotaLeft {
+		return 0, ErrQuotaExceeded
+	}
+	return quotaLeft, nil
+}
+
+// stage streams body into the upload folder's temporary directory, bounded
+// by the smaller of the file limit and quotaLeft. When the bound is hit the
+// smaller limit names the code, and a tie is too_large. The caller defers
+// Discard of the result.
+func (s *Service) stage(op string, body io.Reader, quotaLeft int64) (Staged, error) {
+	staged, err := s.blobs.Stage(body, min(s.maxFile, quotaLeft))
+	if errors.Is(err, ErrTooLarge) {
+		if s.maxFile <= quotaLeft {
+			return Staged{}, ErrTooLarge
+		}
+		return Staged{}, ErrQuotaExceeded
+	}
+	if err != nil {
+		return Staged{}, fmt.Errorf("knowledge: %s: %w", op, err)
+	}
+	return staged, nil
+}
+
 // queueExtract queues the extraction of d and records it as d's current
 // job, inside the caller's Write.
 func (s *Service) queueExtract(ctx context.Context, d Document) (int64, error) {
@@ -216,6 +240,167 @@ func (s *Service) queueExtract(ctx context.Context, d Document) (int64, error) {
 		return 0, err
 	}
 	return jobID, nil
+}
+
+// Replace replaces the file of document id with the file read from body,
+// for p, and queues its extraction again; the document keeps its number
+// (ADR 0008 §2). rawName and contentLength are as for Upload.
+//
+// The document is read before the name and the body: Replace returns
+// ErrNotFound for an unknown or deleted document. The size checks subtract
+// the replaced file. A file that a live document already holds is refused
+// with *DuplicateError, even when that document is id itself, unless id is
+// failed and the file is its own, which retries its extraction.
+//
+// In one Write it deletes the previous file's pages, records the new file,
+// cancels the previous job if queued and queues the new one. After the
+// commit it stops the previous job if it was running and removes the
+// previous file unless a live document uses it.
+func (s *Service) Replace(ctx context.Context, p auth.Principal, id int64, rawName string, body io.Reader,
+	contentLength int64,
+) (Document, error) {
+	cur, err := s.repo.Get(ctx, id)
+	if errors.Is(err, ErrNotFound) {
+		return Document{}, ErrNotFound
+	}
+	if err != nil {
+		return Document{}, fmt.Errorf("knowledge: replace doc %d: %w", id, err)
+	}
+	if cur.DeletedAt != nil {
+		return Document{}, ErrNotFound
+	}
+	typ, err := TypeFromName(rawName)
+	if err != nil {
+		return Document{}, err
+	}
+	name, err := CleanName(rawName)
+	if err != nil {
+		return Document{}, err
+	}
+
+	// The Write checks the quota again against the row as it is then.
+	op := "replace doc " + strconv.FormatInt(id, 10)
+	quotaLeft, err := s.preCheck(ctx, op, contentLength, cur.SizeBytes)
+	if err != nil {
+		return Document{}, err
+	}
+	staged, err := s.stage(op, body, quotaLeft)
+	if err != nil {
+		return Document{}, err
+	}
+	defer s.blobs.Discard(staged)
+
+	d := Document{
+		ID:             id,
+		Name:           name,
+		Type:           typ,
+		SizeBytes:      staged.Size,
+		Hash:           staged.Hash,
+		State:          StateExtracting,
+		UploadedAt:     s.clock.Now(),
+		UploadedBy:     p.Email,
+		UploadedByName: auth.DisplayName(p.Name, p.Email),
+	}
+	prevHash, stopJob, err := s.recordReplace(ctx, staged, &d)
+	if err != nil {
+		var dup *DuplicateError
+		if errors.As(err, &dup) || errors.Is(err, ErrQuotaExceeded) || errors.Is(err, ErrNotFound) {
+			return Document{}, err
+		}
+		return Document{}, fmt.Errorf("knowledge: %s: %w", op, err)
+	}
+
+	// The replacement is committed: what follows must not depend on the
+	// request, and its failures are logged and left to the start sweep.
+	bg := context.WithoutCancel(ctx)
+	if stopJob > 0 {
+		s.jobs.Stop(KindExtract, stopJob)
+	}
+	if prevHash != d.Hash {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.removeUnused(bg, prevHash)
+	}
+	return d, nil
+}
+
+// recordReplace publishes staged and records it as the new file of d.ID,
+// all under the one lock, as Upload does. It sets d.JobID, and returns the
+// previous file's hash and the previous job to stop after the commit (0
+// for none). When it fails, it has removed a final name it created.
+func (s *Service) recordReplace(ctx context.Context, staged Staged, d *Document) (string, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	created, err := s.blobs.Publish(staged)
+	if err != nil {
+		if created {
+			s.removeUnused(context.WithoutCancel(ctx), staged.Hash)
+		}
+		return "", 0, err
+	}
+
+	var (
+		prevHash string
+		stopJob  int64
+	)
+	err = s.tx.Write(ctx, func(ctx context.Context) error {
+		stopJob = 0
+		prev, err := s.repo.Get(ctx, d.ID)
+		if err != nil {
+			return err
+		}
+		if prev.DeletedAt != nil {
+			return ErrNotFound
+		}
+		// The failed-same-hash exception is decided here only, against
+		// the row as it is now.
+		live, ok, err := s.repo.LiveByHash(ctx, d.Hash)
+		if err != nil {
+			return err
+		}
+		if ok && (live.ID != d.ID || prev.State != StateFailed) {
+			return &DuplicateError{DocID: live.ID}
+		}
+		used, err := s.repo.LiveBytes(ctx)
+		if err != nil {
+			return err
+		}
+		if used-prev.SizeBytes+d.SizeBytes > s.maxTotal {
+			return ErrQuotaExceeded
+		}
+		if err := s.repo.DeletePages(ctx, prev.Hash); err != nil {
+			return err
+		}
+		// The row holds the new file and no current job before the
+		// previous job is cancelled, so the cancel hook finds nothing to
+		// do.
+		if err := s.repo.UpdateFile(ctx, *d); err != nil {
+			return err
+		}
+		if prev.JobID > 0 {
+			err := s.jobs.Cancel(ctx, KindExtract, prev.JobID)
+			switch {
+			case errors.Is(err, jobs.ErrNotCancellable):
+				stopJob = prev.JobID
+			case err != nil:
+				return err
+			}
+		}
+		d.JobID, err = s.queueExtract(ctx, *d)
+		if err != nil {
+			return err
+		}
+		prevHash = prev.Hash
+		return nil
+	})
+	if err != nil {
+		if created {
+			s.removeUnused(context.WithoutCancel(ctx), d.Hash)
+		}
+		return "", 0, err
+	}
+	return prevHash, stopJob, nil
 }
 
 // Delete deletes document id for p (ADR 0008 §7). In one Write it marks

@@ -118,10 +118,14 @@ func (g *gatedBlobs) Stage(r io.Reader, limit int64) (knowledge.Staged, error) {
 
 // recordingJobs wraps the real scheduler: it records Stop calls and can
 // force an Enqueue or Cancel error. beforeEnqueueErr runs once, before a
-// forced Enqueue error is returned.
+// forced Enqueue error is returned. Stop runs after a commit, outside the
+// service lock, so afterStop can park a replace or a delete between its
+// commit and the removal of the previous file.
 type recordingJobs struct {
 	inner            *jobs.Scheduler
 	beforeEnqueueErr hook
+	// afterStop runs once, after a Stop call was recorded and passed on.
+	afterStop hook
 
 	mu         sync.Mutex
 	enqueueErr error
@@ -158,7 +162,11 @@ func (r *recordingJobs) Stop(kind string, id int64) bool {
 	r.mu.Lock()
 	r.stops = append(r.stops, id)
 	r.mu.Unlock()
-	return r.inner.Stop(kind, id)
+	stopped := r.inner.Stop(kind, id)
+	if h := r.afterStop.take(); h != nil {
+		h()
+	}
+	return stopped
 }
 
 func (r *recordingJobs) setEnqueueErr(err error) {
@@ -177,6 +185,30 @@ func (r *recordingJobs) stopped() []int64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]int64(nil), r.stops...)
+}
+
+// failedHook is the doc.extract OnFailed of these tests. Task 9 writes the
+// real hook; a test arms fn to see what the hook sees inside the Write that
+// cancels a job.
+type failedHook struct {
+	mu sync.Mutex
+	fn jobs.FailedHook
+}
+
+func (f *failedHook) set(fn jobs.FailedHook) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fn = fn
+}
+
+func (f *failedHook) run(ctx context.Context, job jobs.Job, reason jobs.Reason, lastErr string) error {
+	f.mu.Lock()
+	fn := f.fn
+	f.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(ctx, job, reason, lastErr)
 }
 
 // noExtractor fails the test if the service extracts: Task 7's flows never
@@ -198,6 +230,7 @@ type env struct {
 	blobs *gatedBlobs
 	tx    *gatedTx
 	jobs  *recordingJobs
+	hook  *failedHook
 	t     *testing.T
 	svc   *knowledge.Service
 }
@@ -226,12 +259,14 @@ func newEnv(t *testing.T, maxFile, maxTotal int64) *env {
 	js := platformsqlite.NewJobStore(db)
 	clk := fixedClock{svcNow}
 	sched := jobs.New(js, db, jobs.Options{Clock: clk, Logger: logger})
+	fh := &failedHook{}
 	err = sched.Register(jobs.Kind{
 		Name: knowledge.KindExtract,
 		Handler: func(context.Context, jobs.Job) error {
 			t.Error("doc.extract handler ran")
 			return nil
 		},
+		OnFailed: fh.run,
 	})
 	if err != nil {
 		t.Fatalf("Register: %v", err)
@@ -249,6 +284,7 @@ func newEnv(t *testing.T, maxFile, maxTotal int64) *env {
 		blobs: &gatedBlobs{BlobStore: bs},
 		tx:    &gatedTx{inner: db},
 		jobs:  &recordingJobs{inner: sched},
+		hook:  fh,
 		t:     t,
 	}
 	e.svc = e.service(maxFile, maxTotal, e.blobs, e.tx)
@@ -258,7 +294,12 @@ func newEnv(t *testing.T, maxFile, maxTotal int64) *env {
 // service returns another Service on e's repository, jobs and clock, with
 // its own limits, blob store and transactor (and so its own lock).
 func (e *env) service(maxFile, maxTotal int64, blobs knowledge.BlobStore, tx store.Transactor) *knowledge.Service {
-	return knowledge.NewService(knowledge.ServiceDeps{
+	return knowledge.NewService(e.deps(maxFile, maxTotal, blobs, tx))
+}
+
+// deps returns the ServiceDeps of e.service, for a test that changes one.
+func (e *env) deps(maxFile, maxTotal int64, blobs knowledge.BlobStore, tx store.Transactor) knowledge.ServiceDeps {
+	return knowledge.ServiceDeps{
 		Repo:          e.repo,
 		Blobs:         blobs,
 		Extractor:     noExtractor{e.t},
@@ -268,7 +309,7 @@ func (e *env) service(maxFile, maxTotal int64, blobs knowledge.BlobStore, tx sto
 		MaxFileBytes:  maxFile,
 		MaxTotalBytes: maxTotal,
 		Logger:        slog.New(slog.DiscardHandler),
-	})
+	}
 }
 
 func sha(b []byte) string {
@@ -1122,14 +1163,48 @@ func (x probeTx) Write(ctx context.Context, fn func(context.Context) error) erro
 	return err
 }
 
+// probeRepo notes the live-use reads: LiveByHash, which a removal checks
+// first (and the duplicate check runs in a Write), and LiveHashes, which
+// the sweep reads. A removal's check must run under the lock, with the
+// removal it guards.
+type probeRepo struct {
+	knowledge.Repository
+	p *probe
+}
+
+func (r probeRepo) LiveByHash(ctx context.Context, hash string) (knowledge.Document, bool, error) {
+	r.p.note("livecheck")
+	return r.Repository.LiveByHash(ctx, hash)
+}
+
+func (r probeRepo) LiveHashes(ctx context.Context) (map[string]struct{}, error) {
+	r.p.note("livehashes")
+	return r.Repository.LiveHashes(ctx)
+}
+
+// probeJobs notes every Stop, which runs after a commit.
+type probeJobs struct {
+	knowledge.Jobs
+	p *probe
+}
+
+func (j probeJobs) Stop(kind string, id int64) bool {
+	j.p.note("stop")
+	return j.Jobs.Stop(kind, id)
+}
+
 // The lock of ADR 0008 §1 covers Publish with the recording Write, every
-// removal and the sweep, and nothing else: not Stage, not the delete's
-// Write.
+// removal with its live-use check, and the sweep with its live set, and
+// nothing else: not Stage, not the delete's Write, not the Stop after a
+// commit. In the Write, "livecheck" is the duplicate check.
 func TestLockScope(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, 1000, 10000)
 	p := &probe{}
-	svc := e.service(1000, 10000, probeBlobs{e.blobs, p}, probeTx{e.db, p})
+	deps := e.deps(1000, 10000, probeBlobs{e.blobs, p}, probeTx{e.db, p})
+	deps.Jobs = probeJobs{e.jobs, p}
+	deps.Repo = probeRepo{e.repo, p}
+	svc := knowledge.NewService(deps)
 	p.held = svc.LockHeld
 	check := func(what string, want ...string) {
 		t.Helper()
@@ -1142,7 +1217,7 @@ func TestLockScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
-	check("upload", "stage:unlocked", "publish:locked", "write:locked", "written:locked")
+	check("upload", "stage:unlocked", "publish:locked", "write:locked", "livecheck:locked", "written:locked")
 	if svc.LockHeld() {
 		t.Error("lock held after Upload")
 	}
@@ -1152,17 +1227,47 @@ func TestLockScope(t *testing.T) {
 		t.Fatal("Upload succeeded")
 	}
 	e.jobs.setEnqueueErr(nil)
-	check("failed upload", "stage:unlocked", "publish:locked", "write:locked", "written:locked", "remove:locked")
+	check("failed upload", "stage:unlocked", "publish:locked", "write:locked", "livecheck:locked",
+		"written:locked", "livecheck:locked", "remove:locked")
 
+	e.blobs.setPublishErr(errors.New("sync failed"))
+	if _, err := svc.Upload(t.Context(), ana, "e.md", strings.NewReader("v"), -1); err == nil {
+		t.Fatal("Upload succeeded")
+	}
+	e.blobs.setPublishErr(nil)
+	check("failed publish", "stage:unlocked", "publish:locked", "livecheck:locked", "remove:locked")
+
+	// A replace whose previous job runs: Stop after the commit, then the
+	// previous file's removal.
+	e.markRunning(t, d.JobID)
+	d, err = svc.Replace(t.Context(), ana, d.ID, "c.md", strings.NewReader("z"), -1)
+	if err != nil {
+		t.Fatalf("Replace: %v", err)
+	}
+	check("replace", "stage:unlocked", "publish:locked", "write:locked", "livecheck:locked", "written:locked",
+		"stop:unlocked", "livecheck:locked", "remove:locked")
+	if svc.LockHeld() {
+		t.Error("lock held after Replace")
+	}
+
+	e.jobs.setEnqueueErr(errors.New("enqueue failed"))
+	if _, err := svc.Replace(t.Context(), ana, d.ID, "d.md", strings.NewReader("w"), -1); err == nil {
+		t.Fatal("Replace succeeded")
+	}
+	e.jobs.setEnqueueErr(nil)
+	check("failed replace", "stage:unlocked", "publish:locked", "write:locked", "livecheck:locked",
+		"written:locked", "livecheck:locked", "remove:locked")
+
+	e.markRunning(t, d.JobID)
 	if err := svc.Delete(t.Context(), ana, d.ID); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	check("delete", "write:unlocked", "written:unlocked", "remove:locked")
+	check("delete", "write:unlocked", "written:unlocked", "stop:unlocked", "livecheck:locked", "remove:locked")
 
 	if err := svc.Sweep(t.Context()); err != nil {
 		t.Fatalf("Sweep: %v", err)
 	}
-	check("sweep", "sweep:locked")
+	check("sweep", "livehashes:locked", "sweep:locked")
 	if svc.LockHeld() {
 		t.Error("lock held at the end")
 	}
