@@ -11,24 +11,37 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
 )
 
-// stubType is a parser type registered only in this test binary. It returns
-// stubPages and stubErr, so tests that use it do not run in parallel.
+// stubType is a parser type registered only in this test binary. It records
+// its input in stubData and stubMax and returns stubPages and stubErr, so
+// tests that use it do not run in parallel.
 const stubType = "teststub"
 
 var (
 	stubPages []Page
 	stubErr   error
+	stubData  []byte
+	stubMax   int64
 )
 
 func init() {
-	Register(stubType, func(io.Reader, int64) ([]Page, error) { return stubPages, stubErr })
+	Register(stubType, func(data []byte, maxText int64) ([]Page, error) {
+		stubData, stubMax = data, maxText
+		return stubPages, stubErr
+	})
+	Register(panicType, func(data []byte, _ int64) ([]Page, error) {
+		panic("parser crashed on: " + string(data))
+	})
 }
+
+// panicType is a parser type registered only in this test binary. It panics
+// with the file's content.
+const panicType = "testpanic"
 
 // useStub makes the stub parser return pages and err for one test.
 func useStub(t *testing.T, pages []Page, err error) {
 	t.Helper()
 	stubPages, stubErr = pages, err
-	t.Cleanup(func() { stubPages, stubErr = nil, nil })
+	t.Cleanup(func() { stubPages, stubErr, stubData, stubMax = nil, nil, nil, 0 })
 }
 
 // runWith runs Run with stdin and args and returns its status, stdout and
@@ -198,7 +211,7 @@ func TestRunCleansPages(t *testing.T) {
 		{
 			name:  "invalid UTF-8 is replaced",
 			pages: []Page{{Title: "\xc3", Text: "ok\xff\xfe"}},
-			want:  `{"pages":[{"title":"�","text":"ok�"}]}`,
+			want:  "{\"pages\":[{\"title\":\"\uFFFD\",\"text\":\"ok\uFFFD\"}]}",
 		},
 		{
 			name:  "no pages is an empty list",
@@ -333,8 +346,28 @@ func TestRegisterPanics(t *testing.T) {
 
 func TestParseMarkdownLimit(t *testing.T) {
 	// Run bounds stdin first; the parser keeps its own bound for direct use.
-	_, err := parseMarkdown(strings.NewReader("12345"), 4)
+	_, err := parseMarkdown([]byte("12345"), 4)
 	if !errors.Is(err, knowledge.ErrTextTooLarge) {
 		t.Errorf("parseMarkdown() error = %v, want ErrTextTooLarge", err)
+	}
+}
+
+func TestRunRecoversParserPanic(t *testing.T) {
+	const secret = "password=hunter2 <script>"
+	code, stdout, stderr := runWith(strings.NewReader(secret), panicType, "100")
+	checkRefused(t, code, stdout, stderr, "cannot be parsed")
+	if strings.Contains(stdout+stderr, "hunter2") || strings.Contains(stdout+stderr, "crashed") {
+		t.Errorf("output quotes the panic: stdout %q, stderr %q", stdout, stderr)
+	}
+}
+
+func TestRunPassesFileBytes(t *testing.T) {
+	useStub(t, []Page{{Text: "x"}}, nil)
+	code, _, stderr := runWith(strings.NewReader("file bytes"), stubType, "100")
+	if code != 0 {
+		t.Fatalf("Run() = %d, want 0 (stderr %q)", code, stderr)
+	}
+	if string(stubData) != "file bytes" || stubMax != 100 {
+		t.Errorf("parser got (%q, %d), want (%q, 100)", stubData, stubMax, "file bytes")
 	}
 }

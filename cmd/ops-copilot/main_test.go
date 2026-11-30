@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -36,7 +35,7 @@ const waitTimeout = 2 * time.Second
 const oomCheckType = "oomcheck"
 
 func init() {
-	extractor.Register(oomCheckType, func(io.Reader, int64) ([]extractor.Page, error) {
+	extractor.Register(oomCheckType, func([]byte, int64) ([]extractor.Page, error) {
 		b, err := os.ReadFile("/proc/self/oom_score_adj")
 		if err != nil {
 			return nil, err

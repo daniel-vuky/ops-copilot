@@ -6,7 +6,6 @@
 package extractor
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,16 +40,18 @@ type Page struct {
 
 // ParseFunc parses one file of its type into pages.
 //
-// r is always a *bytes.Reader over the whole file, which is at most
-// maxText bytes, so a parser that needs an io.ReaderAt or the size may
-// type-assert it. maxText is the text limit in bytes, titles included; a
+// data is the whole file, already bounded by Run to at most maxText bytes;
+// a parser must not modify it. maxText is the text limit in bytes, titles
+// included; a
 // parser stops as soon as it knows the limit is passed, or that the file
 // has more than MaxPages pages, and returns an error wrapping
 // knowledge.ErrTextTooLarge or knowledge.ErrTooManyPages. Any other error
 // means the file cannot be parsed. A parser bounds the decompression it
 // controls to four times maxText (ADR 0008 §5). Run drops NUL characters,
 // replaces invalid UTF-8 and checks both limits again on what is returned.
-type ParseFunc func(r io.Reader, maxText int64) ([]Page, error)
+// A panic in a parser is recovered and the file refused as "cannot be
+// parsed".
+type ParseFunc func(data []byte, maxText int64) ([]Page, error)
 
 var (
 	registryMu sync.RWMutex
@@ -121,7 +122,7 @@ func Run(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 		return refuse(stderr, knowledge.ErrTextTooLarge)
 	}
 
-	pages, err := parse(bytes.NewReader(data), maxText)
+	pages, err := safeParse(parse, data, maxText)
 	if err != nil {
 		return refuse(stderr, err)
 	}
@@ -137,6 +138,17 @@ func Run(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 		return exitError
 	}
 	return exitOK
+}
+
+// safeParse calls parse and turns a panic into knowledge.ErrUnparseable.
+// The recovered value is dropped: it may quote the file.
+func safeParse(parse ParseFunc, data []byte, maxText int64) (pages []Page, err error) {
+	defer func() {
+		if recover() != nil {
+			pages, err = nil, knowledge.ErrUnparseable
+		}
+	}()
+	return parse(data, maxText)
 }
 
 // parseLimit parses the text limit: decimal digits only, positive, and
@@ -177,7 +189,7 @@ func clean(pages []Page, maxText int64) ([]Page, error) {
 // UTF-8 with U+FFFD, so the JSON encoder writes s as it is measured.
 func cleanText(s string) string {
 	s = strings.ReplaceAll(s, "\x00", "")
-	return strings.ToValidUTF8(s, "�")
+	return strings.ToValidUTF8(s, "\uFFFD")
 }
 
 // refuse writes the fixed reason for err as one line on stderr and returns
