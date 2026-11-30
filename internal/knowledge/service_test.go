@@ -187,9 +187,9 @@ func (r *recordingJobs) stopped() []int64 {
 	return append([]int64(nil), r.stops...)
 }
 
-// failedHook is the doc.extract OnFailed of these tests. Task 9 writes the
-// real hook; a test arms fn to see what the hook sees inside the Write that
-// cancels a job.
+// failedHook is the OnFailed of the stub doc.extract kind of newEnv (the
+// real one is ExtractKind's); a test arms fn to see what the hook sees
+// inside the Write that cancels a job.
 type failedHook struct {
 	mu sync.Mutex
 	fn jobs.FailedHook
@@ -231,11 +231,21 @@ type env struct {
 	tx    *gatedTx
 	jobs  *recordingJobs
 	hook  *failedHook
-	t     *testing.T
-	svc   *knowledge.Service
+	// ext is the service's Extractor; nil means noExtractor.
+	ext knowledge.Extractor
+	t   *testing.T
+	svc *knowledge.Service
 }
 
 func newEnv(t *testing.T, maxFile, maxTotal int64) *env {
+	t.Helper()
+	return newEnvWith(t, maxFile, maxTotal, nil)
+}
+
+// newEnvWith is newEnv with ext as the service's Extractor. A non-nil ext
+// also registers the service's own doc.extract kind (ExtractKind) instead
+// of the stub, so e.hook is not used.
+func newEnvWith(t *testing.T, maxFile, maxTotal int64, ext knowledge.Extractor) *env {
 	t.Helper()
 	dir := t.TempDir()
 	logger := slog.New(slog.DiscardHandler)
@@ -260,20 +270,6 @@ func newEnv(t *testing.T, maxFile, maxTotal int64) *env {
 	clk := fixedClock{svcNow}
 	sched := jobs.New(js, db, jobs.Options{Clock: clk, Logger: logger})
 	fh := &failedHook{}
-	err = sched.Register(jobs.Kind{
-		Name: knowledge.KindExtract,
-		Handler: func(context.Context, jobs.Job) error {
-			t.Error("doc.extract handler ran")
-			return nil
-		},
-		OnFailed: fh.run,
-	})
-	if err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-	if err := sched.Recover(t.Context()); err != nil {
-		t.Fatalf("Recover: %v", err)
-	}
 
 	e := &env{
 		dir:   dir,
@@ -285,9 +281,28 @@ func newEnv(t *testing.T, maxFile, maxTotal int64) *env {
 		tx:    &gatedTx{inner: db},
 		jobs:  &recordingJobs{inner: sched},
 		hook:  fh,
+		ext:   ext,
 		t:     t,
 	}
 	e.svc = e.service(maxFile, maxTotal, e.blobs, e.tx)
+
+	kind := jobs.Kind{
+		Name: knowledge.KindExtract,
+		Handler: func(context.Context, jobs.Job) error {
+			t.Error("doc.extract handler ran")
+			return nil
+		},
+		OnFailed: fh.run,
+	}
+	if ext != nil {
+		kind = e.svc.ExtractKind()
+	}
+	if err := sched.Register(kind); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if err := sched.Recover(t.Context()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
 	return e
 }
 
@@ -299,10 +314,14 @@ func (e *env) service(maxFile, maxTotal int64, blobs knowledge.BlobStore, tx sto
 
 // deps returns the ServiceDeps of e.service, for a test that changes one.
 func (e *env) deps(maxFile, maxTotal int64, blobs knowledge.BlobStore, tx store.Transactor) knowledge.ServiceDeps {
+	var ext knowledge.Extractor = noExtractor{e.t}
+	if e.ext != nil {
+		ext = e.ext
+	}
 	return knowledge.ServiceDeps{
 		Repo:          e.repo,
 		Blobs:         blobs,
-		Extractor:     noExtractor{e.t},
+		Extractor:     ext,
 		Jobs:          e.jobs,
 		Tx:            tx,
 		Clock:         fixedClock{svcNow},
