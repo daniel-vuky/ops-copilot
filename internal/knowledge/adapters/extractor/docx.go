@@ -216,6 +216,8 @@ func skipAlternate(local string, depth int, frames []altFrame) bool {
 		}
 		top.choiceTaken = true
 	case "Fallback":
+		// Schema order (Choices, then the Fallback) is assumed: a Fallback
+		// before the Choices is read, and so is the first Choice after it.
 		return top.wroteText
 	}
 	return false

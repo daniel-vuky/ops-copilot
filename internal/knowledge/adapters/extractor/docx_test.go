@@ -169,6 +169,18 @@ func TestParseDOCXDecompressionBound(t *testing.T) {
 		}
 	})
 
+	t.Run("a skipped Fallback past the bound is text too large", func(t *testing.T) {
+		// The Fallback is skipped, but its bytes are still read through the
+		// bounded reader.
+		pad := "<!--" + strings.Repeat(" ", 4*maxText) + "-->"
+		body := `<w:p><w:r><mc:AlternateContent><mc:Choice Requires="a"><w:t>small</w:t></mc:Choice>` +
+			`<mc:Fallback>` + pad + `<w:t>small</w:t></mc:Fallback></mc:AlternateContent></w:r></w:p>`
+		_, err := parseDOCX(makeDOCX(t, altContentDocument("", "", body)), maxText)
+		if !errors.Is(err, knowledge.ErrTextTooLarge) {
+			t.Errorf("parseDOCX() error = %v, want ErrTextTooLarge", err)
+		}
+	})
+
 	t.Run("an entry far past the bound is text too large", func(t *testing.T) {
 		data := makeDOCX(t, doc(1<<20))
 		_, err := parseDOCX(data, maxText)
@@ -278,9 +290,9 @@ const (
 	testMCNS         = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 )
 
-// altNS declares mc and the namespaces Word uses inside alternate content.
+// altNS declares the namespaces Word uses inside alternate content, besides
+// the markup-compatibility one.
 var altNS = []xmlNS{
-	{prefix: "mc", uri: testMCNS},
 	{prefix: "wps", uri: "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"},
 	{prefix: "v", uri: "urn:schemas-microsoft-com:vml"},
 	{prefix: "w16se", uri: "http://schemas.microsoft.com/office/word/2015/wordml/symex"},
@@ -375,6 +387,16 @@ var docxAltContentTests = []struct {
 		want: "Stray",
 	},
 	{
+		// Schema-invalid order: the Fallback is read because no Choice
+		// wrote text yet, and the Choice after it is the first Choice, so
+		// both are read, as before alternate content was handled.
+		name: "a Fallback before the Choice reads both",
+		body: `<w:p><w:r><mc:AlternateContent><mc:Fallback><w:t>F</w:t></mc:Fallback>` +
+			`<mc:Choice Requires="a"><w:t>C</w:t></mc:Choice>` +
+			`</mc:AlternateContent></w:r></w:p>`,
+		want: "FC",
+	},
+	{
 		// The inner mc:Choice is a grandchild of the AlternateContent, so it
 		// is an ordinary element and does not count as a second Choice.
 		name: "a Choice that is not a direct child is an ordinary element",
@@ -403,10 +425,10 @@ func altContentDocument(ns, mc, body string) string {
 	if ns == "" {
 		ns = testWordNS
 	}
-	decls := append([]xmlNS(nil), altNS...)
-	if mc != "" {
-		decls[0].prefix = mc
+	if mc == "" {
+		mc = "mc"
 	}
+	decls := append([]xmlNS{{prefix: mc, uri: testMCNS}}, altNS...)
 	return docxBodyNS(ns, body, decls...)
 }
 
