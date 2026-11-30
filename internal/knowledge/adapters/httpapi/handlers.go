@@ -210,10 +210,19 @@ func (hs *handlers) withFile(w http.ResponseWriter, r *http.Request, op string,
 		hs.fail(w, r, op, knowledge.ErrTooLarge)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, bound)
+	bounded := http.MaxBytesReader(w, r.Body, bound)
+	// wire records the body's own first failure under the multipart
+	// parser, which can hide it: a read that stops inside a part's header
+	// line comes out as a malformed header (bufio.Reader.ReadLine returns
+	// the partial line and drops the error).
+	wire := &markedReader{r: bounded}
+	r.Body = readCloser{Reader: wire, Closer: bounded}
 
 	part, err := filePart(r)
 	if err != nil {
+		if wire.err != nil {
+			err = bodyError(wire.err)
+		}
 		hs.fail(w, r, op, err)
 		return
 	}
@@ -222,10 +231,13 @@ func (hs *handlers) withFile(w http.ResponseWriter, r *http.Request, op string,
 	if err != nil && body.err != nil {
 		// A read of the part failed: the body broke the bound or the
 		// multipart framing, stopped arriving, or the client went away.
-		// That, not the service's wrapped read error, is the answer. A
-		// stalled read also cancelled r.Context(), so nothing here may
-		// rely on it.
+		// That, preferring the body's own failure, not the service's
+		// wrapped read error, is the answer. A stalled read also
+		// cancelled r.Context(), so nothing here may rely on it.
 		err = bodyError(body.err)
+		if wire.err != nil {
+			err = bodyError(wire.err)
+		}
 	}
 	if err != nil {
 		hs.fail(w, r, op, err)
@@ -275,7 +287,8 @@ func bodyError(err error) error {
 
 // markedReader records the first error of its reader other than io.EOF, so
 // the handler can tell a broken request body from a fault of the upload
-// folder, which the BlobStore reports the same way.
+// folder, which the BlobStore reports the same way, and see a failure of
+// the body that the multipart parser hides.
 type markedReader struct {
 	r   io.Reader
 	err error
@@ -287,6 +300,12 @@ func (m *markedReader) Read(p []byte) (int, error) {
 		m.err = err
 	}
 	return n, err
+}
+
+// readCloser joins a Reader and the Closer of the body it reads.
+type readCloser struct {
+	io.Reader
+	io.Closer
 }
 
 // principal returns the person the guard signed in, or answers 500 when

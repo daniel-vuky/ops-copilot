@@ -165,7 +165,7 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		logger.LogAttrs(ctx, slog.LevelWarn, "web UI not embedded; serving the placeholder page")
 	}
 	ready := &httpserver.Readiness{}
-	// Closed when the server starts to shut down; see serve below.
+	// Closed when the server starts to shut down (serveSignalling).
 	stopping := make(chan struct{})
 	handler, err := newHTTPHandler(httpDeps{
 		Config: cfg,
@@ -202,11 +202,7 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 
 	srv := httpserver.NewServer(handler, ready, logger)
 	serve := func(ctx context.Context) error {
-		// Drains of refused /api bodies stop as the shutdown starts, so
-		// they never hold it (ADR 0009 §3).
-		stop := context.AfterFunc(ctx, func() { close(stopping) })
-		defer stop()
-		return srv.Run(ctx, ln)
+		return serveSignalling(ctx, stopping, func(ctx context.Context) error { return srv.Run(ctx, ln) })
 	}
 	if err := runTogether(ctx, serve, sched.Run); err != nil {
 		logger.LogAttrs(ctx, slog.LevelError, "stopped", slog.Any("error", err))
@@ -345,6 +341,16 @@ func newGoogleClient() *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+// serveSignalling runs serve(ctx) and closes stopping as soon as ctx ends,
+// while serve shuts down, so drains of refused /api bodies stop as the
+// shutdown starts and never hold it (ADR 0009 §3). stopping stays open
+// when serve returns before ctx ends.
+func serveSignalling(ctx context.Context, stopping chan<- struct{}, serve func(context.Context) error) error {
+	stop := context.AfterFunc(ctx, func() { close(stopping) })
+	defer stop()
+	return serve(ctx)
 }
 
 // runTogether runs server and scheduler until ctx ends or either returns.

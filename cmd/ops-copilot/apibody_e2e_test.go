@@ -42,12 +42,29 @@ func serveHTTP(t *testing.T, d httpDeps) string {
 	return srv.Listener.Addr().String()
 }
 
-// refusedUploadKept sends an anonymous POST /api/documents with a body of n
+// outcome is what became of a refused upload's connection.
+type outcome int
+
+// The outcomes of refusedUpload.
+const (
+	kept           outcome = iota // the 401 arrived and the connection served the next request
+	writeFailed                   // the server stopped reading the body
+	readFailed                    // the 401 never arrived
+	announcedClose                // the 401 arrived with Connection: close
+	wrongStatus                   // an answer other than the guard's 401
+	nextFailed                    // the 401 arrived but the next request failed
+)
+
+// String names o in test failures.
+func (o outcome) String() string {
+	return [...]string{"kept", "write failed", "read failed", "announced close", "wrong status", "next failed"}[o]
+}
+
+// refusedUpload sends an anonymous POST /api/documents with a body of n
 // bytes from a client that writes the whole request before it reads, as a
 // browser may while it uploads, then GET /healthz on the same connection.
-// It reports whether the guard's 401 arrived and the connection served the
-// second request; otherwise it says what happened instead.
-func refusedUploadKept(t *testing.T, addr string, n int) (bool, string) {
+// It returns what became of the connection and a detail for failures.
+func refusedUpload(t *testing.T, addr string, n int) (outcome, string) {
 	t.Helper()
 	var d net.Dialer
 	conn, err := d.DialContext(t.Context(), "tcp", addr)
@@ -62,25 +79,25 @@ func refusedUploadKept(t *testing.T, addr string, n int) (bool, string) {
 	head := fmt.Sprintf("POST /api/documents HTTP/1.1\r\nHost: ops.example.test\r\n"+
 		"Content-Type: application/octet-stream\r\nContent-Length: %d\r\n\r\n", n)
 	if _, err := conn.Write(append([]byte(head), bytes.Repeat([]byte("x"), n)...)); err != nil {
-		return false, "write: " + err.Error()
+		return writeFailed, err.Error()
 	}
 	status, closing, err := readAnswer(br)
 	switch {
 	case err != nil:
-		return false, "read: " + err.Error()
+		return readFailed, err.Error()
 	case status != http.StatusUnauthorized:
-		return false, fmt.Sprintf("status %d, want 401", status)
+		return wrongStatus, fmt.Sprintf("status %d, want 401", status)
 	case closing:
-		return false, "Connection: close"
+		return announcedClose, ""
 	}
 	if _, err := io.WriteString(conn, "GET /healthz HTTP/1.1\r\nHost: ops.example.test\r\n\r\n"); err != nil {
-		return false, "second write: " + err.Error()
+		return nextFailed, err.Error()
 	}
 	status, _, err = readAnswer(br)
 	if err != nil || status != http.StatusOK {
-		return false, fmt.Sprintf("second answer: status %d, error %v", status, err)
+		return nextFailed, fmt.Sprintf("status %d, error %v", status, err)
 	}
-	return true, ""
+	return kept, ""
 }
 
 // readAnswer reads one answer and its body, and reports its status and
@@ -125,9 +142,13 @@ func TestAPIBodyPolicyWired(t *testing.T) {
 		{"stopping", stopping, 512 << 10, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			kept, why := refusedUploadKept(t, tc.addr, tc.n)
-			if kept != tc.kept {
-				t.Errorf("%d bytes: kept %v (%s), want %v", tc.n, kept, why, tc.kept)
+			got, detail := refusedUpload(t, tc.addr, tc.n)
+			// Without a drain, net/http answers with Connection: close or,
+			// depending on the socket buffers, resets the connection first;
+			// anything else is a failure.
+			closed := got == writeFailed || got == readFailed || got == announcedClose
+			if tc.kept && got != kept || !tc.kept && !closed {
+				t.Errorf("%d bytes: %v (%s), want kept %v", tc.n, got, detail, tc.kept)
 			}
 		})
 	}

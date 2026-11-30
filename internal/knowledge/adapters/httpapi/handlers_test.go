@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -129,6 +130,17 @@ func (b *logBuffer) String() string {
 	return b.buf.String()
 }
 
+// countingBlobs is a knowledge.BlobStore that counts the calls of Stage.
+type countingBlobs struct {
+	knowledge.BlobStore
+	stages atomic.Int64
+}
+
+func (c *countingBlobs) Stage(r io.Reader, limit int64) (knowledge.Staged, error) {
+	c.stages.Add(1)
+	return c.BlobStore.Stage(r, limit)
+}
+
 // env is the document routes on the real service, on a temporary store and
 // upload folder, behind the real /api guard and router.
 type env struct {
@@ -141,6 +153,7 @@ type env struct {
 	logs     *logBuffer
 	maxFile  int64
 	svc      *knowledge.Service
+	blobs    *countingBlobs
 	logger   *slog.Logger
 	api      http.Handler // the /api tree behind the guard, without the body policy
 }
@@ -158,10 +171,11 @@ func newEnv(t *testing.T, maxFile, maxTotal int64) *env {
 			t.Errorf("Close: %v", err)
 		}
 	})
-	blobs, err := blobfs.New(dir)
+	disk, err := blobfs.New(dir)
 	if err != nil {
 		t.Fatalf("blobfs.New: %v", err)
 	}
+	blobs := &countingBlobs{BlobStore: disk}
 	sched := jobs.New(platformsqlite.NewJobStore(db), db, jobs.Options{Clock: fixedClock{docNow}, Logger: discard})
 	repo := knowsqlite.NewDocuments(db)
 	svc := knowledge.NewService(knowledge.ServiceDeps{
@@ -209,6 +223,7 @@ func newEnv(t *testing.T, maxFile, maxTotal int64) *env {
 		logs:     logs,
 		maxFile:  maxFile,
 		svc:      svc,
+		blobs:    blobs,
 		logger:   logger,
 		api:      signIn.API(),
 	}
@@ -1036,17 +1051,27 @@ func TestStalledUpload(t *testing.T) {
 	body, ct := multipartBody(t, part{field: "file", filename: "a.md", content: bytes.Repeat([]byte("a"), 64<<10)})
 	full := wire(t, ana.request(http.MethodPost, "/api/documents", body, ct))
 	bodyAt := bytes.Index(full, []byte("\r\n\r\n")) + 4
+	sent := full[bodyAt:]
+	boundaryEnd := bytes.Index(sent, []byte("\r\n")) + 2
+	headersEnd := bytes.Index(sent, []byte("\r\n\r\n")) + 4
+	if boundaryEnd+10 >= headersEnd || headersEnd+32<<10 >= len(sent) {
+		t.Fatalf("multipart layout: boundary line ends at %d, headers at %d, body %d bytes", boundaryEnd, headersEnd, len(sent))
+	}
 	for _, tc := range []struct {
-		name string
-		sent int // bytes of the body sent before the stall
+		name   string
+		sent   int   // bytes of the body sent before the stall
+		stages int64 // calls of Stage the upload makes
 	}{
-		// NextPart is still reading the part's headers.
-		{"before the file part", 10},
+		// NextPart is reading the first boundary line.
+		{"in the boundary line", 10, 0},
+		// NextPart is reading the file part's headers.
+		{"in the part headers", boundaryEnd + 10, 0},
 		// The file part is being staged.
-		{"inside the file part", 32 << 10},
+		{"inside the file part", headersEnd + 32<<10, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := dialRaw(t, addr)
+			stagesBefore := e.blobs.stages.Load()
 			start := time.Now()
 			c.write(full[:bodyAt+tc.sent])
 			res := c.read()
@@ -1055,6 +1080,9 @@ func TestStalledUpload(t *testing.T) {
 			}
 			if msg := wantError(t, "POST", res, http.StatusBadRequest, "bad_request"); msg != stalledMessage {
 				t.Errorf("message %q, want %q", msg, stalledMessage)
+			}
+			if got := e.blobs.stages.Load() - stagesBefore; got != tc.stages {
+				t.Errorf("Stage called %d times, want %d", got, tc.stages)
 			}
 			e.wantNothingStored(ana, tc.name)
 		})
