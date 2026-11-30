@@ -823,11 +823,7 @@ func TestOpenRefusesFIFOSwap(t *testing.T) {
 	select {
 	case res = <-done:
 	case <-time.After(time.Second):
-		// Release the blocked open: a writer lets a FIFO reader's open return.
-		if w, err := os.OpenFile(final, os.O_WRONLY, 0); err == nil { //nolint:gosec // G304: test path
-			_ = w.Close()
-		}
-		res = <-done
+		res = releaseFIFOReader(final, done)
 		if res.rc != nil {
 			_ = res.rc.Close()
 		}
@@ -845,6 +841,27 @@ func TestOpenRefusesFIFOSwap(t *testing.T) {
 	}
 	if errors.Is(res.err, fs.ErrNotExist) {
 		t.Errorf("Open err = %v, want it not to read as missing", res.err)
+	}
+}
+
+// releaseFIFOReader unblocks an open of the FIFO at path waiting for a
+// writer, and returns what done then delivers. It opens a writer without
+// blocking every 10 ms until done delivers: the open fails with ENXIO
+// while no reader has the FIFO open, and never blocks if the reader has
+// already returned.
+func releaseFIFOReader[T any](path string, done <-chan T) T {
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		w, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // G304: test path
+		if err == nil {
+			_ = w.Close()
+		}
+		select {
+		case r := <-done:
+			return r
+		case <-tick.C:
+		}
 	}
 }
 
