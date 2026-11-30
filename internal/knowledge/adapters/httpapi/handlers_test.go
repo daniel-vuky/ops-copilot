@@ -652,6 +652,29 @@ func TestDeclaredLengthRefusedBeforeReading(t *testing.T) {
 	}
 }
 
+// headerLineParts returns a "pad" part and a "file" part whose body puts
+// byte bound, the first byte past a bound of that many bytes, inside the
+// name of the file part's Content-Disposition header: the line cut there
+// has no colon.
+func headerLineParts(t *testing.T, bound int64) []part {
+	t.Helper()
+	file := part{field: "file", filename: "a.md", content: []byte("a")}
+	// lineAt returns where the file part's Content-Disposition line starts.
+	lineAt := func(b []byte) int64 {
+		at := bytes.Index(b, []byte(`name="file"`))
+		return int64(bytes.LastIndex(b[:at], []byte("\r\n"))) + 2
+	}
+	const cut = int64(len("Content")) // the bound falls after "Content"
+	body, _ := multipartBody(t, part{field: "pad"}, file)
+	parts := []part{{field: "pad", content: bytes.Repeat([]byte("p"), int(bound-lineAt(body.Bytes())-cut))}, file}
+	body, _ = multipartBody(t, parts...)
+	b := body.Bytes()
+	if start := lineAt(b); start+cut != bound || !bytes.HasPrefix(b[start:], []byte("Content-Disposition: ")) {
+		t.Fatalf("byte %d is not inside the file part's Content-Disposition name", bound)
+	}
+	return parts
+}
+
 func TestBodyOverTheBound(t *testing.T) {
 	const maxFile = 64 << 10
 	e := newEnv(t, maxFile, 100*mib)
@@ -672,6 +695,10 @@ func TestBodyOverTheBound(t *testing.T) {
 			{field: "pad", content: bytes.Repeat([]byte("p"), mib)},
 			{field: "file", filename: "a.md", content: bytes.Repeat([]byte("a"), maxFile)},
 		}},
+		// The pad part runs up to the bound, so the bound falls inside the
+		// file part's header line, where the multipart parser hides the
+		// failure as a malformed header.
+		{"in the file part's header line", headerLineParts(t, maxFile+knowledge.BodySlack)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body, ct := multipartBody(t, tc.parts...)
@@ -870,8 +897,8 @@ func TestUploadFolderFaultIsInternal(t *testing.T) {
 // answer of these tests takes.
 const rawWait = 20 * time.Second
 
-// stalledMessage is the message of a body that stopped arriving.
-const stalledMessage = "the upload stopped arriving; try again"
+// stalledMessage is the message of a body that passed its read deadline.
+const stalledMessage = "the upload took too long or stopped arriving; try again"
 
 // listen serves e's routes on a real TCP server, with the /api tree behind
 // limits as the binary wires it (ADR 0009 §1), and returns its address.

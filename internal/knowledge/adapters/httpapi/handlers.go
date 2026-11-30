@@ -35,11 +35,11 @@ const (
 // fileField is the form name of the one multipart part that holds the file.
 const fileField = "file"
 
-// errStalled is a request body that stopped arriving: its read passed the
-// read deadline of the /api body policy (ADR 0009 §2). It is a
-// knowledge.ErrBadRequest, answered with its own message and no code of its
-// own.
-var errStalled = fmt.Errorf("httpapi: the upload stopped arriving: %w", knowledge.ErrBadRequest)
+// errStalled is a request body that took too long or stopped arriving: its
+// read passed the read deadline of the /api body policy (ADR 0009 §2). It
+// is a knowledge.ErrBadRequest, answered with its own message and no code of
+// its own.
+var errStalled = fmt.Errorf("httpapi: the upload took too long or stopped arriving: %w", knowledge.ErrBadRequest)
 
 // mb is the unit of DOCUMENT_MAX_FILE_MB and DOCUMENT_MAX_TOTAL_MB (ADR
 // 0008: 2^20 bytes).
@@ -192,8 +192,9 @@ func (hs *handlers) remove(w http.ResponseWriter, r *http.Request) {
 // parsed into memory or temporary files. A request that is not multipart,
 // has no "file" part, or whose body is malformed or cut short is refused
 // with 400 bad_request; one that passes the bound is 413 too_large. A body
-// that stops arriving fails at the read deadline of the /api body policy
-// and is refused with 400 bad_request and its own message (ADR 0009 §2).
+// that arrives too slowly or stops arriving fails at the read deadline of
+// the /api body policy and is refused with 400 bad_request and its own
+// message (ADR 0009 §2).
 // The first "file" part wins; later parts are ignored.
 //
 // A refusal sent before the whole body is read, such as a deleted
@@ -230,10 +231,10 @@ func (hs *handlers) withFile(w http.ResponseWriter, r *http.Request, op string,
 	d, err := save(part.FileName(), body)
 	if err != nil && body.err != nil {
 		// A read of the part failed: the body broke the bound or the
-		// multipart framing, stopped arriving, or the client went away.
-		// That, preferring the body's own failure, not the service's
-		// wrapped read error, is the answer. A stalled read also
-		// cancelled r.Context(), so nothing here may rely on it.
+		// multipart framing, took too long or stopped arriving, or the
+		// client went away. That, preferring the body's own failure, not
+		// the service's wrapped read error, is the answer. A stalled read
+		// also cancelled r.Context(), so nothing here may rely on it.
 		err = bodyError(body.err)
 		if wire.err != nil {
 			err = bodyError(wire.err)
@@ -341,7 +342,8 @@ func (hs *handlers) fail(w http.ResponseWriter, r *http.Request, op string, err 
 		httpserver.WriteJSONError(w, http.StatusConflict, "duplicate", duplicateMessage(dup))
 	case errors.Is(err, errStalled):
 		// Before ErrBadRequest, which it wraps.
-		httpserver.WriteJSONError(w, http.StatusBadRequest, "bad_request", "the upload stopped arriving; try again")
+		httpserver.WriteJSONError(w, http.StatusBadRequest, "bad_request",
+			"the upload took too long or stopped arriving; try again")
 	case errors.Is(err, knowledge.ErrBadRequest):
 		httpserver.WriteJSONError(w, http.StatusBadRequest, "bad_request",
 			"send one file, in a multipart part named file, with a valid name")
