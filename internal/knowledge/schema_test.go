@@ -53,8 +53,9 @@ func exec(t *testing.T, db *platformsqlite.DB, query string, args ...any) error 
 }
 
 const insertDoc = `INSERT INTO documents
-	(name, type, size_bytes, hash, state, failure_reason, uploaded_at, uploaded_by, uploaded_by_name, deleted_at, deleted_by)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	(name, type, size_bytes, hash, state, failure_reason, text_bytes, uploaded_at, uploaded_by, uploaded_by_name,
+	 deleted_at, deleted_by)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 // doc holds the columns insertDoc binds, with valid defaults.
 type doc struct {
@@ -62,16 +63,22 @@ type doc struct {
 	size                   int64
 	reason                 any
 	deletedAt, deletedBy   any
+	uploadedBy             string
+	uploadedByName         string
+	textBytes              int64
 }
 
 func validDoc() doc {
-	return doc{name: "runbook.md", typ: "markdown", hash: hashA, state: "extracting", size: 10}
+	return doc{
+		name: "runbook.md", typ: "markdown", hash: hashA, state: "extracting", size: 10,
+		uploadedBy: "ana@example.test", uploadedByName: "Ana Example",
+	}
 }
 
 func insert(t *testing.T, db *platformsqlite.DB, d doc) error {
 	t.Helper()
-	return exec(t, db, insertDoc, d.name, d.typ, d.size, d.hash, d.state, d.reason,
-		schemaNow, "ana@example.test", "Ana Example", d.deletedAt, d.deletedBy)
+	return exec(t, db, insertDoc, d.name, d.typ, d.size, d.hash, d.state, d.reason, d.textBytes,
+		schemaNow, d.uploadedBy, d.uploadedByName, d.deletedAt, d.deletedBy)
 }
 
 func TestDocumentsMigrationApplies(t *testing.T) {
@@ -167,6 +174,13 @@ func TestDocumentsChecks(t *testing.T) {
 		{"reason without failed", func(d *doc) { d.reason = "cannot be parsed" }, false},
 		{"deleted without who", func(d *doc) { d.deletedAt = schemaNow }, false},
 		{"who without deleted", func(d *doc) { d.deletedBy = "ben@example.test" }, false},
+		{"uploader email too short", func(d *doc) { d.uploadedBy = "a@" }, false},
+		{"uploader email too long", func(d *doc) { d.uploadedBy = strings.Repeat("a", 243) + "@example.test" }, false},
+		{"uploader name too long", func(d *doc) { d.uploadedByName = strings.Repeat("n", 201) }, false},
+		{"deleter email too long", func(d *doc) {
+			d.deletedAt, d.deletedBy = schemaNow, strings.Repeat("a", 243)+"@example.test"
+		}, false},
+		{"negative text bytes", func(d *doc) { d.textBytes = -1 }, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

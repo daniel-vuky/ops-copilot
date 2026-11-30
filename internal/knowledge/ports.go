@@ -33,9 +33,13 @@ type Repository interface {
 	// UpdateFile replaces the file of document d.ID (ADR 0008 §2): it sets
 	// d's Name, Type, SizeBytes, Hash, UploadedAt, UploadedBy and
 	// UploadedByName, the state StateExtracting, TextBytes 0 and no
-	// FailureReason. The other fields of d are ignored.
+	// FailureReason. The other fields of d are ignored. It applies to a
+	// live document only; it returns ErrNotFound when d.ID is unknown or
+	// deleted.
 	UpdateFile(ctx context.Context, d Document) error
 	// SetJob records jobID as the current extraction job of document id.
+	// It applies to a live document only; it returns ErrNotFound when id is
+	// unknown or deleted.
 	SetJob(ctx context.Context, id, jobID int64) error
 	// MarkExtracted stores the result of an extraction, but only while
 	// document id is live, holds hash, is StateExtracting and has jobID as
@@ -49,7 +53,8 @@ type Repository interface {
 	// when a condition does not hold.
 	MarkFailed(ctx context.Context, id, jobID int64, hash, reason string) (bool, error)
 	// MarkDeleted records that document id was deleted at at by the member
-	// whose email is by. The row and its hash stay.
+	// whose email is by. The row and its hash stay. It applies to a live
+	// document only; it returns ErrNotFound when id is unknown or deleted.
 	MarkDeleted(ctx context.Context, id int64, at time.Time, by string) error
 	// DeletePages deletes every page of hash.
 	DeletePages(ctx context.Context, hash string) error

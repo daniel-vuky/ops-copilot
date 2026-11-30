@@ -19,6 +19,7 @@ func TestTypeFromName(t *testing.T) {
 		{"a.MD", knowledge.TypeMarkdown},
 		{"b.markdown", knowledge.TypeMarkdown},
 		{"b.MarkDown", knowledge.TypeMarkdown},
+		{"a.marKdown", knowledge.TypeMarkdown},
 		{"c.PDF", knowledge.TypePDF},
 		{"d.docx", knowledge.TypeDOCX},
 		{"e.DrawIO", knowledge.TypeDrawio},
@@ -53,8 +54,9 @@ func TestTypeFromName(t *testing.T) {
 		{"a.md.exe", knowledge.ErrUnsupportedType},
 		{"a.docm", knowledge.ErrUnsupportedType},
 		{"dir.md/file", knowledge.ErrUnsupportedType},
-		// U+212A KELVIN SIGN folds to "k" in Unicode, not in ASCII.
-		{"a.marKdown", knowledge.ErrUnsupportedType},
+		// "\u212A" is U+212A KELVIN SIGN, written as an escape: Unicode folds
+		// it to "k", ASCII case folding does not.
+		{"a.mar\u212Adown", knowledge.ErrUnsupportedType},
 		{"", knowledge.ErrBadRequest},
 	}
 	for _, tt := range refused {
@@ -94,6 +96,16 @@ func TestCleanName(t *testing.T) {
 		{"mixed cut", mixed, "x" + strings.Repeat("é", 127)},
 		{"four-byte rune at the edge dropped", edge, strings.Repeat("a", 254)},
 		{"cut after removal", "\x00\x01" + strings.Repeat("b", 260), strings.Repeat("b", 255)},
+		// Bidi and separator controls are removed: U+202A–U+202E,
+		// U+2066–U+2069, U+200E, U+200F, U+061C, U+2028 and U+2029.
+		{"right-to-left override removed", "invoice\u202Efdp.md", "invoicefdp.md"},
+		{
+			"every bidi and separator control removed",
+			"a\u202A\u202B\u202C\u202D\u202Eb\u2066\u2067\u2068\u2069c\u200E\u200Fd\u061Ce\u2028f\u2029g.md",
+			"abcdefg.md",
+		},
+		// Joiners shape scripts and emoji, so they stay.
+		{"zero-width joiners kept", "a\u200Db\u200Cc.md", "a\u200Db\u200Cc.md"},
 	}
 	for _, tt := range accepted {
 		t.Run("ok "+tt.name, func(t *testing.T) {
@@ -116,6 +128,7 @@ func TestCleanName(t *testing.T) {
 	}{
 		{"empty", ""},
 		{"only control characters", "\x00\x01\n\t\x7f"},
+		{"only bidi controls", "\u202E\u2066\u200F"},
 		{"invalid UTF-8", "bad\xffname.md"},
 		{"truncated rune", "name\xe2\x82.md"},
 		{"surrogate half", "name\xed\xa0\x80.md"},

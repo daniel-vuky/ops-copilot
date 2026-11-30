@@ -5,6 +5,9 @@
 -- at most one live document uses a hash (§3). job_id is the current
 -- extraction job (§8). text_bytes is the UTF-8 size of the stored text,
 -- titles included, so the library text limit sums rows, not pages (§4).
+-- The length limits on uploaded_by, uploaded_by_name and deleted_by mirror
+-- sessions.email and sessions.name (0002_auth.sql), where the uploader and
+-- deleter come from, and must move with them.
 CREATE TABLE documents (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     name             TEXT    NOT NULL CHECK (length(CAST(name AS BLOB)) BETWEEN 1 AND 255),

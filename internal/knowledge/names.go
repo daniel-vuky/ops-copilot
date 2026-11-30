@@ -51,9 +51,9 @@ func asciiLower(s string) string {
 }
 
 // CleanName returns the client's file name as it is kept for display (ADR
-// 0008 §6): control characters removed, then cut to at most 255 bytes at a
-// UTF-8 character boundary. It returns ErrBadRequest when raw is not valid
-// UTF-8 or nothing is left.
+// 0008 §6): control characters and the controls of isBidiOrSeparator
+// removed, then cut to at most 255 bytes at a UTF-8 character boundary. It
+// returns ErrBadRequest when raw is not valid UTF-8 or nothing is left.
 func CleanName(raw string) (string, error) {
 	if !utf8.ValidString(raw) {
 		return "", ErrBadRequest
@@ -61,7 +61,7 @@ func CleanName(raw string) (string, error) {
 	var b strings.Builder
 	b.Grow(min(len(raw), maxNameBytes))
 	for _, r := range raw {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || isBidiOrSeparator(r) {
 			continue
 		}
 		if b.Len()+utf8.RuneLen(r) > maxNameBytes {
@@ -73,4 +73,19 @@ func CleanName(raw string) (string, error) {
 		return "", ErrBadRequest
 	}
 	return b.String(), nil
+}
+
+// isBidiOrSeparator reports whether r is a bidi control or a line or
+// paragraph separator: U+202A–U+202E (embeddings and overrides),
+// U+2066–U+2069 (isolates), U+200E and U+200F (marks), U+061C (Arabic
+// letter mark), U+2028 and U+2029. They can reorder or break a displayed
+// name. Other format characters, such as the zero-width joiners, stay.
+func isBidiOrSeparator(r rune) bool {
+	switch {
+	case r >= '\u202A' && r <= '\u202E', r >= '\u2066' && r <= '\u2069':
+		return true
+	case r == '\u200E', r == '\u200F', r == '\u061C', r == '\u2028', r == '\u2029':
+		return true
+	}
+	return false
 }
