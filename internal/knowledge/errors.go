@@ -94,9 +94,12 @@ func ReasonFor(err error) string {
 }
 
 // DuplicateError reports an upload or replacement whose hash is the current
-// file of the live document DocID (ADR 0008 §3, 409 duplicate).
+// file of the live document DocID (ADR 0008 §3, 409 duplicate). Failed is
+// set when that document is failed, so the answer can point to Replace on
+// it, which retries its extraction (ADR 0008 §2).
 type DuplicateError struct {
-	DocID int64
+	DocID  int64
+	Failed bool
 }
 
 // Error returns "knowledge: already in the library as doc <DocID>".

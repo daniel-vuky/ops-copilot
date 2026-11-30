@@ -737,6 +737,9 @@ func TestUploadDuplicate(t *testing.T) {
 	if !errors.As(err, &dup) || dup.DocID != first.ID {
 		t.Fatalf("err = %v, want DuplicateError{%d}", err, first.ID)
 	}
+	if dup.Failed {
+		t.Error("DuplicateError.Failed = true for a document that is not failed")
+	}
 	if want := "already in the library as doc " + strconv.FormatInt(first.ID, 10); !strings.Contains(err.Error(), want) {
 		t.Errorf("message %q lacks %q", err.Error(), want)
 	}

@@ -151,17 +151,17 @@ func TestParsePDF(t *testing.T) {
 }
 
 func TestParsePDFPageLimit(t *testing.T) {
-	pages, err := parsePDF(makeEmptyPagesPDF(MaxPages), 1<<20)
+	pages, err := parsePDF(makeEmptyPagesPDF(knowledge.MaxPages), 1<<20)
 	if err != nil {
-		t.Fatalf("parsePDF(%d pages) error = %v", MaxPages, err)
+		t.Fatalf("parsePDF(%d pages) error = %v", knowledge.MaxPages, err)
 	}
-	if len(pages) != MaxPages {
-		t.Errorf("parsePDF(%d pages) gave %d pages", MaxPages, len(pages))
+	if len(pages) != knowledge.MaxPages {
+		t.Errorf("parsePDF(%d pages) gave %d pages", knowledge.MaxPages, len(pages))
 	}
 
-	_, err = parsePDF(makeEmptyPagesPDF(MaxPages+1), 1<<20)
+	_, err = parsePDF(makeEmptyPagesPDF(knowledge.MaxPages+1), 1<<20)
 	if !errors.Is(err, knowledge.ErrTooManyPages) {
-		t.Errorf("parsePDF(%d pages) error = %v, want ErrTooManyPages", MaxPages+1, err)
+		t.Errorf("parsePDF(%d pages) error = %v, want ErrTooManyPages", knowledge.MaxPages+1, err)
 	}
 }
 

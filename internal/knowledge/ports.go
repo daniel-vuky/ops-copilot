@@ -35,9 +35,8 @@ type Repository interface {
 	// UploadedByName, the state StateExtracting, TextBytes 0 and no
 	// FailureReason. It also clears the current job: the document has none
 	// until SetJob, which the caller runs in the same Write. The other
-	// fields of d are ignored. It applies to a
-	// live document only; it returns ErrNotFound when d.ID is unknown or
-	// deleted.
+	// fields of d are ignored. It applies to a live document only; it
+	// returns ErrNotFound when d.ID is unknown or deleted.
 	UpdateFile(ctx context.Context, d Document) error
 	// SetJob records jobID as the current extraction job of document id.
 	// It refuses a jobID that is not positive. It applies to a live

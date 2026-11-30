@@ -184,14 +184,14 @@ func TestRunTextLimit(t *testing.T) {
 
 func TestRunPageLimit(t *testing.T) {
 	t.Run("MaxPages pages pass", func(t *testing.T) {
-		useStub(t, make([]Page, MaxPages), nil)
+		useStub(t, make([]Page, knowledge.MaxPages), nil)
 		code, _, stderr := runWith(strings.NewReader(""), stubType, "100")
 		if code != 0 {
 			t.Fatalf("Run() = %d, want 0 (stderr %q)", code, stderr)
 		}
 	})
 	t.Run("one more page is refused", func(t *testing.T) {
-		useStub(t, make([]Page, MaxPages+1), nil)
+		useStub(t, make([]Page, knowledge.MaxPages+1), nil)
 		code, stdout, stderr := runWith(strings.NewReader(""), stubType, "100")
 		checkRefused(t, code, stdout, stderr, "too many pages")
 	})

@@ -42,10 +42,6 @@ const childEnv = "GOMEMLIMIT=400MiB"
 // childDir is the child's working directory.
 const childDir = "/"
 
-// maxPages is the most pages a file may have (ADR 0008 §4). It equals
-// extractor.MaxPages on the child side.
-const maxPages = 5000
-
 // stdoutFactor bounds stdout to this many times the text limit.
 const stdoutFactor = 4
 
@@ -334,7 +330,8 @@ type childOutput struct {
 
 // decode checks raw stdout of a child that exited 0 and returns its pages.
 // raw must be valid UTF-8 without NUL, hold exactly one JSON object with
-// only a "pages" array, and stay within maxPages and maxText once decoded.
+// only a "pages" array, and stay within knowledge.MaxPages and maxText once
+// decoded.
 func decode(raw []byte, maxText int64) ([]knowledge.Page, error) {
 	if !utf8.Valid(raw) {
 		return nil, fmt.Errorf("childproc: output is not valid UTF-8: %w", knowledge.ErrBadOutput)
@@ -355,7 +352,7 @@ func decode(raw []byte, maxText int64) ([]knowledge.Page, error) {
 		return nil, fmt.Errorf("childproc: output has no pages: %w", knowledge.ErrBadOutput)
 	}
 	in := *out.Pages
-	if len(in) > maxPages {
+	if len(in) > knowledge.MaxPages {
 		return nil, fmt.Errorf("childproc: %d pages: %w", len(in), knowledge.ErrTooManyPages)
 	}
 	pages := make([]knowledge.Page, 0, len(in))

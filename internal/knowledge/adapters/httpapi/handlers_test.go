@@ -492,16 +492,14 @@ func TestUploadReplaceDelete(t *testing.T) {
 	}
 }
 
-func TestFailureReasonOnlyWhenFailed(t *testing.T) {
-	e := newEnv(t, 2*mib, 10*mib)
-	ana := e.signedIn(anaEmail, anaName)
-	if res := ana.upload("a.pdf", []byte("garbage")); res.status != http.StatusCreated {
-		t.Fatalf("POST: status %d, body %s", res.status, res.body)
-	}
-	ctx := t.Context()
-	d, err := e.repo.Get(ctx, 1)
+// markFailed fails the extraction of document id as the job would, with
+// "cannot be parsed".
+func (e *env) markFailed(id int64) {
+	e.t.Helper()
+	ctx := e.t.Context()
+	d, err := e.repo.Get(ctx, id)
 	if err != nil {
-		t.Fatalf("Get: %v", err)
+		e.t.Fatalf("Get: %v", err)
 	}
 	if err := e.db.Write(ctx, func(ctx context.Context) error {
 		ok, err := e.repo.MarkFailed(ctx, d.ID, d.JobID, d.Hash, knowledge.ReasonUnparseable)
@@ -510,8 +508,17 @@ func TestFailureReasonOnlyWhenFailed(t *testing.T) {
 		}
 		return err
 	}); err != nil {
-		t.Fatalf("MarkFailed: %v", err)
+		e.t.Fatalf("MarkFailed: %v", err)
 	}
+}
+
+func TestFailureReasonOnlyWhenFailed(t *testing.T) {
+	e := newEnv(t, 2*mib, 10*mib)
+	ana := e.signedIn(anaEmail, anaName)
+	if res := ana.upload("a.pdf", []byte("garbage")); res.status != http.StatusCreated {
+		t.Fatalf("POST: status %d, body %s", res.status, res.body)
+	}
+	e.markFailed(1)
 	l := ana.list()
 	if len(l.Documents) != 1 {
 		t.Fatalf("documents %+v, want one", l.Documents)
@@ -612,7 +619,11 @@ func TestDeclaredLengthRefusedBeforeReading(t *testing.T) {
 	body, ct := multipartBody(t, part{field: "file", filename: "b.md", content: []byte("b")})
 	req := ana.request(http.MethodPost, "/api/documents", body, ct)
 	req.ContentLength = mib + 50<<10
-	wantError(t, "POST over the room left", e.serve(req), http.StatusRequestEntityTooLarge, "quota_exceeded")
+	msg := wantError(t, "POST over the room left", e.serve(req), http.StatusRequestEntityTooLarge, "quota_exceeded")
+	// 100 KiB is 0.09765625 MB, written like the file limit and the client.
+	if want := "would take the library over its 0.09765625 MB limit"; msg != want {
+		t.Errorf("POST over the room left: message %q, want %q", msg, want)
+	}
 	if names := e.tmpEntries(); len(names) > 0 {
 		t.Errorf("temporary files left: %v", names)
 	}
@@ -673,6 +684,79 @@ func TestDuplicate(t *testing.T) {
 	msg = wantError(t, "PUT duplicate", res, http.StatusConflict, "duplicate")
 	if msg != "already in the library as doc 1" {
 		t.Errorf("PUT duplicate: message %q", msg)
+	}
+}
+
+// A duplicate of a failed document points to Replace on it, which retries
+// its extraction (ADR 0008 §2 and §3).
+func TestDuplicateOfFailedDocument(t *testing.T) {
+	e := newEnv(t, 2*mib, 10*mib)
+	ana := e.signedIn(anaEmail, anaName)
+	content := []byte("not really a PDF")
+	if res := ana.upload("one.pdf", content); res.status != http.StatusCreated {
+		t.Fatalf("POST: status %d, body %s", res.status, res.body)
+	}
+	if res := ana.upload("two.md", []byte("other")); res.status != http.StatusCreated {
+		t.Fatalf("POST: status %d, body %s", res.status, res.body)
+	}
+	e.markFailed(1)
+
+	const want = "already in the library as doc 1; use Replace on doc 1 to try again"
+	msg := wantError(t, "POST duplicate", ana.upload("again.pdf", content), http.StatusConflict, "duplicate")
+	if msg != want {
+		t.Errorf("POST duplicate: message %q, want %q", msg, want)
+	}
+	res := ana.send(http.MethodPut, "/api/documents/2/file", "again.pdf", content)
+	msg = wantError(t, "PUT duplicate", res, http.StatusConflict, "duplicate")
+	if msg != want {
+		t.Errorf("PUT duplicate: message %q, want %q", msg, want)
+	}
+
+	// The retry the message points to works.
+	res = ana.send(http.MethodPut, "/api/documents/1/file", "one.pdf", content)
+	if res.status != http.StatusOK {
+		t.Fatalf("PUT retry: status %d, body %s", res.status, res.body)
+	}
+	if got := decodeDoc(t, res.body); got.ID != 1 || got.State != "extracting" {
+		t.Errorf("PUT retry: document %+v, want doc 1 extracting", got)
+	}
+}
+
+// The first "file" part is the file: a part before it is skipped, and any
+// part after it, another "file" part included, is ignored.
+func TestFilePartChoice(t *testing.T) {
+	e := newEnv(t, 2*mib, 10*mib)
+	ana := e.signedIn(anaEmail, anaName)
+	for _, tc := range []struct {
+		name     string
+		parts    []part
+		wantName string
+		wantSize int64
+	}{
+		{"other part before the file", []part{
+			{field: "note", content: []byte("not the file")},
+			{field: "file", filename: "a.md", content: []byte("aaa")},
+		}, "a.md", 3},
+		{"first file part wins", []part{
+			{field: "file", filename: "b.md", content: []byte("bbbb")},
+			{field: "file", filename: "c.md", content: []byte("ccccc")},
+		}, "b.md", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, ct := multipartBody(t, tc.parts...)
+			res := e.serve(ana.request(http.MethodPost, "/api/documents", body, ct))
+			if res.status != http.StatusCreated {
+				t.Fatalf("POST: status %d, body %s", res.status, res.body)
+			}
+			got := decodeDoc(t, res.body)
+			if got.Name != tc.wantName || got.SizeBytes != tc.wantSize {
+				t.Errorf("document %+v, want %s of %d bytes", got, tc.wantName, tc.wantSize)
+			}
+		})
+	}
+	l := ana.list()
+	if len(l.Documents) != 2 {
+		t.Errorf("documents %+v, want the two first file parts only", l.Documents)
 	}
 }
 

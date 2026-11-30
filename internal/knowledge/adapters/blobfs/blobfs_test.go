@@ -702,6 +702,54 @@ func TestOpenMissing(t *testing.T) {
 	}
 }
 
+// Open refuses anything but a regular file at a final name: a symlink is
+// not followed, even to a regular file of the same bytes, and a directory
+// is not opened.
+func TestOpenRefusesNonRegularFinalName(t *testing.T) {
+	t.Parallel()
+	data := []byte("open me")
+	cases := map[string]func(t *testing.T, final string){
+		"symlink": func(t *testing.T, final string) {
+			target := filepath.Join(t.TempDir(), "target")
+			if err := os.WriteFile(target, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, final); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"directory": func(t *testing.T, final string) {
+			if err := os.Mkdir(final, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, plant := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s, dir := newStore(t)
+			hash := hashHex(data)
+			final := finalPath(dir, hash)
+			if err := os.MkdirAll(filepath.Dir(final), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			plant(t, final)
+
+			rc, err := s.Open(hash)
+			if err == nil {
+				_ = rc.Close()
+				t.Fatal("Open succeeded, want an error")
+			}
+			if !strings.Contains(err.Error(), "not a regular file") {
+				t.Errorf("Open err = %v, want a not-a-regular-file error", err)
+			}
+			if errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("Open err = %v, want it not to read as missing", err)
+			}
+		})
+	}
+}
+
 // badHashes are names that are not ^[0-9a-f]{64}$.
 var badHashes = []string{
 	"",

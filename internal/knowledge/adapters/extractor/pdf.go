@@ -24,7 +24,7 @@ var pdfPageText = func(p pdf.Page) (string, error) {
 // itself or is padded with nodes fails instead of running on.
 const (
 	maxPageTreeDepth = 64
-	maxPageTreeNodes = 4 * MaxPages
+	maxPageTreeNodes = 4 * knowledge.MaxPages
 )
 
 // errPDF is the cause of a PDF that cannot be parsed.
@@ -63,9 +63,9 @@ func parsePDF(data []byte, maxText int64) ([]Page, error) {
 }
 
 // pdfLeaves walks the page tree of r once and returns its pages in order.
-// It returns knowledge.ErrTooManyPages as soon as it finds page MaxPages+1.
-// The library's own Reader.Page walks the tree from the root for every
-// page, which is quadratic in the page count.
+// It returns knowledge.ErrTooManyPages as soon as it finds page
+// knowledge.MaxPages+1. The library's own Reader.Page walks the tree from
+// the root for every page, which is quadratic in the page count.
 func pdfLeaves(r *pdf.Reader) ([]pdf.Page, error) {
 	root := r.Trailer().Key("Root").Key("Pages")
 	if root.Key("Type").Name() != "Pages" {
@@ -93,7 +93,7 @@ func pdfLeaves(r *pdf.Reader) ([]pdf.Page, error) {
 					return err
 				}
 			case "Page":
-				if len(leaves) == MaxPages {
+				if len(leaves) == knowledge.MaxPages {
 					return knowledge.ErrTooManyPages
 				}
 				leaves = append(leaves, pdf.Page{V: kid})

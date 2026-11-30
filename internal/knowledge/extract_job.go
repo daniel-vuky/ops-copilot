@@ -15,7 +15,8 @@ import (
 // child's 60 s and the write that follows (ADR 0008 §8).
 const extractTimeout = 2 * time.Minute
 
-// MaxPages is the most pages a file may have (ADR 0008 §4).
+// MaxPages is the most pages a file may have (ADR 0008 §4). The extraction
+// child, the parent's check of its output and the job all use it.
 const MaxPages = 5000
 
 // errLibraryTextFull is the permanent error of an extraction whose text

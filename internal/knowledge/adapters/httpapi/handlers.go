@@ -34,10 +34,6 @@ const (
 // fileField is the form name of the one multipart part that holds the file.
 const fileField = "file"
 
-// bodySlack is what a request may carry beyond the file itself, for the
-// multipart framing: the body is bounded at the file limit plus 1 MiB.
-const bodySlack = 1 << 20
-
 // mb is the unit of DOCUMENT_MAX_FILE_MB and DOCUMENT_MAX_TOTAL_MB (ADR
 // 0008: 2^20 bytes).
 const mb = 1 << 20
@@ -188,11 +184,12 @@ func (hs *handlers) remove(w http.ResponseWriter, r *http.Request) {
 // (http.MaxBytesReader) and read as a stream, never parsed into memory or
 // temporary files. A request that is not multipart, has no "file" part, or
 // whose body is malformed or cut short is refused with 400 bad_request; one
-// that passes the bound is 413 too_large.
+// that passes the bound is 413 too_large. The first "file" part wins; later
+// parts are ignored.
 func (hs *handlers) withFile(w http.ResponseWriter, r *http.Request, op string,
 	save func(name string, body io.Reader) (knowledge.Document, error), status int,
 ) {
-	bound := hs.svc.MaxFileBytes() + bodySlack
+	bound := hs.svc.MaxFileBytes() + knowledge.BodySlack
 	if r.ContentLength > bound {
 		hs.fail(w, r, op, knowledge.ErrTooLarge)
 		return
@@ -298,8 +295,7 @@ func (hs *handlers) fail(w http.ResponseWriter, r *http.Request, op string, err 
 	var dup *knowledge.DuplicateError
 	switch {
 	case errors.As(err, &dup):
-		httpserver.WriteJSONError(w, http.StatusConflict, "duplicate",
-			fmt.Sprintf("already in the library as doc %d", dup.DocID))
+		httpserver.WriteJSONError(w, http.StatusConflict, "duplicate", duplicateMessage(dup))
 	case errors.Is(err, knowledge.ErrBadRequest):
 		httpserver.WriteJSONError(w, http.StatusBadRequest, "bad_request",
 			"send one file, in a multipart part named file, with a valid name")
@@ -311,7 +307,7 @@ func (hs *handlers) fail(w http.ResponseWriter, r *http.Request, op string, err 
 			"larger than the "+formatMB(hs.svc.MaxFileBytes())+" MB limit for one file")
 	case errors.Is(err, knowledge.ErrQuotaExceeded):
 		httpserver.WriteJSONError(w, http.StatusRequestEntityTooLarge, "quota_exceeded",
-			"would take the library over its size limit")
+			"would take the library over its "+formatMB(hs.svc.MaxTotalBytes())+" MB limit")
 	case errors.Is(err, knowledge.ErrNotFound):
 		httpserver.WriteJSONError(w, http.StatusNotFound, "not_found", "document not found")
 	default:
@@ -320,6 +316,17 @@ func (hs *handlers) fail(w http.ResponseWriter, r *http.Request, op string, err 
 			slog.String("op", op), slog.String("error", err.Error()))
 		httpserver.WriteJSONError(w, http.StatusInternalServerError, "internal", "internal error")
 	}
+}
+
+// duplicateMessage names the live document that holds the same bytes, and
+// for a failed one points to Replace, which retries its extraction (ADR
+// 0008 §2 and §3).
+func duplicateMessage(dup *knowledge.DuplicateError) string {
+	msg := fmt.Sprintf("already in the library as doc %d", dup.DocID)
+	if dup.Failed {
+		msg += fmt.Sprintf("; use Replace on doc %d to try again", dup.DocID)
+	}
+	return msg
 }
 
 // faultLevel is the level of a fault met while serving a request with ctx:

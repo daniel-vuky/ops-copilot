@@ -394,7 +394,7 @@ func TestExtractChildFailures(t *testing.T) {
 		{"no pages", "nopages", nil, 0, knowledge.ErrBadOutput},
 		{"unknown field", "unknownfield", nil, 0, knowledge.ErrBadOutput},
 		{"empty stdout", "empty", nil, 0, knowledge.ErrBadOutput},
-		{"too many pages", "pages", []string{strconv.Itoa(maxPages + 1)}, 64 << 10, knowledge.ErrTooManyPages},
+		{"too many pages", "pages", []string{strconv.Itoa(knowledge.MaxPages + 1)}, 64 << 10, knowledge.ErrTooManyPages},
 		{"stdout one byte past the cap", "atcap", []string{strconv.Itoa(4*testMax + 1)}, 0, knowledge.ErrBadOutput},
 		{"text over the limit, under the cap", "bigtext", []string{strconv.Itoa(testMax)}, 0, knowledge.ErrTextTooLarge},
 		{"exit 3 cannot be parsed", "exit3", []string{knowledge.ReasonUnparseable}, 0, knowledge.ErrUnparseable},
@@ -452,12 +452,12 @@ func TestExtractAcceptsOutputAtTheLimits(t *testing.T) {
 		t.Parallel()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		pages, err := runner(t, "pages", strconv.Itoa(maxPages)).Extract(ctx, knowledge.TypeMarkdown, strings.NewReader(""), 64<<10)
+		pages, err := runner(t, "pages", strconv.Itoa(knowledge.MaxPages)).Extract(ctx, knowledge.TypeMarkdown, strings.NewReader(""), 64<<10)
 		if err != nil {
 			t.Fatalf("Extract: %v", err)
 		}
-		if len(pages) != maxPages || pages[maxPages-1].Number != maxPages {
-			t.Errorf("got %d pages, want %d numbered up to %d", len(pages), maxPages, maxPages)
+		if len(pages) != knowledge.MaxPages || pages[knowledge.MaxPages-1].Number != knowledge.MaxPages {
+			t.Errorf("got %d pages, want %d numbered up to %d", len(pages), knowledge.MaxPages, knowledge.MaxPages)
 		}
 	})
 	t.Run("stdout exactly the cap", func(t *testing.T) {

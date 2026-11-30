@@ -18,9 +18,6 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
 )
 
-// MaxPages is the most pages a file may have (ADR 0008 §4).
-const MaxPages = 5000
-
 // Exit statuses of the child (ADR 0008 §5).
 const (
 	exitOK      = 0
@@ -42,10 +39,9 @@ type Page struct {
 //
 // data is the whole file, already bounded by Run to at most maxText bytes;
 // a parser must not modify it. maxText is the text limit in bytes, titles
-// included; a
-// parser stops as soon as it knows the limit is passed, or that the file
-// has more than MaxPages pages, and returns an error wrapping
-// knowledge.ErrTextTooLarge or knowledge.ErrTooManyPages. Any other error
+// included; a parser stops as soon as it knows the limit is passed, or that
+// the file has more than knowledge.MaxPages pages, and returns an error
+// wrapping knowledge.ErrTextTooLarge or knowledge.ErrTooManyPages. Any other error
 // means the file cannot be parsed. A parser bounds the decompression it
 // controls to four times maxText (ADR 0008 §5). Run drops NUL characters,
 // replaces invalid UTF-8 and checks both limits again on what is returned.
@@ -168,7 +164,7 @@ func parseLimit(s string) (int64, bool) {
 // replaced in every title and text, never nil, and checks the page and
 // text limits on the result.
 func clean(pages []Page, maxText int64) ([]Page, error) {
-	if len(pages) > MaxPages {
+	if len(pages) > knowledge.MaxPages {
 		return nil, knowledge.ErrTooManyPages
 	}
 	out := make([]Page, 0, len(pages))

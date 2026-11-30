@@ -20,10 +20,11 @@ import (
 // §8).
 const KindExtract = "doc.extract"
 
-// bodySlack is what a request may carry beyond the file itself, for the
-// multipart framing: the request body is bounded at the file limit plus
-// 1 MiB, and the pre-check allows the same slack on the declared length.
-const bodySlack = 1 << 20
+// BodySlack is what a request may carry beyond the file itself, for the
+// multipart framing: the HTTP adapter bounds the request body at the file
+// limit plus 1 MiB, and the pre-check allows the same slack on the declared
+// length.
+const BodySlack = 1 << 20
 
 // extractPayload is the payload of a KindExtract job (ADR 0008 §8).
 type extractPayload struct {
@@ -100,6 +101,11 @@ func (s *Service) MaxFileBytes() int64 {
 	return s.maxFile
 }
 
+// MaxTotalBytes returns DOCUMENT_MAX_TOTAL_MB in bytes.
+func (s *Service) MaxTotalBytes() int64 {
+	return s.maxTotal
+}
+
 // Upload adds the file read from body as a new document of p, named by the
 // client's rawName, and queues its extraction (ADR 0008 §1, §3 and §6).
 // contentLength is the request's declared length, or -1 when unknown.
@@ -158,7 +164,7 @@ func (s *Service) Upload(ctx context.Context, p auth.Principal, rawName string, 
 			return err
 		}
 		if ok {
-			return &DuplicateError{DocID: live.ID}
+			return &DuplicateError{DocID: live.ID, Failed: live.State == StateFailed}
 		}
 		used, err := s.repo.LiveBytes(ctx)
 		if err != nil {
@@ -194,7 +200,7 @@ func (s *Service) Upload(ctx context.Context, p auth.Principal, rawName string, 
 func (s *Service) preCheck(ctx context.Context, op string, contentLength, replaced int64) (int64, error) {
 	// The file limit is checked first, so a file over it is too_large
 	// even when the library is full.
-	if contentLength > s.maxFile+bodySlack {
+	if contentLength > s.maxFile+BodySlack {
 		return 0, ErrTooLarge
 	}
 	used, err := s.repo.LiveBytes(ctx)
@@ -202,7 +208,7 @@ func (s *Service) preCheck(ctx context.Context, op string, contentLength, replac
 		return 0, fmt.Errorf("knowledge: %s: %w", op, err)
 	}
 	quotaLeft := s.maxTotal - used + replaced
-	if quotaLeft <= 0 || contentLength >= 0 && contentLength-bodySlack > quotaLeft {
+	if quotaLeft <= 0 || contentLength >= 0 && contentLength-BodySlack > quotaLeft {
 		return 0, ErrQuotaExceeded
 	}
 	return quotaLeft, nil
@@ -361,7 +367,7 @@ func (s *Service) recordReplace(ctx context.Context, staged Staged, d *Document)
 			return err
 		}
 		if ok && (live.ID != d.ID || prev.State != StateFailed) {
-			return &DuplicateError{DocID: live.ID}
+			return &DuplicateError{DocID: live.ID, Failed: live.State == StateFailed}
 		}
 		used, err := s.repo.LiveBytes(ctx)
 		if err != nil {

@@ -84,7 +84,7 @@ func parseMxfile(dec *xml.Decoder, budget *textBudget, maxText int64) ([]Page, e
 				}
 				continue
 			}
-			if len(pages) == MaxPages {
+			if len(pages) == knowledge.MaxPages {
 				return nil, knowledge.ErrTooManyPages
 			}
 			page, err := parseDiagram(dec, t, budget, maxText)

@@ -3,9 +3,9 @@
 // DATA_DIR, requeues the jobs a previous run left running, sweeps the upload
 // folder of files no document uses, and serves the public HTTP port, with
 // the embedded SPA for every UI path, beside the job scheduler until SIGINT
-// or SIGTERM; "ops-copilot version" prints its
-// version; "ops-copilot extract <type> <max text bytes>" is the document
-// extraction child of ADR 0008 §5.
+// or SIGTERM. "ops-copilot version" prints its version. "ops-copilot
+// extract <type> <max text bytes>" is the document extraction child of ADR
+// 0008 §5.
 package main
 
 import (
@@ -85,15 +85,20 @@ func main() {
 // that fails to open (including a schema newer than this binary), a job
 // recovery failure, an upload folder that cannot be set up or swept, an
 // HTTP handler setup failure, a listen error, a server or shutdown error, a
-// scheduler error or a store close error, 2 for a usage error. "extract" is dispatched before the configuration is read: it
-// raises the process's oom_score_adj and returns extractor.Run's status for
-// the file on stdin. The server and the
-// scheduler run side by side; when either stops, the other is stopped too.
-// The store is closed on every path after it opens, once both have
-// returned. The server serves the SPA embedded by package web; a binary
-// built without a frontend build logs a warning and serves the placeholder
-// page instead.
-func run(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) (code int) {
+// scheduler error or a store close error, 2 for a usage error.
+//
+// "extract" is dispatched before the configuration is read: it raises the
+// process's oom_score_adj and returns extractor.Run's status for the file
+// on stdin.
+//
+// The server and the scheduler run side by side; when either stops, the
+// other is stopped too. The store is closed on every path after it opens,
+// once both have returned. The server serves the SPA embedded by package
+// web; a binary built without a frontend build logs a warning and serves
+// the placeholder page instead.
+func run(ctx context.Context, args []string, getenv func(string) string,
+	stdin io.Reader, stdout, stderr io.Writer,
+) (code int) {
 	switch {
 	case len(args) == 1 && args[0] == "version":
 		_, _ = fmt.Fprintln(stdout, versionString())

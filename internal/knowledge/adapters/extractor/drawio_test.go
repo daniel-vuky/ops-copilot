@@ -243,20 +243,20 @@ func TestParseDrawioPageLimit(t *testing.T) {
 		return []byte(b.String())
 	}
 
-	pages, err := parseDrawio(file(MaxPages), 1<<20)
+	pages, err := parseDrawio(file(knowledge.MaxPages), 1<<20)
 	if err != nil {
-		t.Fatalf("parseDrawio(%d diagrams) error = %v", MaxPages, err)
+		t.Fatalf("parseDrawio(%d diagrams) error = %v", knowledge.MaxPages, err)
 	}
-	if len(pages) != MaxPages {
-		t.Errorf("parseDrawio(%d diagrams) gave %d pages", MaxPages, len(pages))
+	if len(pages) != knowledge.MaxPages {
+		t.Errorf("parseDrawio(%d diagrams) gave %d pages", knowledge.MaxPages, len(pages))
 	}
 
-	_, err = parseDrawio(file(MaxPages+1), 1<<20)
+	_, err = parseDrawio(file(knowledge.MaxPages+1), 1<<20)
 	if !errors.Is(err, knowledge.ErrTooManyPages) {
-		t.Errorf("parseDrawio(%d diagrams) error = %v, want ErrTooManyPages", MaxPages+1, err)
+		t.Errorf("parseDrawio(%d diagrams) error = %v, want ErrTooManyPages", knowledge.MaxPages+1, err)
 	}
 
-	code, stdout, stderr := runWith(bytes.NewReader(file(MaxPages+1)), "drawio", "1048576")
+	code, stdout, stderr := runWith(bytes.NewReader(file(knowledge.MaxPages+1)), "drawio", "1048576")
 	checkRefused(t, code, stdout, stderr, "too many pages")
 }
 
