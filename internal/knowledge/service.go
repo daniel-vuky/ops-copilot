@@ -56,8 +56,9 @@ type ServiceDeps struct {
 // It holds the one lock of ADR 0008 §1. Every Publish and Remove of a
 // final name runs under it, and an upload or a replacement keeps it from
 // Publish until its Write has returned, so a removal's live-use check never
-// races an upload of the same bytes. The lock order is always this lock, then the writer
-// connection; nothing that holds the writer takes this lock.
+// races an upload of the same bytes. The lock order is always this lock,
+// then the writer connection; nothing that holds the writer takes this
+// lock.
 type Service struct {
 	repo     Repository
 	blobs    BlobStore

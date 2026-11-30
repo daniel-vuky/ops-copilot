@@ -1277,6 +1277,13 @@ func TestLockScope(t *testing.T) {
 	check("failed replace", "stage:unlocked", "publish:locked", "write:locked", "livecheck:locked",
 		"written:locked", "livecheck:locked", "remove:locked")
 
+	e.blobs.setPublishErr(errors.New("sync failed"))
+	if _, err := svc.Replace(t.Context(), ana, d.ID, "f.md", strings.NewReader("u"), -1); err == nil {
+		t.Fatal("Replace succeeded")
+	}
+	e.blobs.setPublishErr(nil)
+	check("failed replace publish", "stage:unlocked", "publish:locked", "livecheck:locked", "remove:locked")
+
 	e.markRunning(t, d.JobID)
 	if err := svc.Delete(t.Context(), ana, d.ID); err != nil {
 		t.Fatalf("Delete: %v", err)

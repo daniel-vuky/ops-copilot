@@ -57,6 +57,17 @@ func (e *env) assertStale(t *testing.T, id, jobID int64, hash string) {
 	}
 }
 
+// parked waits until a background call parks at its barrier. It fails the
+// test if the call returns first, so a regression fails instead of hanging.
+func parked(t *testing.T, reached <-chan struct{}, done <-chan result) {
+	t.Helper()
+	select {
+	case <-reached:
+	case r := <-done:
+		t.Fatalf("returned before its barrier: doc %+v, err %v", r.doc, r.err)
+	}
+}
+
 func (e *env) payload(t *testing.T, jobID int64) map[string]any {
 	t.Helper()
 	row, ok, err := e.sched.Get(t.Context(), knowledge.KindExtract, jobID)
@@ -305,7 +316,7 @@ func TestInterleaveReplaceQuotaRecheckedInWrite(t *testing.T) {
 		doc, err := e.svc.Replace(context.Background(), ana, d.ID, "nine.md", bytes.NewReader(body), -1)
 		done <- result{doc, err}
 	}()
-	<-reached
+	parked(t, reached, done)
 	e.upload(t, bob, "three.md", bytes.Repeat([]byte("3"), 300))
 	release()
 	r := <-done
@@ -489,6 +500,66 @@ func TestReplaceEnqueueErrorRollsBack(t *testing.T) {
 	}
 }
 
+// Publish created the final name but reports an error: the replace removes
+// the name it created and leaves the document as it was.
+func TestReplacePublishErrorRemovesCreatedName(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, 1000, 10000)
+	old := e.upload(t, ana, "a.md", []byte("A"))
+	boom := errors.New("sync failed")
+	e.blobs.setPublishErr(boom)
+	body := []byte("published, then failed")
+
+	if _, err := e.svc.Replace(t.Context(), ana, old.ID, "b.md", bytes.NewReader(body), -1); !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want %v", err, boom)
+	}
+	if e.blobExists(t, sha(body)) {
+		t.Error("final name created by the failed Publish is still there")
+	}
+	got := e.get(t, old.ID)
+	if got.Hash != old.Hash || got.JobID != old.JobID || got.Name != "a.md" || got.State != knowledge.StateExtracting {
+		t.Errorf("document changed: %+v", got)
+	}
+	if st := e.jobState(t, old.JobID); st != jobs.StateQueued {
+		t.Errorf("previous job = %s, want queued", st)
+	}
+	if !e.blobExists(t, old.Hash) {
+		t.Error("previous blob removed")
+	}
+	if left := e.tmpEntries(t); len(left) != 0 {
+		t.Errorf(".tmp holds %v", left)
+	}
+	e.assertLiveBlobs(t)
+}
+
+// The request ends inside the Write, which then fails: the removal of the
+// created final name does not depend on the request's context.
+func TestReplaceWriteFailureRemovesBlobOnCancelledContext(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, 1000, 10000)
+	old := e.upload(t, ana, "a.md", []byte("A"))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	boom := errors.New("enqueue failed")
+	e.jobs.beforeEnqueueErr.set(cancel)
+	e.jobs.setEnqueueErr(boom)
+	body := []byte("cancelled mid-write")
+
+	if _, err := e.svc.Replace(ctx, ana, old.ID, "b.md", bytes.NewReader(body), -1); !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want %v", err, boom)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("context not cancelled by the wrapper")
+	}
+	if e.blobExists(t, sha(body)) {
+		t.Error("blob kept after the request context ended")
+	}
+	if got := e.get(t, old.ID); got.Hash != old.Hash || got.JobID != old.JobID {
+		t.Errorf("document changed: %+v", got)
+	}
+	e.assertLiveBlobs(t)
+}
+
 // The request ends inside the Write: the post-commit Stop and the removal
 // of the previous file do not depend on its context.
 func TestReplaceAfterCommitIgnoresCancelledContext(t *testing.T) {
@@ -585,7 +656,7 @@ func TestInterleaveReplaceABAWhileFirstJobRuns(t *testing.T) {
 		doc, err := e.svc.Replace(context.Background(), ana, d.ID, "b.md", bytes.NewReader(bodyB), -1)
 		done <- result{doc, err}
 	}()
-	<-reached
+	parked(t, reached, done)
 	e.assertLiveBlobs(t)
 	if got := e.get(t, d.ID); got.Hash != sha(bodyB) {
 		t.Fatalf("hash = %s, want B", got.Hash)
@@ -639,7 +710,7 @@ func TestInterleaveReplaceKeepsPreviousFileInUse(t *testing.T) {
 		doc, err := e.svc.Replace(context.Background(), ana, d.ID, "b.md", strings.NewReader("file B"), -1)
 		done <- result{doc, err}
 	}()
-	<-reached
+	parked(t, reached, done)
 	e.assertLiveBlobs(t)
 
 	other := e.upload(t, bob, "a-copy.md", bodyA)
@@ -672,7 +743,7 @@ func TestInterleaveReplaceThenDelete(t *testing.T) {
 		doc, err := e.svc.Replace(context.Background(), ana, d.ID, "b.md", bytes.NewReader(body), -1)
 		done <- result{doc, err}
 	}()
-	<-reached
+	parked(t, reached, done)
 	if err := e.svc.Delete(t.Context(), bob, d.ID); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
@@ -705,21 +776,22 @@ func TestInterleaveFailedRetryAndReplace(t *testing.T) {
 		return e, d
 	}
 	// start runs a replace in the background, parked after Stage.
-	start := func(e *env, id int64, p auth.Principal, name string, body []byte) (<-chan result, func()) {
+	start := func(t *testing.T, e *env, id int64, p auth.Principal, name string, body []byte) (<-chan result, func()) {
+		t.Helper()
 		reached, release := pause(&e.blobs.afterStage)
 		done := make(chan result, 1)
 		go func() {
 			doc, err := e.svc.Replace(context.Background(), p, id, name, bytes.NewReader(body), -1)
 			done <- result{doc, err}
 		}()
-		<-reached
+		parked(t, reached, done)
 		return done, release
 	}
 
 	t.Run("B commits before the retry", func(t *testing.T) {
 		t.Parallel()
 		e, d := setup(t)
-		done, release := start(e, d.ID, ana, "retry.pdf", bodyA)
+		done, release := start(t, e, d.ID, ana, "retry.pdf", bodyA)
 		defer release()
 
 		e.replace(t, bob, d.ID, "b.md", bodyB)
@@ -747,7 +819,7 @@ func TestInterleaveFailedRetryAndReplace(t *testing.T) {
 	t.Run("retry commits before B", func(t *testing.T) {
 		t.Parallel()
 		e, d := setup(t)
-		done, release := start(e, d.ID, bob, "b.md", bodyB)
+		done, release := start(t, e, d.ID, bob, "b.md", bodyB)
 		defer release()
 
 		retry := e.replace(t, ana, d.ID, "retry.pdf", bodyA)
@@ -773,7 +845,7 @@ func TestInterleaveFailedRetryAndReplace(t *testing.T) {
 	t.Run("two retries", func(t *testing.T) {
 		t.Parallel()
 		e, d := setup(t)
-		done, release := start(e, d.ID, bob, "retry-2.pdf", bodyA)
+		done, release := start(t, e, d.ID, bob, "retry-2.pdf", bodyA)
 		defer release()
 
 		first := e.replace(t, ana, d.ID, "retry-1.pdf", bodyA)
