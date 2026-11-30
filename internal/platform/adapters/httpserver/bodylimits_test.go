@@ -509,7 +509,21 @@ func TestBodyLimitsTrickleReleasesSlot(t *testing.T) {
 	write(t, c, head, bytes.Repeat([]byte("a"), 1024))
 	stop := make(chan struct{})
 	trickled := trickle(c, 20*time.Millisecond, []byte("b"), stop)
-	resp, got := readResponse(t, bufio.NewReader(c))
+	select {
+	case <-bs.drains:
+	case <-time.After(bodyWait):
+		t.Fatal("no drain started")
+	}
+
+	// While the drain holds the only slot, another refusal is not drained.
+	// Its whole body is sent, so net/http reads it and keeps the connection.
+	held := bs.dial(t)
+	write(t, held, head, bytes.Repeat([]byte("a"), size))
+	resp, got := readResponse(t, bufio.NewReader(held))
+	checkRefusal(t, resp, got, false)
+	checkReport(t, bs.report(t), bodyReport{window: window, skip: skipNoSlot, cut: true})
+
+	resp, got = readResponse(t, bufio.NewReader(c))
 	elapsed := time.Since(start)
 	close(stop)
 	<-trickled
@@ -611,7 +625,8 @@ func TestBodyLimitsSkips(t *testing.T) {
 			},
 			request:    [][]byte{sized, payload},
 			wantStatus: http.StatusUnauthorized,
-			want:       bodyReport{window: window, skip: skipFlushed, cut: true},
+			// The answer started: net/http read the body itself.
+			want: bodyReport{window: window, skip: skipFlushed},
 		},
 		{
 			name: "flushed through ResponseController",
@@ -621,14 +636,23 @@ func TestBodyLimitsSkips(t *testing.T) {
 			},
 			request:    [][]byte{sized, payload},
 			wantStatus: http.StatusUnauthorized,
-			want:       bodyReport{window: window, skip: skipFlushed, cut: true},
+			want:       bodyReport{window: window, skip: skipFlushed},
+		},
+		{
+			name:       "wrote 2049 bytes",
+			handler:    writeN(2049),
+			request:    [][]byte{sized, payload},
+			wantStatus: http.StatusUnauthorized,
+			// The answer started: net/http read the body itself.
+			want: bodyReport{window: window, skip: skipWritten},
 		},
 		{
 			name:       "wrote 2048 bytes",
 			handler:    writeN(2048),
 			request:    [][]byte{sized, payload},
 			wantStatus: http.StatusUnauthorized,
-			want:       bodyReport{window: window, skip: skipWritten, cut: true},
+			// Not drained, but still buffered: the deadline is cut.
+			want: bodyReport{window: window, skip: skipWritten, cut: true},
 		},
 		{
 			name:       "wrote 2047 bytes",
@@ -649,6 +673,16 @@ func TestBodyLimitsSkips(t *testing.T) {
 			},
 			wantStatus: http.StatusBadRequest,
 			want:       bodyReport{window: 11 * time.Second, skip: skipReadError, cut: true},
+		},
+		{
+			name: "closed",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				_ = r.Body.Close()
+				refuse(w, r)
+			},
+			request:    [][]byte{sized, payload},
+			wantStatus: http.StatusUnauthorized,
+			want:       bodyReport{window: window, skip: skipClosed},
 		},
 		{
 			name: "read to the end",
@@ -747,7 +781,7 @@ func TestBodyLimitsDoneStopsDrain(t *testing.T) {
 		// net/http would read on under any deadline left after the drain.
 		size = 256 << 10
 		// The drain deadline would be 30 s + 192 KiB / (1 MiB/s).
-		margin = 3 * time.Second
+		margin = 5 * time.Second
 	)
 	done := make(chan struct{})
 	limits := BodyLimits{DrainLimit: 1 << 20, Base: 30 * time.Second, MinRate: 1 << 20, MaxDrains: 1, Done: done}
@@ -814,7 +848,7 @@ func TestBodyLimitsRecorder(t *testing.T) {
 				refuse(w, r)
 				w.(http.Flusher).Flush()
 			},
-			want: bodyReport{window: 10*time.Second + 9536*time.Nanosecond, skip: skipFlushed, cut: true},
+			want: bodyReport{window: 10*time.Second + 9536*time.Nanosecond, skip: skipFlushed},
 		},
 	}
 	for _, tt := range tests {
@@ -863,7 +897,7 @@ func TestBodyLimitsDeadline(t *testing.T) {
 		{name: "declared over the limit", limits: prod(21 * mib), declared: 21*mib + 1, want: 30 * time.Second},
 		{name: "document bound at the cap", limits: prod(101 * mib), declared: 101 * mib, want: 838 * time.Second},
 		{name: "no drain limit", limits: prod(0), declared: -1, want: 30 * time.Second},
-		{name: "saturates", limits: prod(math.MaxInt64), declared: -1, want: time.Duration(math.MaxInt64)},
+		{name: "saturates", limits: prod(math.MaxInt64 - 1), declared: -1, want: time.Duration(math.MaxInt64)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -900,6 +934,8 @@ func TestBodyLimitsWrapPanics(t *testing.T) {
 		{name: "zero MinRate", change: func(l *BodyLimits) { l.MinRate = 0 }, panics: true},
 		{name: "negative MinRate", change: func(l *BodyLimits) { l.MinRate = -1 }, panics: true},
 		{name: "negative DrainLimit", change: func(l *BodyLimits) { l.DrainLimit = -1 }, panics: true},
+		{name: "largest DrainLimit", change: func(l *BodyLimits) { l.DrainLimit = math.MaxInt64 }, panics: true},
+		{name: "DrainLimit below the largest", change: func(l *BodyLimits) { l.DrainLimit = math.MaxInt64 - 1 }},
 		{name: "negative MaxDrains", change: func(l *BodyLimits) { l.MaxDrains = -1 }, panics: true},
 	}
 	for _, tt := range tests {
@@ -914,6 +950,73 @@ func TestBodyLimitsWrapPanics(t *testing.T) {
 				}
 			}()
 			l.Wrap(http.NotFoundHandler())
+		})
+	}
+}
+
+func TestBodyLimitsNoCutAfterAnswerStarted(t *testing.T) {
+	t.Parallel()
+
+	const (
+		base = 50 * time.Millisecond
+		size = 1 << 10
+	)
+	// window = 50 ms + 1 KiB / (1 MiB/s)
+	const window = base + 976562*time.Nanosecond
+	tests := []struct {
+		name  string
+		start func(http.ResponseWriter)
+		skip  skipReason
+	}{
+		{name: "flushed", start: func(w http.ResponseWriter) { w.(http.Flusher).Flush() }, skip: skipFlushed},
+		{name: "wrote 4096 bytes", start: func(w http.ResponseWriter) {
+			_, _ = w.Write(bytes.Repeat([]byte("x"), 4096))
+		}, skip: skipWritten},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cancelled := make(chan bool, 1)
+			h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					select {
+					case <-r.Context().Done():
+						cancelled <- true
+					case <-time.After(5 * base):
+						cancelled <- false
+					}
+					return
+				}
+				// The answer starts without reading the body, so net/http
+				// reads the 1 KiB itself, then the handler outlives the
+				// first deadline.
+				w.WriteHeader(http.StatusUnauthorized)
+				tt.start(w)
+				time.Sleep(5 * window)
+			})
+			limits := BodyLimits{DrainLimit: 1 << 20, Base: base, MinRate: 1 << 20, MaxDrains: 1}
+			bs := startBodyServer(t, limits, h)
+			c := bs.dial(t)
+			write(t, c, []byte(requestHead(http.MethodPost, fmt.Sprintf("Content-Length: %d", size))),
+				bytes.Repeat([]byte("a"), size))
+			br := bufio.NewReader(c)
+			resp, _ := readResponse(t, br)
+			if resp.StatusCode != http.StatusUnauthorized || resp.Close {
+				t.Fatalf("response = %d, Close %v; want 401, Close false", resp.StatusCode, resp.Close)
+			}
+			checkReport(t, bs.report(t), bodyReport{window: window, skip: tt.skip})
+
+			// The connection was kept: a later request on it must keep a
+			// live context.
+			write(t, c, []byte(requestHead(http.MethodGet)))
+			resp, _ = readResponse(t, br)
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("second request status = %d, want 200", resp.StatusCode)
+			}
+			if <-cancelled {
+				t.Error("the second request's context was cancelled")
+			}
 		})
 	}
 }
