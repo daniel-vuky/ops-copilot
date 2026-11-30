@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
 )
@@ -213,6 +214,24 @@ var stripTagsTests = []struct {
 	{in: `<b title="x>y">text</b>`, want: "text"},
 	{in: `<a ="x>y">z`, want: `y">z`},
 	{in: `<a b=c="d>e">f`, want: `e">f`},
+	// Every attribute state, '/' and self-closing included.
+	{in: `<a b = "x>y">z`, want: "z"},
+	{in: `<a b "x>y">z`, want: `y">z`},
+	{in: `<a b=c d="x>y">z`, want: "z"},
+	{in: `<a b="c"d="x>y">z`, want: "z"},
+	{in: `<a/b="x>y">z`, want: "z"},
+	{in: `<a b/="x>y">z`, want: `y">z`},
+	{in: `<a href=x/>y`, want: "y"},
+	// Block tags: self-closing, end tags with attributes, upper case.
+	{in: `a<br/>b`, want: "a b"},
+	{in: `a</p class="x>y">b`, want: "a b"},
+	{in: `A<BR>B`, want: "A B"},
+	{in: `a</>b`, want: "ab"},
+	// Comment ends, and "<!---!>" and "<!--!>", which do not end one.
+	{in: `a<!---->b`, want: "ab"},
+	{in: `a<!----!>b`, want: "ab"},
+	{in: `a<!---!>b`, want: "a"},
+	{in: `a<!--!>b`, want: "a"},
 	// Bogus comments end at the first '>', quotes or not.
 	{in: `</ x>y`, want: "y"},
 	{in: `<!DOCTYPE "x>y`, want: "y"},
@@ -240,6 +259,12 @@ func FuzzStripTags(f *testing.F) {
 		got := stripTags(in)
 		if !strings.Contains(in, "<") && got != in {
 			t.Errorf("stripTags(%q) = %q, want the input unchanged", in, got)
+		}
+		if len(got) > len(in) {
+			t.Errorf("stripTags(%q) = %q, longer than its input", in, got)
+		}
+		if utf8.ValidString(in) && !utf8.ValidString(got) {
+			t.Errorf("stripTags(%q) = %q, not valid UTF-8", in, got)
 		}
 	})
 }
