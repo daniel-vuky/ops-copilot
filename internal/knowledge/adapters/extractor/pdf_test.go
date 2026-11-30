@@ -2,6 +2,7 @@ package extractor
 
 import (
 	"bytes"
+	"compress/zlib"
 	"errors"
 	"fmt"
 	"reflect"
@@ -35,6 +36,16 @@ func writePDF(objs []string) []byte {
 // pdfStream returns a stream object with dict entries and data.
 func pdfStream(dict, data string) string {
 	return fmt.Sprintf("<< %s /Length %d >>\nstream\n%s\nendstream", dict, len(data), data)
+}
+
+// zlibStream returns a stream object holding data compressed with zlib and
+// marked /FlateDecode.
+func zlibStream(data string) string {
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	_, _ = zw.Write([]byte(data)) // writes to a bytes.Buffer do not fail
+	_ = zw.Close()
+	return pdfStream("/Filter /FlateDecode", buf.String())
 }
 
 // Content streams for the PDF fixtures. The octal \351 is é in
@@ -108,6 +119,17 @@ func TestParsePDF(t *testing.T) {
 				pdfStream("", `BT (outer) Tj ET`),
 			}),
 			want: []Page{{Text: "inner"}, {Text: "outer"}},
+		},
+		{
+			name: "a content stream compressed with FlateDecode",
+			data: writePDF([]string{
+				"<< /Type /Catalog /Pages 2 0 R >>",
+				"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+				"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+				zlibStream(`BT /F1 12 Tf 72 720 Td (Compressed caf\351) Tj ET`),
+				"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+			}),
+			want: []Page{{Text: "Compressed café"}},
 		},
 		{
 			name: "no pages",

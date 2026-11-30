@@ -37,10 +37,15 @@ func makeZip(t *testing.T, entries ...zipEntry) []byte {
 	return buf.Bytes()
 }
 
-// docxBody wraps body in a WordprocessingML document element.
+// docxBody wraps body in a transitional WordprocessingML document element.
 func docxBody(body string) string {
+	return docxBodyNS("http://schemas.openxmlformats.org/wordprocessingml/2006/main", body)
+}
+
+// docxBodyNS wraps body in a w:document element whose w: prefix is ns.
+func docxBodyNS(ns, body string) string {
 	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">` +
+		`<w:document xmlns:w="` + ns + `">` +
 		`<w:body>` + body + `</w:body></w:document>`
 }
 
@@ -104,6 +109,18 @@ func TestParseDOCX(t *testing.T) {
 				t.Errorf("parseDOCX() = %q, want %q", pages, want)
 			}
 		})
+	}
+}
+
+func TestParseDOCXStrictNamespace(t *testing.T) {
+	body := `<w:p><w:r><w:t>Strict</w:t><w:tab/><w:t>text</w:t></w:r></w:p><w:p><w:r><w:t>two</w:t></w:r></w:p>`
+	data := makeDOCX(t, docxBodyNS("http://purl.oclc.org/ooxml/wordprocessingml/main", body))
+	pages, err := parseDOCX(data, 1000)
+	if err != nil {
+		t.Fatalf("parseDOCX() error = %v", err)
+	}
+	if want := []Page{{Text: "Strict\ttext\ntwo"}}; !reflect.DeepEqual(pages, want) {
+		t.Errorf("parseDOCX() = %q, want %q", pages, want)
 	}
 }
 
@@ -180,6 +197,33 @@ func TestParseDOCXRefused(t *testing.T) {
 				return makeDOCX(t, `<w:document xmlns:w="x"><w:body><w:p>`)
 			},
 			want: knowledge.ErrUnparseable,
+		},
+		{
+			name: "root in another namespace",
+			data: func(t *testing.T) []byte {
+				return makeDOCX(t, docxBodyNS("urn:example:not-word", `<w:p><w:r><w:t>x</w:t></w:r></w:p>`))
+			},
+			want: knowledge.ErrUnparseable,
+		},
+		{
+			name: "root that is not a document",
+			data: func(t *testing.T) []byte {
+				return makeDOCX(t, `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>`)
+			},
+			want: knowledge.ErrUnparseable,
+		},
+		{
+			name: "root without a namespace",
+			data: func(t *testing.T) []byte { return makeDOCX(t, `<document><p><r><t>x</t></r></p></document>`) },
+			want: knowledge.ErrUnparseable,
+		},
+		{
+			name: "one text node over the limit",
+			data: func(t *testing.T) []byte {
+				return makeDOCX(t, docxBody(`<w:p><w:r><w:t>`+strings.Repeat("x", 99)+`</w:t><w:t>yy</w:t></w:r></w:p>`))
+			},
+			max:  100,
+			want: knowledge.ErrTextTooLarge,
 		},
 		{
 			name: "text over the limit",

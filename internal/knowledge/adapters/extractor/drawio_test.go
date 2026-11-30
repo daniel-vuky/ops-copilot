@@ -104,6 +104,15 @@ func TestParseDrawio(t *testing.T) {
 			want: twoPages[:1],
 		},
 		{
+			name: "not URL-encoded after a BOM and white space",
+			file: func(t *testing.T) string {
+				m := "\xef\xbb\xbf\n  <mxGraphModel><root><mxCell value=\"100%\"/>" +
+					`<mxCell value="&lt;span title=&quot;a&gt;b&quot;&gt;x&lt;/span&gt;"/></root></mxGraphModel>`
+				return mxfile(`<diagram name="Load">` + compressRaw(t, m) + `</diagram>`)
+			},
+			want: []Page{{Title: "Load", Text: "100%\nx"}},
+		},
+		{
 			name: "an empty diagram is an empty page",
 			file: func(*testing.T) string { return mxfile(`<diagram name="Blank" id="c"></diagram>`) },
 			want: []Page{{Title: "Blank"}},
@@ -181,6 +190,46 @@ func TestParseDrawioDecompressionBound(t *testing.T) {
 			t.Errorf("parseDrawio() error = %v, want ErrTextTooLarge", err)
 		}
 	})
+}
+
+func TestStripTags(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{in: `<span title="a>b">x</span>`, want: "x"},
+		{in: `<span title='a>b'>x</span>`, want: "x"},
+		{in: `a<!-- hidden <b>bold</b> -->b`, want: "ab"},
+		{in: `a<!-- never closed`, want: "a"},
+		{in: `keep <b>bold</b> and a < b`, want: "keep bold and a < b"},
+		{in: `<div>one</div><div>two</div>`, want: " one  two "},
+		{in: `<span title="never closed>x`, want: `<span title="never closed>x`},
+	}
+	for _, tt := range tests {
+		if got := stripTags(tt.in); got != tt.want {
+			t.Errorf("stripTags(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestCollapseSpace(t *testing.T) {
+	tests := []struct {
+		in    string
+		limit int64
+		want  string
+		ok    bool
+	}{
+		{in: "  a \t\n b\u00a0 c  ", limit: 100, want: "a b c", ok: true},
+		{in: "   ", limit: 0, want: "", ok: true},
+		{in: "a  b", limit: 3, want: "a b", ok: true},
+		{in: "a  bc", limit: 3, want: "", ok: false},
+		{in: "x", limit: -1, want: "", ok: false},
+	}
+	for _, tt := range tests {
+		got, ok := collapseSpace(tt.in, tt.limit)
+		if got != tt.want || ok != tt.ok {
+			t.Errorf("collapseSpace(%q, %d) = %q, %v, want %q, %v", tt.in, tt.limit, got, ok, tt.want, tt.ok)
+		}
+	}
 }
 
 func TestParseDrawioPageLimit(t *testing.T) {

@@ -168,12 +168,12 @@ func inflateDiagram(encoded string, pt *pageText, maxText int64) error {
 // not, and adds its labels to pt.
 func inflatedLabels(r io.Reader, pt *pageText) error {
 	buf := bufio.NewReader(r)
-	first, err := buf.Peek(1)
+	first, err := skipBOMAndSpace(buf)
 	if err != nil {
 		return errDrawio
 	}
 	var src io.Reader = buf
-	if first[0] != '<' {
+	if first != '<' {
 		src = &percentDecoder{r: buf}
 	}
 	dec := xml.NewDecoder(src)
@@ -185,6 +185,33 @@ func inflatedLabels(r io.Reader, pt *pageText) error {
 		return err
 	}
 	return labelsUntilEnd(dec, pt)
+}
+
+// utf8BOM is the byte order mark some tools write before XML.
+const utf8BOM = "\xef\xbb\xbf"
+
+// skipBOMAndSpace discards a UTF-8 byte order mark and XML white space at
+// the start of buf and returns the first byte left, unread.
+func skipBOMAndSpace(buf *bufio.Reader) (byte, error) {
+	if head, _ := buf.Peek(len(utf8BOM)); string(head) == utf8BOM {
+		if _, err := buf.Discard(len(utf8BOM)); err != nil {
+			return 0, err
+		}
+	}
+	for {
+		head, err := buf.Peek(1)
+		if err != nil {
+			return 0, err
+		}
+		switch head[0] {
+		case ' ', '\t', '\r', '\n':
+			if _, err := buf.Discard(1); err != nil {
+				return 0, err
+			}
+		default:
+			return head[0], nil
+		}
+	}
 }
 
 // labelsUntilEnd reads dec up to the end of the element whose start was
@@ -252,17 +279,22 @@ func (p *pageText) element(se xml.StartElement) error {
 	return nil
 }
 
-// add appends label, cleaned, as a line; an empty label is skipped.
+// add appends label, cleaned, as a line; an empty label is skipped. It
+// returns knowledge.ErrTextTooLarge as soon as the cleaned label passes
+// what is left of the budget.
 func (p *pageText) add(label string) error {
-	label = cleanLabel(label)
+	sep := 0
+	if p.b.Len() > 0 {
+		sep = 1
+	}
+	label, ok := cleanLabel(label, p.budget.left-int64(sep))
+	if !ok {
+		return knowledge.ErrTextTooLarge
+	}
 	if label == "" {
 		return nil
 	}
-	n := len(label)
-	if p.b.Len() > 0 {
-		n++
-	}
-	if err := p.budget.take(n); err != nil {
+	if err := p.budget.take(sep + len(label)); err != nil {
 		return err
 	}
 	if p.b.Len() > 0 {
@@ -275,10 +307,33 @@ func (p *pageText) add(label string) error {
 func (p *pageText) String() string { return p.b.String() }
 
 // cleanLabel strips HTML tags from a label, decodes its entities and
-// collapses its white space, so a label fits on one line.
-func cleanLabel(s string) string {
-	s = html.UnescapeString(stripTags(s))
-	return strings.Join(strings.Fields(s), " ")
+// collapses its white space, so a label fits on one line. It reports false
+// as soon as the cleaned label would pass limit bytes.
+func cleanLabel(s string, limit int64) (string, bool) {
+	return collapseSpace(html.UnescapeString(stripTags(s)), limit)
+}
+
+// collapseSpace trims s and replaces each run of white space in it with
+// one space, in one pass. It reports false as soon as the result would
+// pass limit bytes.
+func collapseSpace(s string, limit int64) (string, bool) {
+	var b strings.Builder
+	space := false
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			space = b.Len() > 0
+			continue
+		}
+		if space {
+			b.WriteByte(' ')
+			space = false
+		}
+		b.WriteRune(r)
+		if int64(b.Len()) > limit {
+			return "", false
+		}
+	}
+	return b.String(), true
 }
 
 // blockTags are the HTML elements whose tags separate words in a label.
@@ -288,8 +343,10 @@ var blockTags = map[string]bool{
 	"h1": true, "h2": true, "h3": true, "h4": true, "h5": true, "h6": true,
 }
 
-// stripTags removes HTML tags from s, writing a space for a block tag. A
-// '<' that does not start a tag, as in "a < b", is kept.
+// stripTags removes HTML tags and comments from s, writing a space for a
+// block tag. A '>' inside a quoted attribute value does not end a tag. A
+// '<' that does not start a tag, as in "a < b", is kept, and so is a tag
+// that is never closed; a comment that is never closed runs to the end.
 func stripTags(s string) string {
 	if !strings.Contains(s, "<") {
 		return s
@@ -300,7 +357,15 @@ func stripTags(s string) string {
 			b.WriteByte(s[i])
 			continue
 		}
-		end := strings.IndexByte(s[i:], '>')
+		if strings.HasPrefix(s[i:], "<!--") {
+			end := strings.Index(s[i+len("<!--"):], "-->")
+			if end < 0 {
+				break
+			}
+			i += len("<!--") + end + len("-->") - 1
+			continue
+		}
+		end := tagEnd(s[i:])
 		if end < 0 {
 			b.WriteString(s[i:])
 			break
@@ -311,6 +376,26 @@ func stripTags(s string) string {
 		i += end
 	}
 	return b.String()
+}
+
+// tagEnd returns the index of the '>' that closes the tag at the start of
+// tag, skipping single- and double-quoted attribute values, or -1.
+func tagEnd(tag string) int {
+	var quote byte
+	for i := 1; i < len(tag); i++ {
+		c := tag[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '>':
+			return i
+		}
+	}
+	return -1
 }
 
 // startsTag reports whether c, after a '<', starts an HTML tag.
