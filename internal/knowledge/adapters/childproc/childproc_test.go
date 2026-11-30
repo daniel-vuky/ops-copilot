@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -134,9 +135,36 @@ func runHelper(mode string, args []string) int {
 		return 0
 	case "empty":
 		return 0
-	case "toomany":
-		texts := make([]string, maxPages+1)
-		writePages(texts...)
+	case "pages":
+		n, err := strconv.Atoi(args[0])
+		if err != nil {
+			return 1
+		}
+		writePages(make([]string, n)...)
+		return 0
+	case "exacttext":
+		n, err := strconv.Atoi(args[0])
+		if err != nil {
+			return 1
+		}
+		_, _ = fmt.Fprintf(os.Stdout, `{"pages":[{"title":%q,"text":%q}]}`,
+			strings.Repeat("t", n/2), strings.Repeat("x", n-n/2))
+		return 0
+	case "atcap":
+		// A valid object padded with white space to exactly n bytes.
+		n, err := strconv.Atoi(args[0])
+		if err != nil {
+			return 1
+		}
+		obj := `{"pages":[{"title":"","text":"x"}]}`
+		_, _ = os.Stdout.WriteString(obj + strings.Repeat(" ", n-len(obj)))
+		return 0
+	case "pgid":
+		writePages(strconv.Itoa(syscall.Getpgrp()), strconv.Itoa(os.Getpid()))
+		return 0
+	case "selfterm":
+		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		time.Sleep(time.Hour)
 		return 0
 	case "bigtext":
 		n, err := strconv.Atoi(args[0])
@@ -366,7 +394,8 @@ func TestExtractChildFailures(t *testing.T) {
 		{"no pages", "nopages", nil, 0, knowledge.ErrBadOutput},
 		{"unknown field", "unknownfield", nil, 0, knowledge.ErrBadOutput},
 		{"empty stdout", "empty", nil, 0, knowledge.ErrBadOutput},
-		{"too many pages", "toomany", nil, 64 << 10, knowledge.ErrTooManyPages},
+		{"too many pages", "pages", []string{strconv.Itoa(maxPages + 1)}, 64 << 10, knowledge.ErrTooManyPages},
+		{"stdout one byte past the cap", "atcap", []string{strconv.Itoa(4*testMax + 1)}, 0, knowledge.ErrBadOutput},
 		{"text over the limit, under the cap", "bigtext", []string{strconv.Itoa(testMax)}, 0, knowledge.ErrTextTooLarge},
 		{"exit 3 cannot be parsed", "exit3", []string{knowledge.ReasonUnparseable}, 0, knowledge.ErrUnparseable},
 		{"exit 3 text too large", "exit3", []string{knowledge.ReasonTextTooLarge}, 0, knowledge.ErrTextTooLarge},
@@ -379,7 +408,8 @@ func TestExtractChildFailures(t *testing.T) {
 		{"exit 3 reason past 4 KiB", "exit3noise", []string{knowledge.ReasonTooManyPages}, 0, knowledge.ErrUnparseable},
 		{"exit 7", "exit7marker", nil, 0, knowledge.ErrBadOutput},
 		{"exit 2", "nosuchmode", nil, 0, knowledge.ErrBadOutput},
-		{"signal the parent did not send", "selfkill", nil, 0, knowledge.ErrBadOutput},
+		{"SIGKILL the parent did not send", "selfkill", nil, 0, knowledge.ErrBadOutput},
+		{"SIGTERM the parent did not send", "selfterm", nil, 0, knowledge.ErrBadOutput},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -404,6 +434,85 @@ func TestExtractChildFailures(t *testing.T) {
 				t.Errorf("error %q contains the child's stderr", err)
 			}
 		})
+	}
+}
+
+func TestExtractAcceptsOutputAtTheLimits(t *testing.T) {
+	t.Run("text exactly the limit", func(t *testing.T) {
+		t.Parallel()
+		pages, err := extract(t, runner(t, "exacttext", strconv.Itoa(testMax)), "")
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		if len(pages) != 1 || len(pages[0].Title)+len(pages[0].Text) != testMax {
+			t.Errorf("pages = %d, want one page of %d bytes", len(pages), testMax)
+		}
+	})
+	t.Run("exactly 5,000 pages", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		pages, err := runner(t, "pages", strconv.Itoa(maxPages)).Extract(ctx, knowledge.TypeMarkdown, strings.NewReader(""), 64<<10)
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		if len(pages) != maxPages || pages[maxPages-1].Number != maxPages {
+			t.Errorf("got %d pages, want %d numbered up to %d", len(pages), maxPages, maxPages)
+		}
+	})
+	t.Run("stdout exactly the cap", func(t *testing.T) {
+		t.Parallel()
+		pages, err := extract(t, runner(t, "atcap", strconv.Itoa(4*testMax)), "")
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		if got, want := pageTexts(pages), []string{"x"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("pages = %q, want %q", got, want)
+		}
+	})
+}
+
+func TestExtractChildHasItsOwnProcessGroup(t *testing.T) {
+	pages, err := extract(t, runner(t, "pgid"), "")
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	got := pageTexts(pages)
+	if len(got) != 2 {
+		t.Fatalf("pages = %q, want the child's pgid and pid", got)
+	}
+	if got[0] != got[1] {
+		t.Errorf("child pgid = %s, want its own pid %s", got[0], got[1])
+	}
+	if parent := strconv.Itoa(syscall.Getpgrp()); got[0] == parent {
+		t.Errorf("child pgid = %s, the parent's group; want its own", got[0])
+	}
+}
+
+func TestDiedOfSIGKILL(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(mode string) error {
+		cmd := &exec.Cmd{Path: exe, Args: []string{exe, "-test.run=^TestHelperChild$", "--", mode}}
+		return cmd.Run()
+	}
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"not an exit", errors.New("pipe failed"), false},
+		{"SIGKILL", run("selfkill"), true},
+		{"SIGTERM", run("selfterm"), false},
+		{"exit 7", run("exit7marker"), false},
+	}
+	for _, tt := range tests {
+		if got := diedOfSIGKILL(tt.err); got != tt.want {
+			t.Errorf("%s: diedOfSIGKILL(%v) = %v, want %v", tt.name, tt.err, got, tt.want)
+		}
 	}
 }
 
@@ -531,6 +640,20 @@ func TestExtractTimeLimit(t *testing.T) {
 	}
 	if !knowledge.IsPermanent(err) {
 		t.Errorf("IsPermanent(%v) = false, want true", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("Extract took %v, want about 300ms", d)
+	}
+}
+
+func TestExtractTimeLimitWhileStdinIsBlocked(t *testing.T) {
+	// The child reads none of the 8 MiB, so the stdin copy is blocked on
+	// a full pipe when the time limit kills it.
+	r := New(Options{Command: helper(t, "sleep"), TimeLimit: 300 * time.Millisecond})
+	start := time.Now()
+	_, err := extract(t, r, strings.Repeat("x", 8<<20))
+	if !errors.Is(err, knowledge.ErrTimeLimit) {
+		t.Fatalf("Extract() error = %v, want %v", err, knowledge.ErrTimeLimit)
 	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("Extract took %v, want about 300ms", d)

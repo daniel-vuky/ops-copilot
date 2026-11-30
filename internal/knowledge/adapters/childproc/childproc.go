@@ -132,7 +132,9 @@ func defaultCommand(typ knowledge.Type, maxText int64) (string, []string) {
 //     is not one strict JSON object;
 //   - a transient error when the child cannot start or r cannot be read.
 //
-// The child's stderr never appears in an error.
+// The child runs in its own process group. A limit kill is reported only
+// when the child died of SIGKILL; ctx's error is reported whenever ctx
+// caused a kill. The child's stderr never appears in an error.
 func (r *Runner) Extract(ctx context.Context, typ knowledge.Type, in io.Reader, maxText int64) ([]knowledge.Page, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -159,13 +161,21 @@ func (r *Runner) Extract(ctx context.Context, typ knowledge.Type, in io.Reader, 
 		Stdout:    stdout,
 		Stderr:    stderr,
 		WaitDelay: waitDelay,
+		// Its own process group, so that a signal sent to the server's
+		// group, such as SIGINT from a terminal, does not reach it.
+		SysProcAttr: &syscall.SysProcAttr{Setpgid: true},
 	}
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("childproc: start the child: %w", err)
 	}
 
 	killedFor, waitErr := r.supervise(ctx, cmd, stdout.overflow)
-	if killedFor != nil {
+	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(killedFor, ctxErr) {
+		return nil, ctxErr
+	}
+	// A kill is the cause only when the child died of SIGKILL; a child
+	// that exited by itself first is judged by its own exit.
+	if killedFor != nil && diedOfSIGKILL(waitErr) {
 		return nil, killedFor
 	}
 	if err := stdin.err(); err != nil {
@@ -180,10 +190,21 @@ func (r *Runner) Extract(ctx context.Context, typ knowledge.Type, in io.Reader, 
 	return decode(stdout.bytes(), maxText)
 }
 
+// diedOfSIGKILL reports whether waitErr is the exit of a child killed by
+// SIGKILL.
+func diedOfSIGKILL(waitErr error) bool {
+	var ee *exec.ExitError
+	if !errors.As(waitErr, &ee) {
+		return false
+	}
+	ws, ok := ee.Sys().(syscall.WaitStatus)
+	return ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL
+}
+
 // supervise waits for cmd to exit, killing it when ctx ends, at the time
 // limit, when its VmRSS passes the memory limit or when overflow fires.
-// killedFor is the error of the first kill (ctx's error or a sentinel),
-// nil when the child exited by itself; waitErr is cmd.Wait's result.
+// killedFor is the reason of the first kill sent (ctx's error or a
+// sentinel), nil when none was; waitErr is cmd.Wait's result.
 func (r *Runner) supervise(ctx context.Context, cmd *exec.Cmd, overflow <-chan struct{}) (killedFor, waitErr error) {
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
@@ -197,8 +218,7 @@ func (r *Runner) supervise(ctx context.Context, cmd *exec.Cmd, overflow <-chan s
 	kill := func(reason error) {
 		if killedFor == nil {
 			killedFor = reason
-			// ErrProcessDone only means it has already exited.
-			_ = cmd.Process.Kill()
+			killGroup(cmd.Process)
 		}
 	}
 	for {
@@ -219,6 +239,15 @@ func (r *Runner) supervise(ctx context.Context, cmd *exec.Cmd, overflow <-chan s
 			overflow = nil
 		}
 	}
+}
+
+// killGroup sends SIGKILL to the child's process group, which the child
+// leads (Setpgid), then through the process handle. The handle is the
+// fallback when the group kill fails, and it never reaches another
+// process; ErrProcessDone only means the child has already exited.
+func killGroup(p *os.Process) {
+	_ = syscall.Kill(-p.Pid, syscall.SIGKILL)
+	_ = p.Kill()
 }
 
 // vmRSS returns the VmRSS of pid in bytes, from <ProcRoot>/<pid>/status.
