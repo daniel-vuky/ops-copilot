@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,9 +81,31 @@ func (g *gatedTx) Write(ctx context.Context, fn func(ctx context.Context) error)
 
 // gatedBlobs runs afterStage once the inner Stage has returned, before the
 // service takes its lock. Remove, which runs under the lock, has no gate.
+// publishErr, when set, is returned by Publish after the inner Publish ran,
+// with the inner created flag.
 type gatedBlobs struct {
 	knowledge.BlobStore
 	afterStage hook
+
+	mu         sync.Mutex
+	publishErr error
+}
+
+func (g *gatedBlobs) Publish(st knowledge.Staged) (bool, error) {
+	created, err := g.BlobStore.Publish(st)
+	g.mu.Lock()
+	forced := g.publishErr
+	g.mu.Unlock()
+	if forced != nil {
+		return created, errors.Join(err, forced)
+	}
+	return created, err
+}
+
+func (g *gatedBlobs) setPublishErr(err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.publishErr = err
 }
 
 func (g *gatedBlobs) Stage(r io.Reader, limit int64) (knowledge.Staged, error) {
@@ -94,9 +117,11 @@ func (g *gatedBlobs) Stage(r io.Reader, limit int64) (knowledge.Staged, error) {
 }
 
 // recordingJobs wraps the real scheduler: it records Stop calls and can
-// force an Enqueue or Cancel error.
+// force an Enqueue or Cancel error. beforeEnqueueErr runs once, before a
+// forced Enqueue error is returned.
 type recordingJobs struct {
-	inner *jobs.Scheduler
+	inner            *jobs.Scheduler
+	beforeEnqueueErr hook
 
 	mu         sync.Mutex
 	enqueueErr error
@@ -111,6 +136,9 @@ func (r *recordingJobs) Enqueue(ctx context.Context, kind string, payload []byte
 	err := r.enqueueErr
 	r.mu.Unlock()
 	if err != nil {
+		if h := r.beforeEnqueueErr.take(); h != nil {
+			h()
+		}
 		return 0, err
 	}
 	return r.inner.Enqueue(ctx, kind, payload, opts...)
@@ -170,6 +198,7 @@ type env struct {
 	blobs *gatedBlobs
 	tx    *gatedTx
 	jobs  *recordingJobs
+	t     *testing.T
 	svc   *knowledge.Service
 }
 
@@ -220,19 +249,26 @@ func newEnv(t *testing.T, maxFile, maxTotal int64) *env {
 		blobs: &gatedBlobs{BlobStore: bs},
 		tx:    &gatedTx{inner: db},
 		jobs:  &recordingJobs{inner: sched},
+		t:     t,
 	}
-	e.svc = knowledge.NewService(knowledge.ServiceDeps{
+	e.svc = e.service(maxFile, maxTotal, e.blobs, e.tx)
+	return e
+}
+
+// service returns another Service on e's repository, jobs and clock, with
+// its own limits, blob store and transactor (and so its own lock).
+func (e *env) service(maxFile, maxTotal int64, blobs knowledge.BlobStore, tx store.Transactor) *knowledge.Service {
+	return knowledge.NewService(knowledge.ServiceDeps{
 		Repo:          e.repo,
-		Blobs:         e.blobs,
-		Extractor:     noExtractor{t},
+		Blobs:         blobs,
+		Extractor:     noExtractor{e.t},
 		Jobs:          e.jobs,
-		Tx:            e.tx,
-		Clock:         clk,
+		Tx:            tx,
+		Clock:         fixedClock{svcNow},
 		MaxFileBytes:  maxFile,
 		MaxTotalBytes: maxTotal,
-		Logger:        logger,
+		Logger:        slog.New(slog.DiscardHandler),
 	})
-	return e
 }
 
 func sha(b []byte) string {
@@ -506,6 +542,22 @@ func TestUploadPreCheckWithContentLength(t *testing.T) {
 			t.Errorf("err = %v, want ErrTooLarge", err)
 		}
 	})
+	t.Run("too large wins over a full library", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t, 100, 100)
+		e.upload(t, ana, "full.md", bytes.Repeat([]byte("f"), 100))
+		_, err := e.svc.Upload(t.Context(), ana, "a.md", failReader{t}, 100+mib+1)
+		if !errors.Is(err, knowledge.ErrTooLarge) {
+			t.Errorf("err = %v, want ErrTooLarge", err)
+		}
+	})
+	t.Run("quota at the bound is read", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t, 2000, 1000)
+		if _, err := e.svc.Upload(t.Context(), ana, "a.md", strings.NewReader("ok"), 1000+mib); err != nil {
+			t.Errorf("err = %v", err)
+		}
+	})
 }
 
 func TestUploadStageBoundWithoutContentLength(t *testing.T) {
@@ -558,6 +610,21 @@ func TestUploadQuotaLeftZeroRefusesUnread(t *testing.T) {
 	}
 }
 
+// A library already over its limit, as after DOCUMENT_MAX_TOTAL_MB was
+// lowered, refuses every upload unread.
+func TestUploadLibraryOverLimitRefusesUnread(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, 1000, 10000)
+	e.upload(t, ana, "big.md", bytes.Repeat([]byte("b"), 100))
+	lower := e.service(1000, 50, e.blobs, e.tx)
+	for _, cl := range []int64{-1, 0, 10} {
+		_, err := lower.Upload(t.Context(), ana, "a.md", failReader{t}, cl)
+		if !errors.Is(err, knowledge.ErrQuotaExceeded) {
+			t.Errorf("content length %d: err = %v, want ErrQuotaExceeded", cl, err)
+		}
+	}
+}
+
 func TestUploadDuplicate(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, 1000, 10000)
@@ -603,6 +670,52 @@ func TestUploadWriteFailureRemovesCreatedBlob(t *testing.T) {
 	}
 	if left := e.tmpEntries(t); len(left) != 0 {
 		t.Errorf(".tmp holds %v", left)
+	}
+}
+
+// Publish created the final name but reports an error: the upload removes
+// the name it created.
+func TestUploadPublishErrorRemovesCreatedName(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, 1000, 10000)
+	boom := errors.New("sync failed")
+	e.blobs.setPublishErr(boom)
+	body := []byte("published, then failed")
+
+	if _, err := e.svc.Upload(t.Context(), ana, "a.md", bytes.NewReader(body), -1); !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want %v", err, boom)
+	}
+	if e.blobExists(t, sha(body)) {
+		t.Error("final name created by the failed Publish is still there")
+	}
+	if _, ok, err := e.repo.LiveByHash(t.Context(), sha(body)); err != nil || ok {
+		t.Errorf("row recorded: ok=%v err=%v", ok, err)
+	}
+	if left := e.tmpEntries(t); len(left) != 0 {
+		t.Errorf(".tmp holds %v", left)
+	}
+}
+
+// The request ends inside the Write, which then fails: the removal of the
+// created final name does not depend on the request's context.
+func TestUploadWriteFailureRemovesBlobOnCancelledContext(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, 1000, 10000)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	boom := errors.New("enqueue failed")
+	e.jobs.beforeEnqueueErr.set(cancel)
+	e.jobs.setEnqueueErr(boom)
+	body := []byte("cancelled mid-write")
+
+	if _, err := e.svc.Upload(ctx, ana, "a.md", bytes.NewReader(body), -1); !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want %v", err, boom)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("context not cancelled by the wrapper")
+	}
+	if e.blobExists(t, sha(body)) {
+		t.Error("blob kept after the request context ended")
 	}
 }
 
@@ -923,6 +1036,136 @@ func TestSweep(t *testing.T) {
 		t.Errorf(".tmp holds %v", left)
 	}
 	e.assertLiveBlobs(t)
+}
+
+// Sweep never runs with a live set it could not read: it removes nothing.
+func TestSweepWithoutLiveSetRemovesNothing(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, 1000, 10000)
+	live := e.upload(t, ana, "live.md", []byte("live"))
+	tmp := filepath.Join(e.dir, "uploads", ".tmp", "upload-1")
+	if err := os.WriteFile(tmp, []byte("t"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if err := e.svc.Sweep(ctx); err == nil {
+		t.Fatal("Sweep succeeded without a live set")
+	}
+	if !e.blobExists(t, live.Hash) {
+		t.Error("live blob removed")
+	}
+	if _, err := os.Lstat(tmp); err != nil {
+		t.Errorf("temp file: %v", err)
+	}
+}
+
+// probe records, for each step of the wrappers below, whether the one lock
+// of ADR 0008 §1 is held at that moment.
+type probe struct {
+	held   func() bool
+	events []string
+}
+
+func (p *probe) note(step string) {
+	state := ":unlocked"
+	if p.held() {
+		state = ":locked"
+	}
+	p.events = append(p.events, step+state)
+}
+
+// take returns the steps recorded so far and clears them.
+func (p *probe) take() []string {
+	ev := p.events
+	p.events = nil
+	return ev
+}
+
+// probeBlobs notes every change to the upload folder before making it.
+type probeBlobs struct {
+	knowledge.BlobStore
+	p *probe
+}
+
+func (b probeBlobs) Stage(r io.Reader, limit int64) (knowledge.Staged, error) {
+	b.p.note("stage")
+	return b.BlobStore.Stage(r, limit)
+}
+
+func (b probeBlobs) Publish(st knowledge.Staged) (bool, error) {
+	b.p.note("publish")
+	return b.BlobStore.Publish(st)
+}
+
+func (b probeBlobs) Remove(hash string) error {
+	b.p.note("remove")
+	return b.BlobStore.Remove(hash)
+}
+
+func (b probeBlobs) Sweep(live func(string) bool) error {
+	b.p.note("sweep")
+	return b.BlobStore.Sweep(live)
+}
+
+// probeTx notes when a Write starts and when it has returned.
+type probeTx struct {
+	inner store.Transactor
+	p     *probe
+}
+
+func (x probeTx) Write(ctx context.Context, fn func(context.Context) error) error {
+	x.p.note("write")
+	err := x.inner.Write(ctx, fn)
+	x.p.note("written")
+	return err
+}
+
+// The lock of ADR 0008 §1 covers Publish with the recording Write, every
+// removal and the sweep, and nothing else: not Stage, not the delete's
+// Write.
+func TestLockScope(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, 1000, 10000)
+	p := &probe{}
+	svc := e.service(1000, 10000, probeBlobs{e.blobs, p}, probeTx{e.db, p})
+	p.held = svc.LockHeld
+	check := func(what string, want ...string) {
+		t.Helper()
+		if got := p.take(); !slices.Equal(got, want) {
+			t.Errorf("%s: %v, want %v", what, got, want)
+		}
+	}
+
+	d, err := svc.Upload(t.Context(), ana, "a.md", strings.NewReader("x"), -1)
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	check("upload", "stage:unlocked", "publish:locked", "write:locked", "written:locked")
+	if svc.LockHeld() {
+		t.Error("lock held after Upload")
+	}
+
+	e.jobs.setEnqueueErr(errors.New("enqueue failed"))
+	if _, err := svc.Upload(t.Context(), ana, "b.md", strings.NewReader("y"), -1); err == nil {
+		t.Fatal("Upload succeeded")
+	}
+	e.jobs.setEnqueueErr(nil)
+	check("failed upload", "stage:unlocked", "publish:locked", "write:locked", "written:locked", "remove:locked")
+
+	if err := svc.Delete(t.Context(), ana, d.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	check("delete", "write:unlocked", "written:unlocked", "remove:locked")
+
+	if err := svc.Sweep(t.Context()); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	check("sweep", "sweep:locked")
+	if svc.LockHeld() {
+		t.Error("lock held at the end")
+	}
 }
 
 func TestListReturnsUsage(t *testing.T) {

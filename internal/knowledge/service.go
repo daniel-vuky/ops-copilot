@@ -118,21 +118,18 @@ func (s *Service) Upload(ctx context.Context, p auth.Principal, rawName string, 
 		return Document{}, err
 	}
 
+	// The file limit is checked first, so a file over it is too_large
+	// even when the library is full.
+	if contentLength > s.maxFile+bodySlack {
+		return Document{}, ErrTooLarge
+	}
 	used, err := s.repo.LiveBytes(ctx)
 	if err != nil {
 		return Document{}, fmt.Errorf("knowledge: upload: %w", err)
 	}
 	quotaLeft := s.maxTotal - used
-	if quotaLeft <= 0 {
+	if quotaLeft <= 0 || contentLength >= 0 && contentLength-bodySlack > quotaLeft {
 		return Document{}, ErrQuotaExceeded
-	}
-	if contentLength >= 0 {
-		if contentLength > s.maxFile+bodySlack {
-			return Document{}, ErrTooLarge
-		}
-		if contentLength-bodySlack > quotaLeft {
-			return Document{}, ErrQuotaExceeded
-		}
 	}
 
 	staged, err := s.blobs.Stage(body, min(s.maxFile, quotaLeft))
@@ -309,13 +306,15 @@ func (s *Service) List(ctx context.Context) ([]Document, Usage, error) {
 // once at start, before the scheduler and the HTTP listener, since it
 // removes the temporary files of uploads in flight.
 func (s *Service) Sweep(ctx context.Context) error {
+	// The lock is taken before the live set is read, so no upload can add a
+	// hash between the read and the removals.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	live, err := s.repo.LiveHashes(ctx)
 	if err != nil {
 		// Never sweep with a live set that may be missing hashes.
 		return fmt.Errorf("knowledge: sweep: %w", err)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.blobs.Sweep(func(hash string) bool {
 		_, ok := live[hash]
 		return ok
