@@ -87,3 +87,14 @@ body { margin: 0; }
 /* ---------- Page placeholders ---------- */
 .oc-page .card-b { margin: 0; }
 .oc-page-id { padding-top: 0; }
+
+/* ---------- Knowledge (design/ui/Knowledge.dc.html) ---------- */
+.oc-kn-upload { display: flex; flex-direction: column; gap: 12px; }
+.oc-kn-note { margin: 0; }
+.oc-drop-over { border-color: var(--brand-blue, #295CA9); background: rgba(229, 236, 246, 0.85); }
+.oc-kn-status { display: flex; flex-direction: column; gap: 4px; }
+.oc-kn-status p { margin: 0; overflow-wrap: anywhere; }
+.oc-skel-line { height: 14px; }
+.oc-doc-name { overflow-wrap: anywhere; }
+.oc-doc-reason { margin-top: 4px; }
+.oc-doc-actions { white-space: nowrap; }

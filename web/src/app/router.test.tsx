@@ -1,3 +1,4 @@
+import { QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
@@ -5,10 +6,16 @@ import {
   RouterProvider,
   type RouteObject,
 } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UserProvider } from "../auth/UserContext";
-import { testMe } from "../test/fetch";
+import { mockFetch, never, testMe } from "../test/fetch";
+import { queryClient } from "./queryClient";
 import { routes } from "./router";
+
+// Screens that load data (Knowledge) stay loading: no request is answered.
+beforeEach(() => {
+  mockFetch(() => never());
+});
 
 /** Renders the app's routes in a memory router at path, as the gate does for a signed-in person. */
 function renderAt(path: string, routeList: RouteObject[] = routes) {
@@ -16,9 +23,11 @@ function renderAt(path: string, routeList: RouteObject[] = routes) {
   return {
     router,
     ...render(
-      <UserProvider value={{ user: testMe, signOut: async () => {} }}>
-        <RouterProvider router={router} />
-      </UserProvider>,
+      <QueryClientProvider client={queryClient}>
+        <UserProvider value={{ user: testMe, signOut: async () => {} }}>
+          <RouterProvider router={router} />
+        </UserProvider>
+      </QueryClientProvider>,
     ),
   };
 }
@@ -35,7 +44,6 @@ describe("routes", () => {
     ["/investigations/42", "Operate", "Investigation", "42"],
     ["/cve", "Operate", "CVE"],
     ["/cve/findings/7", "Operate", "CVE finding", "7"],
-    ["/knowledge", "Operate", "Knowledge"],
     ["/knowledge/documents/abc", "Operate", "Document", "abc"],
     ["/projects", "Configure", "Projects"],
     ["/settings", "Configure", "Settings"],
@@ -53,6 +61,16 @@ describe("routes", () => {
     if (id !== undefined) {
       expect(screen.getByText(id)).toBeInTheDocument();
     }
+  });
+
+  it("/knowledge renders the Knowledge screen in the shell", () => {
+    const { container } = renderAt("/knowledge");
+
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Knowledge");
+    expect(crumb(container)?.textContent).toBe("Operate");
+    expect(document.title).toBe("Knowledge · Ops Copilot");
+    expect(screen.getByRole("heading", { level: 2, name: "Add documents" })).toBeInTheDocument();
+    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
   });
 
   it("an unknown path renders Page not found with no crumb", () => {
