@@ -7,24 +7,53 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	_ "modernc.org/sqlite" // registers the "sqlite" driver for fixtures
 
+	"github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/extractor"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/jobs"
 )
 
 // waitTimeout bounds every wait in these tests.
 const waitTimeout = 2 * time.Second
+
+// oomCheckType is a parser type registered only in this test binary. Its
+// one page is the child's own /proc/self/oom_score_adj, so a test can read
+// it from a real child.
+const oomCheckType = "oomcheck"
+
+func init() {
+	extractor.Register(oomCheckType, func(io.Reader, int64) ([]extractor.Page, error) {
+		b, err := os.ReadFile("/proc/self/oom_score_adj")
+		if err != nil {
+			return nil, err
+		}
+		return []extractor.Page{{Text: strings.TrimSpace(string(b))}}, nil
+	})
+}
+
+// TestMain makes the test binary the extraction child when it is started as
+// "<test binary> extract <type> <max text bytes>", as the parent starts
+// os.Executable(). It returns before m.Run, so no test runs in the child.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "extract" {
+		os.Exit(run(context.Background(), os.Args[1:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
+	}
+	os.Exit(m.Run())
+}
 
 func TestVersionString(t *testing.T) {
 	if got, want := versionString(), "ops-copilot dev"; got != want {
@@ -106,7 +135,7 @@ func serveUntilHealthy(t *testing.T, env func(string) string) (code int, stdout,
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan int, 1)
-	go func() { done <- run(ctx, nil, env, stdout, stderr) }()
+	go func() { done <- run(ctx, nil, env, nil, stdout, stderr) }()
 
 	tr := &http.Transport{}
 	t.Cleanup(tr.CloseIdleConnections)
@@ -170,7 +199,7 @@ func TestRunExitCodes(t *testing.T) {
 			name:       "unknown argument",
 			args:       []string{"bogus"},
 			wantCode:   2,
-			wantStderr: "usage: ops-copilot",
+			wantStderr: "usage: ops-copilot [version | extract <type> <max text bytes>]\n",
 		},
 		{
 			name:       "missing configuration",
@@ -184,7 +213,7 @@ func TestRunExitCodes(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			keepDefaultLogger(t)
 			var stdout, stderr bytes.Buffer
-			code := run(context.Background(), tt.args, envOf(tt.env), &stdout, &stderr)
+			code := run(context.Background(), tt.args, envOf(tt.env), nil, &stdout, &stderr)
 			if code != tt.wantCode {
 				t.Errorf("run() = %d, want %d (stderr %q)", code, tt.wantCode, stderr.String())
 			}
@@ -263,7 +292,7 @@ func TestRunListenError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
 	defer cancel()
 	var stdout, stderr bytes.Buffer
-	if code := run(ctx, nil, env, &stdout, &stderr); code != 1 {
+	if code := run(ctx, nil, env, nil, &stdout, &stderr); code != 1 {
 		t.Fatalf("run() = %d, want 1 (stdout %q)", code, stdout.String())
 	}
 
@@ -371,7 +400,7 @@ func TestRunRefusesNewerSchema(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
 	defer cancel()
 	var stdout, stderr bytes.Buffer
-	if code := run(ctx, nil, env, &stdout, &stderr); code != 1 {
+	if code := run(ctx, nil, env, nil, &stdout, &stderr); code != 1 {
 		t.Fatalf("run() = %d, want 1 (stdout %q)", code, stdout.String())
 	}
 
@@ -502,7 +531,7 @@ func TestRunJobRecoveryFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
 	defer cancel()
 	var stdout, stderr bytes.Buffer
-	if code := run(ctx, nil, env, &stdout, &stderr); code != 1 {
+	if code := run(ctx, nil, env, nil, &stdout, &stderr); code != 1 {
 		t.Fatalf("run() = %d, want 1 (stdout %q)", code, stdout.String())
 	}
 
@@ -649,4 +678,114 @@ func TestRunWarnsWithoutAdmins(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRunExtract checks that "extract" is dispatched before the
+// configuration is read, raises oom_score_adj and runs the extractor on
+// stdin.
+func TestRunExtract(t *testing.T) {
+	oomFile := filepath.Join(t.TempDir(), "oom_score_adj")
+	if err := os.WriteFile(oomFile, []byte("0"), 0o600); err != nil {
+		t.Fatalf("write %s: %v", oomFile, err)
+	}
+	prev := oomScoreAdjPath
+	oomScoreAdjPath = oomFile
+	t.Cleanup(func() { oomScoreAdjPath = prev })
+	getenv := func(k string) string {
+		t.Fatalf("extract read the environment variable %s", k)
+		return ""
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"extract", "markdown", "100"}, getenv,
+		strings.NewReader("# Runbook <b>&</b>"), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run() = %d, want 0 (stderr %q)", code, stderr.String())
+	}
+	if want := `{"pages":[{"title":"","text":"# Runbook <b>&</b>"}]}` + "\n"; stdout.String() != want {
+		t.Errorf("stdout = %q, want %q", stdout.String(), want)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want it empty", stderr.String())
+	}
+	got, err := os.ReadFile(oomFile) //nolint:gosec // G304: a file in t.TempDir()
+	if err != nil {
+		t.Fatalf("read %s: %v", oomFile, err)
+	}
+	if string(got) != "1000" {
+		t.Errorf("oom_score_adj = %q, want %q", got, "1000")
+	}
+
+	t.Run("bad arguments", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"extract", "markdown"}, getenv,
+			strings.NewReader(""), &stdout, &stderr)
+		if code != 2 {
+			t.Errorf("run() = %d, want 2", code)
+		}
+		if want := "usage: ops-copilot extract <type> <max text bytes>\n"; stderr.String() != want {
+			t.Errorf("stderr = %q, want %q", stderr.String(), want)
+		}
+	})
+}
+
+// startChild runs this test binary as the extraction child, the way ADR
+// 0008 §5 starts it: os.Executable(), working directory "/", environment
+// exactly GOMEMLIMIT=400MiB and the file on stdin.
+func startChild(t *testing.T, stdin string, args ...string) (code int, stdout, stderr string) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, append([]string{"extract"}, args...)...) //nolint:gosec // G204: this test binary with fixed test arguments
+	cmd.Dir = "/"
+	cmd.Env = []string{"GOMEMLIMIT=400MiB"}
+	cmd.Stdin = strings.NewReader(stdin)
+	var out, errOut bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errOut
+	err = cmd.Run()
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+	case errors.As(err, &exitErr):
+		code = exitErr.ExitCode()
+	default:
+		t.Fatalf("run child: %v", err)
+	}
+	return code, out.String(), errOut.String()
+}
+
+// TestExtractChild runs a real child process.
+func TestExtractChild(t *testing.T) {
+	t.Run("markdown", func(t *testing.T) {
+		code, stdout, stderr := startChild(t, "# Title\n<i>body</i>\n", "markdown", "100")
+		if code != 0 {
+			t.Fatalf("child exit = %d, want 0 (stderr %q)", code, stderr)
+		}
+		if want := `{"pages":[{"title":"","text":"# Title\n<i>body</i>\n"}]}` + "\n"; stdout != want {
+			t.Errorf("stdout = %q, want %q", stdout, want)
+		}
+	})
+	t.Run("refused file", func(t *testing.T) {
+		code, stdout, stderr := startChild(t, "bad \xff", "markdown", "100")
+		if code != 3 || stdout != "" || stderr != "cannot be parsed\n" {
+			t.Errorf("child = (%d, %q, %q), want (3, \"\", %q)", code, stdout, stderr, "cannot be parsed\n")
+		}
+	})
+	t.Run("raises oom_score_adj", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("oom_score_adj exists only on Linux")
+		}
+		code, stdout, stderr := startChild(t, "", oomCheckType, "100")
+		if code != 0 {
+			t.Fatalf("child exit = %d, want 0 (stderr %q)", code, stderr)
+		}
+		if want := `{"pages":[{"title":"","text":"1000"}]}` + "\n"; stdout != want {
+			t.Errorf("stdout = %q, want %q", stdout, want)
+		}
+	})
 }

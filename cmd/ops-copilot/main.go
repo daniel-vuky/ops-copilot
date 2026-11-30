@@ -3,7 +3,8 @@
 // DATA_DIR, requeues the jobs a previous run left running, and serves the
 // public HTTP port, with the embedded SPA for every UI path, beside the job
 // scheduler until SIGINT or SIGTERM; "ops-copilot version" prints its
-// version.
+// version; "ops-copilot extract <type> <max text bytes>" is the document
+// extraction child of ADR 0008 §5.
 package main
 
 import (
@@ -24,6 +25,7 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/auth/adapters/google"
 	"github.com/daniel-vuky/ops-copilot/internal/auth/adapters/httpapi"
 	authsqlite "github.com/daniel-vuky/ops-copilot/internal/auth/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/extractor"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/clock"
@@ -46,7 +48,12 @@ const (
 )
 
 // usage is printed to stderr for an unknown command line.
-const usage = "usage: ops-copilot [version]"
+const usage = "usage: ops-copilot [version | extract <type> <max text bytes>]"
+
+// oomScoreAdjPath is where the extraction child raises its own
+// oom_score_adj, so that the kernel kills it before the server (ADR 0008
+// §5). Tests point it at a temporary file.
+var oomScoreAdjPath = "/proc/self/oom_score_adj"
 
 // googleTimeout bounds every request the binary makes to Google.
 const googleTimeout = 10 * time.Second
@@ -61,7 +68,7 @@ func main() {
 	// After the first signal, restore the default handling so a second one
 	// kills the process even if the shutdown hangs.
 	context.AfterFunc(ctx, stop)
-	code := run(ctx, os.Args[1:], os.Getenv, os.Stdout, os.Stderr)
+	code := run(ctx, os.Args[1:], os.Getenv, os.Stdin, os.Stdout, os.Stderr)
 	stop()
 	os.Exit(code)
 }
@@ -72,17 +79,25 @@ func main() {
 // that fails to open (including a schema newer than this binary), a job
 // recovery failure, an HTTP handler setup failure, a listen error, a server
 // or shutdown error, a scheduler error or a store close error, 2 for a usage
-// error. The server and the
+// error. "extract" is dispatched before the configuration is read: it
+// raises the process's oom_score_adj and returns extractor.Run's status for
+// the file on stdin. The server and the
 // scheduler run side by side; when either stops, the other is stopped too.
 // The store is closed on every path after it opens, once both have
 // returned. The server serves the SPA embedded by package web; a binary
 // built without a frontend build logs a warning and serves the placeholder
 // page instead.
-func run(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) (code int) {
+func run(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer) (code int) {
 	switch {
 	case len(args) == 1 && args[0] == "version":
 		_, _ = fmt.Fprintln(stdout, versionString())
 		return exitOK
+	case len(args) >= 1 && args[0] == "extract":
+		// The child reads no configuration (ADR 0008 §5). Raising
+		// oom_score_adj needs no privilege; where it fails (not Linux) the
+		// other limits still apply, so the error is ignored.
+		_ = os.WriteFile(oomScoreAdjPath, []byte("1000"), 0o600)
+		return extractor.Run(stdin, stdout, stderr, args[1:])
 	case len(args) != 0:
 		_, _ = fmt.Fprintln(stderr, usage)
 		return exitUsage
