@@ -8,7 +8,10 @@ import (
 )
 
 // Bounds on the font data read for one PDF page, so that a crafted font
-// table costs bounded time and memory.
+// table costs bounded time and memory. The caps bound the entries read and
+// kept, not the library's cost of re-parsing an indirect object each time
+// it is accessed; that cost is bounded by the extraction child's time and
+// memory limits (ADR 0008 §5).
 const (
 	// maxWidthFonts is the number of fonts per page whose width data is
 	// parsed; later fonts have unknown widths but still decode.
@@ -16,14 +19,15 @@ const (
 	// maxSimpleWidths is the number of /Widths entries read for a simple
 	// font, one per single-byte code.
 	maxSimpleWidths = 256
-	// maxCIDRanges and maxCIDWidths cap the entries and the widths of a
-	// Type0 descendant's /W array; a font past either cap has unknown
-	// widths.
-	maxCIDRanges = 65536
-	maxCIDWidths = 65536
-	// maxPageWidthData caps the ranges plus widths kept for all the fonts
-	// of a page; a font that would pass it has unknown widths.
-	maxPageWidthData = 65536
+	// maxWidthData caps the width data of one font and of all the fonts of
+	// a page, counted as ranges plus widths: each /W entry is a range, each
+	// number in a "c [w…]" array and each /Widths entry a width. A font
+	// past it, or that would bring its page past it, has unknown widths.
+	maxWidthData = 65536
+	// maxGlyphWidth bounds the magnitude of a width, in thousandths of an
+	// em, so that sums of widths stay finite. A font with a larger width
+	// has unknown widths.
+	maxGlyphWidth = 1e6
 	// maxCID is the largest two-byte code.
 	maxCID = 0xFFFF
 	// defaultCIDWidth is the width of a code not in /W when the
@@ -98,24 +102,30 @@ func newPageFonts(resources pdf.Value) *pageFonts {
 }
 
 // get returns the font the page names name; it is never nil. A name the
-// page's /Font does not hold gives missingFont and is not cached. Every
-// other name is cached with its decoder, so a ToUnicode CMap is parsed once
-// per page. Width data is parsed for the first maxWidthFonts fonts only and
-// kept while the page stays within maxPageWidthData; other fonts have
-// unknown widths.
+// page's /Font does not hold gives missingFont and is not cached; an entry
+// that is not a dictionary gives missingFont too, cached under its name.
+// Every other name is cached with its decoder, so a ToUnicode CMap is
+// parsed once per page; a panic from the decoder propagates and fails the
+// page. Width data is parsed for the first maxWidthFonts fonts only and
+// kept while the page stays within maxWidthData; other fonts, and fonts
+// whose width data cannot be read, have unknown widths.
 func (pf *pageFonts) get(name string) *pdfFont {
 	if f, ok := pf.fonts[name]; ok {
 		return f
 	}
 	v := pf.dict.Key(name)
+	if v.IsNull() {
+		return missingFont
+	}
 	if v.Kind() != pdf.Dict {
+		pf.fonts[name] = missingFont
 		return missingFont
 	}
 	lib := pdf.Font{V: v}
 	f := &pdfFont{enc: lib.Encoder()}
 	if pf.widthFonts < maxWidthFonts {
 		pf.widthFonts++
-		if w := parseFontWidths(v); w != nil && w.size <= maxPageWidthData-pf.widthData {
+		if w := readFontWidths(v); w != nil && w.size <= maxWidthData-pf.widthData {
 			pf.widthData += w.size
 			f.widths = w
 		}
@@ -124,8 +134,22 @@ func (pf *pageFonts) get(name string) *pdfFont {
 	return f
 }
 
+// readFontWidths is parseFontWidths with a panic from the library, such as
+// one from a damaged /Widths or /FontDescriptor object, read as unknown
+// widths: the page loses spacing, not its text. The recovered value is
+// dropped, since library panics quote file bytes.
+func readFontWidths(font pdf.Value) (fw *fontWidths) {
+	defer func() {
+		if recover() != nil {
+			fw = nil
+		}
+	}()
+	return parseFontWidths(font)
+}
+
 // fontWidths are the glyph widths of a font, in thousandths of an em,
-// read once from the font dictionary.
+// read once from the font dictionary. Every width is finite and at most
+// maxGlyphWidth in magnitude.
 type fontWidths struct {
 	cid    bool      // codes are two bytes (Type0, Identity-H)
 	first  int       // simple: the code of simple[0]
@@ -147,8 +171,9 @@ type cidSpan struct {
 // /FontDescriptor /MissingWidth, default 0. A font with no /Widths has
 // unknown widths. A Type0 font with /Encoding /Identity-H reads its first
 // descendant's /W and /DW; see parseCIDWidths. Any other font has unknown
-// widths. Font.Width and Font.Widths are never called: they re-read the
-// dictionary for every code.
+// widths, and so has a font with a width that is not a number or is
+// larger than maxGlyphWidth. Font.Width and Font.Widths are never called:
+// they re-read the dictionary for every code.
 func parseFontWidths(font pdf.Value) *fontWidths {
 	switch font.Key("Subtype").Name() {
 	case "Type3":
@@ -173,7 +198,11 @@ func parseSimpleWidths(font pdf.Value) *fontWidths {
 	if arr.Kind() != pdf.Array {
 		return nil
 	}
-	fw := &fontWidths{dflt: finiteOr(font.Key("FontDescriptor").Key("MissingWidth"), 0)}
+	dflt, ok := defaultWidth(font.Key("FontDescriptor").Key("MissingWidth"), 0)
+	if !ok {
+		return nil
+	}
+	fw := &fontWidths{dflt: dflt}
 	first, last := font.Key("FirstChar").Int64(), font.Key("LastChar").Int64()
 	n := int64(arr.Len())
 	if first > maxSimpleWidths-1 || first <= -n { // no entry for codes 0 to 255
@@ -187,7 +216,9 @@ func parseSimpleWidths(font pdf.Value) *fontWidths {
 	fw.first = int(lo)
 	fw.simple = make([]float64, hi-lo+1)
 	for i := range fw.simple {
-		fw.simple[i] = finiteOr(arr.Index(int(lo-first)+i), 0)
+		if fw.simple[i], ok = glyphWidth(arr.Index(int(lo-first) + i)); !ok {
+			return nil
+		}
 	}
 	fw.size = len(fw.simple)
 	return fw
@@ -197,19 +228,22 @@ func parseSimpleWidths(font pdf.Value) *fontWidths {
 // forms of /W are read: "c [w1 w2 …]" and "cfirst clast w". Each entry is
 // clamped to codes 0 to maxCID, and the later entry wins where entries
 // overlap. Codes no entry covers have /DW, default defaultCIDWidth. A /W
-// with more than maxCIDRanges entries or more than maxCIDWidths widths in
-// "c [w…]" arrays, or that is not well formed, gives unknown widths.
+// past maxWidthData, or that is not well formed, gives unknown widths.
 func parseCIDWidths(desc pdf.Value) *fontWidths {
-	fw := &fontWidths{cid: true, dflt: finiteOr(desc.Key("DW"), defaultCIDWidth)}
+	dflt, ok := defaultWidth(desc.Key("DW"), defaultCIDWidth)
+	if !ok {
+		return nil
+	}
+	fw := &fontWidths{cid: true, dflt: dflt}
 	arr := desc.Key("W")
 	n := arr.Len()
 	var spans []cidSpan
-	ranges, widths := 0, 0
+	size := 0 // ranges plus widths
 	for i := 0; i < n; {
-		if ranges == maxCIDRanges {
+		if size == maxWidthData {
 			return nil
 		}
-		ranges++
+		size++
 		c, ok := cidCode(arr.Index(i))
 		if !ok {
 			return nil
@@ -217,13 +251,17 @@ func parseCIDWidths(desc pdf.Value) *fontWidths {
 		next := arr.Index(i + 1)
 		if next.Kind() == pdf.Array {
 			m := next.Len()
-			if m > maxCIDWidths-widths {
+			if m > maxWidthData-size {
 				return nil
 			}
-			widths += m
+			size += m
 			for j := range m {
+				w, ok := glyphWidth(next.Index(j))
+				if !ok {
+					return nil
+				}
 				if code := c + int64(j); code >= 0 && code <= maxCID {
-					spans = append(spans, cidSpan{int(code), int(code), finiteOr(next.Index(j), 0)})
+					spans = append(spans, cidSpan{int(code), int(code), w})
 				}
 			}
 			i += 2
@@ -233,7 +271,7 @@ func parseCIDWidths(desc pdf.Value) *fontWidths {
 		if !ok {
 			return nil
 		}
-		w, ok := finite(arr.Index(i + 2))
+		w, ok := glyphWidth(arr.Index(i + 2))
 		if !ok {
 			return nil
 		}
@@ -243,7 +281,7 @@ func parseCIDWidths(desc pdf.Value) *fontWidths {
 		i += 3
 	}
 	fw.spans = resolveSpans(spans)
-	fw.size = ranges + widths
+	fw.size = size
 	return fw
 }
 
@@ -313,7 +351,8 @@ func resolveSpans(spans []cidSpan) []cidSpan {
 // measure returns the sum of the widths of the codes in raw, in thousandths
 // of an em, the number of codes and the number of single-byte codes 32.
 // Type0 codes are two bytes, a trailing odd byte is ignored, and none is a
-// single-byte 32.
+// single-byte 32. fw must not be nil. The sum is finite, since every width
+// is at most maxGlyphWidth in magnitude.
 func (fw *fontWidths) measure(raw string) (sumW0 float64, codes, spaces int) {
 	if fw.cid {
 		for i := 0; i+1 < len(raw); i += 2 {
@@ -345,6 +384,25 @@ func (fw *fontWidths) cidWidth(c int) float64 {
 	return fw.dflt
 }
 
+// glyphWidth returns v as a width if it is a finite integer or real of at
+// most maxGlyphWidth in magnitude.
+func glyphWidth(v pdf.Value) (float64, bool) {
+	f, ok := finite(v)
+	if !ok || math.Abs(f) > maxGlyphWidth {
+		return 0, false
+	}
+	return f, true
+}
+
+// defaultWidth returns the width v, or dflt if v is null. It reports false
+// if v is present but not a valid width.
+func defaultWidth(v pdf.Value, dflt float64) (float64, bool) {
+	if v.IsNull() {
+		return dflt, true
+	}
+	return glyphWidth(v)
+}
+
 // finite returns v as a number if it is a finite integer or real.
 func finite(v pdf.Value) (float64, bool) {
 	if k := v.Kind(); k != pdf.Integer && k != pdf.Real {
@@ -355,13 +413,4 @@ func finite(v pdf.Value) (float64, bool) {
 		return 0, false
 	}
 	return f, true
-}
-
-// finiteOr returns v as a number if it is a finite integer or real, and
-// dflt otherwise.
-func finiteOr(v pdf.Value, dflt float64) float64 {
-	if f, ok := finite(v); ok {
-		return f
-	}
-	return dflt
 }
