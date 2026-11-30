@@ -1,0 +1,496 @@
+package extractor
+
+import (
+	"bytes"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/ledongthuc/pdf"
+)
+
+// pdfValue returns object 2 of a PDF whose catalog (object 1) points to it
+// as /X, so that it can be read like any other value of an opened file.
+// extraObjs become objects 3, 4, and so on.
+func pdfValue(t *testing.T, obj string, extraObjs ...string) pdf.Value {
+	t.Helper()
+	objs := append([]string{"<< /Type /Catalog /X 2 0 R >>", obj}, extraObjs...)
+	data := writePDF(objs)
+	r, err := pdf.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("pdf.NewReader() error = %v", err)
+	}
+	v := r.Trailer().Key("Root").Key("X")
+	if v.IsNull() {
+		t.Fatal("object 2 is null")
+	}
+	return v
+}
+
+// fontValue returns the font dictionary fontDict as pdfValue does; its
+// references to extraObjs start at 3 0 R.
+func fontValue(t *testing.T, fontDict string, extraObjs ...string) pdf.Value {
+	t.Helper()
+	return pdfValue(t, fontDict, extraObjs...)
+}
+
+// measured is the result of fontWidths.measure.
+type measured struct {
+	sum           float64
+	codes, spaces int
+}
+
+func measure(fw *fontWidths, raw string) measured {
+	sum, codes, spaces := fw.measure(raw)
+	return measured{sum, codes, spaces}
+}
+
+// numbers returns n copies of s separated by spaces.
+func numbers(n int, s string) string {
+	return strings.TrimSuffix(strings.Repeat(s+" ", n), " ")
+}
+
+func TestFontWidthsSimple(t *testing.T) {
+	const widths = `/FirstChar 32 /LastChar 34 /Widths [250 500 600]`
+	tests := []struct {
+		name  string
+		font  string
+		extra []string
+		raw   string
+		want  measured
+	}{
+		{
+			name: "codes in range",
+			font: `<< /Type /Font /Subtype /TrueType ` + widths + ` >>`,
+			raw:  " !\"",
+			want: measured{1350, 3, 1},
+		},
+		{
+			name:  "code outside the range uses MissingWidth",
+			font:  `<< /Type /Font /Subtype /TrueType ` + widths + ` /FontDescriptor 3 0 R >>`,
+			extra: []string{`<< /Type /FontDescriptor /MissingWidth 400 >>`},
+			raw:   "A",
+			want:  measured{400, 1, 0},
+		},
+		{
+			name: "code outside the range without MissingWidth is 0",
+			font: `<< /Type /Font /Subtype /TrueType ` + widths + ` >>`,
+			raw:  "A ",
+			want: measured{250, 2, 1},
+		},
+		{
+			name: "LastChar ends the range before the array does",
+			font: `<< /Type /Font /Subtype /Type1 /FirstChar 32 /LastChar 32 /Widths [250 500] >>`,
+			raw:  " !",
+			want: measured{250, 2, 1},
+		},
+		{
+			name: "array ends the range before LastChar does",
+			font: `<< /Type /Font /Subtype /Type1 /FirstChar 32 /LastChar 40 /Widths [250] >>`,
+			raw:  " !",
+			want: measured{250, 2, 1},
+		},
+		{
+			name:  "real widths and indirect entries",
+			font:  `<< /Type /Font /Subtype /Type1 /FirstChar 65 /LastChar 66 /Widths [250.5 3 0 R] >>`,
+			extra: []string{"500"},
+			raw:   "AB",
+			want:  measured{750.5, 2, 0},
+		},
+		{
+			name: "empty string",
+			font: `<< /Type /Font /Subtype /TrueType ` + widths + ` >>`,
+			raw:  "",
+			want: measured{0, 0, 0},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fw := parseFontWidths(fontValue(t, tt.font, tt.extra...))
+			if fw == nil {
+				t.Fatal("parseFontWidths() = nil, want widths")
+			}
+			if got := measure(fw, tt.raw); got != tt.want {
+				t.Errorf("measure(%q) = %+v, want %+v", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFontWidthsSimpleUnknown(t *testing.T) {
+	tests := map[string]string{
+		"no Widths":        `<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>`,
+		"Widths not array": `<< /Type /Font /Subtype /Type1 /FirstChar 32 /LastChar 32 /Widths 250 >>`,
+		"Type3":            `<< /Type /Font /Subtype /Type3 /FirstChar 32 /LastChar 32 /Widths [250] >>`,
+		"not a dictionary": `[1 2 3]`,
+	}
+	for name, font := range tests {
+		t.Run(name, func(t *testing.T) {
+			if fw := parseFontWidths(fontValue(t, font)); fw != nil {
+				t.Errorf("parseFontWidths() = %+v, want nil", fw)
+			}
+		})
+	}
+}
+
+// TestFontWidthsSimpleCap checks that at most 256 /Widths entries are
+// read. A code past 255 cannot occur in a simple font, so the slice length
+// is asserted instead of a measure.
+func TestFontWidthsSimpleCap(t *testing.T) {
+	tests := []struct {
+		name string
+		font string
+		want int
+	}{
+		{"300 entries from 0", `/FirstChar 0 /LastChar 299 /Widths [` + numbers(300, "500") + `]`, 256},
+		{"256 entries from 0", `/FirstChar 0 /LastChar 255 /Widths [` + numbers(256, "500") + `]`, 256},
+		{"FirstChar past 255", `/FirstChar 256 /LastChar 300 /Widths [500]`, 0},
+		{"negative FirstChar", `/FirstChar -2 /LastChar 1 /Widths [100 200 300 400]`, 2},
+		{"LastChar before FirstChar", `/FirstChar 40 /LastChar 30 /Widths [500]`, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fw := parseFontWidths(fontValue(t, `<< /Type /Font /Subtype /Type1 `+tt.font+` >>`))
+			if fw == nil {
+				t.Fatal("parseFontWidths() = nil, want widths")
+			}
+			if len(fw.simple) != tt.want {
+				t.Errorf("len(simple) = %d, want %d", len(fw.simple), tt.want)
+			}
+		})
+	}
+
+	// A negative FirstChar keeps only the entries of codes 0 and up.
+	fw := parseFontWidths(fontValue(t, `<< /Type /Font /Subtype /Type1 /FirstChar -2 /LastChar 1 /Widths [100 200 300 400] >>`))
+	if got, want := measure(fw, "\x00\x01\x02"), (measured{700, 3, 0}); got != want {
+		t.Errorf("measure() = %+v, want %+v", got, want)
+	}
+}
+
+// type0 returns a Type0 Identity-H font whose descendant (object 3) has the
+// entries desc.
+func type0(t *testing.T, desc string) *fontWidths {
+	t.Helper()
+	return parseFontWidths(fontValue(t,
+		`<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts [3 0 R] >>`,
+		`<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X `+desc+` >>`,
+	))
+}
+
+func TestFontWidthsType0(t *testing.T) {
+	tests := []struct {
+		name string
+		desc string
+		raw  string
+		want measured
+	}{
+		{
+			name: "both W forms and DW",
+			desc: `/W [1 [500 600] 10 20 700] /DW 900`,
+			raw:  "\x00\x01\x00\x02\x00\x0f\x00\x30",
+			want: measured{500 + 600 + 700 + 900, 4, 0},
+		},
+		{
+			name: "later entry wins on overlap",
+			desc: `/W [1 [500] 1 1 800]`,
+			raw:  "\x00\x01",
+			want: measured{800, 1, 0},
+		},
+		{
+			name: "later entry wins inside an earlier range",
+			desc: `/W [0 10 100 5 [500 600] 7 7 700]`,
+			raw:  "\x00\x04\x00\x05\x00\x06\x00\x07\x00\x08",
+			want: measured{100 + 500 + 600 + 700 + 100, 5, 0},
+		},
+		{
+			name: "earlier entry kept where the later one does not reach",
+			desc: `/W [5 [500 600 700] 0 5 100]`,
+			raw:  "\x00\x05\x00\x06\x00\x07",
+			want: measured{100 + 600 + 700, 3, 0},
+		},
+		{
+			name: "unsorted ranges",
+			desc: `/W [100 [300] 1 [200]]`,
+			raw:  "\x00\x01\x00\x64\x00\x02",
+			want: measured{200 + 300 + 1000, 3, 0},
+		},
+		{
+			name: "odd trailing byte ignored",
+			desc: `/W [1 [500]]`,
+			raw:  "\x00\x01\x00",
+			want: measured{500, 1, 0},
+		},
+		{
+			name: "space byte is not a space code",
+			desc: `/W [32 [250]]`,
+			raw:  "\x00\x20",
+			want: measured{250, 1, 0},
+		},
+		{
+			name: "DW absent defaults to 1000",
+			desc: `/W [1 [500]]`,
+			raw:  "\x00\x02",
+			want: measured{1000, 1, 0},
+		},
+		{
+			name: "no W",
+			desc: `/DW 300`,
+			raw:  "\xff\xff",
+			want: measured{300, 1, 0},
+		},
+		{
+			name: "ranges clamped to 0 to 65535",
+			desc: `/W [-5 2 400 65534 70000 600 -1 [1 2 3]]`,
+			raw:  "\x00\x00\x00\x01\x00\x02\x00\x03\xff\xfe\xff\xff",
+			want: measured{2 + 3 + 400 + 1000 + 600 + 600, 6, 0},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fw := type0(t, tt.desc)
+			if fw == nil {
+				t.Fatal("parseFontWidths() = nil, want widths")
+			}
+			if got := measure(fw, tt.raw); got != tt.want {
+				t.Errorf("measure(%q) = %+v, want %+v", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFontWidthsType0Unknown(t *testing.T) {
+	const desc = `<< /Type /Font /Subtype /CIDFontType2 /W [1 [500]] >>`
+	tests := []struct {
+		name  string
+		font  string
+		extra []string
+	}{
+		{
+			name:  "Identity-V",
+			font:  `<< /Type /Font /Subtype /Type0 /Encoding /Identity-V /DescendantFonts [3 0 R] >>`,
+			extra: []string{desc},
+		},
+		{
+			name:  "other CMap name",
+			font:  `<< /Type /Font /Subtype /Type0 /Encoding /UniGB-UCS2-H /DescendantFonts [3 0 R] >>`,
+			extra: []string{desc},
+		},
+		{
+			name:  "embedded CMap",
+			font:  `<< /Type /Font /Subtype /Type0 /Encoding 4 0 R /DescendantFonts [3 0 R] >>`,
+			extra: []string{desc, pdfStream("/Type /CMap", "")},
+		},
+		{
+			name: "no descendant",
+			font: `<< /Type /Font /Subtype /Type0 /Encoding /Identity-H >>`,
+		},
+		{
+			name:  "W code not a number",
+			font:  `<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [3 0 R] >>`,
+			extra: []string{`<< /Type /Font /Subtype /CIDFontType2 /W [/a [500]] >>`},
+		},
+		{
+			name:  "W truncated",
+			font:  `<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [3 0 R] >>`,
+			extra: []string{`<< /Type /Font /Subtype /CIDFontType2 /W [1 [500] 2 3] >>`},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if fw := parseFontWidths(fontValue(t, tt.font, tt.extra...)); fw != nil {
+				t.Errorf("parseFontWidths() = %+v, want nil", fw)
+			}
+		})
+	}
+}
+
+func TestFontWidthsType0Caps(t *testing.T) {
+	tests := []struct {
+		name string
+		w    string
+		nil  bool
+	}{
+		{"65536 ranges", numbers(maxCIDRanges, "0 0 500"), false},
+		{"65537 ranges", numbers(maxCIDRanges+1, "0 0 500"), true},
+		{"65536 widths in one range", "0 [" + numbers(maxCIDWidths, "500") + "]", false},
+		{"65537 widths in one range", "0 [" + numbers(maxCIDWidths+1, "500") + "]", true},
+		{"65537 widths over two ranges", "0 [" + numbers(maxCIDWidths, "500") + "] 0 [500]", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fw := type0(t, "/W ["+tt.w+"]")
+			if (fw == nil) != tt.nil {
+				t.Fatalf("parseFontWidths() nil = %t, want %t", fw == nil, tt.nil)
+			}
+		})
+	}
+}
+
+func TestPageResources(t *testing.T) {
+	const font = `<< /Type /Font /Subtype /Type1 /BaseFont /Found >>`
+	// chain returns a page whose Resources sit on its n-th ancestor.
+	chain := func(n int) pdf.Value {
+		objs := make([]string, 0, n+1)
+		for i := range n {
+			objs = append(objs, fmt.Sprintf("<< /Type /Pages /Parent %d 0 R >>", i+4)) // object i+3
+		}
+		page := "<< /Type /Page /Parent 3 0 R >>"
+		if n == 0 {
+			page = "<< /Type /Page /Resources << /Font << /F1 3 0 R >> >> >>"
+		} else {
+			objs[n-1] = fmt.Sprintf("<< /Type /Pages /Resources << /Font << /F1 %d 0 R >> >> >>", n+3)
+		}
+		return pdfValue(t, page, append(objs, font)...)
+	}
+	found := func(res pdf.Value) bool {
+		return res.Key("Font").Key("F1").Key("BaseFont").Name() == "Found"
+	}
+
+	t.Run("on the page", func(t *testing.T) {
+		if !found(pageResources(chain(0))) {
+			t.Error("Resources not found")
+		}
+	})
+	t.Run("inherited from the parent", func(t *testing.T) {
+		if !found(pageResources(chain(1))) {
+			t.Error("Resources not found")
+		}
+	})
+	t.Run("on the 64th ancestor", func(t *testing.T) {
+		if !found(pageResources(chain(maxPageTreeDepth))) {
+			t.Error("Resources not found")
+		}
+	})
+	t.Run("on the 65th ancestor", func(t *testing.T) {
+		if res := pageResources(chain(maxPageTreeDepth + 1)); !res.IsNull() {
+			t.Errorf("pageResources() = %v, want null", res)
+		}
+	})
+	t.Run("nearest wins", func(t *testing.T) {
+		page := pdfValue(t, "<< /Type /Page /Parent 3 0 R /Resources << /Font << /F1 4 0 R >> >> >>",
+			"<< /Type /Pages /Resources << /Font << /F1 5 0 R >> >> >>",
+			font,
+			`<< /Type /Font /Subtype /Type1 /BaseFont /Parent >>`,
+		)
+		if !found(pageResources(page)) {
+			t.Error("the page's own Resources not used")
+		}
+	})
+	t.Run("Parent cycle without Resources", func(t *testing.T) {
+		page := pdfValue(t, "<< /Type /Page /Parent 3 0 R >>", "<< /Type /Pages /Parent 2 0 R >>")
+		if res := pageResources(page); !res.IsNull() {
+			t.Errorf("pageResources() = %v, want null", res)
+		}
+	})
+	t.Run("no Resources", func(t *testing.T) {
+		if res := pageResources(pdfValue(t, "<< /Type /Page >>")); !res.IsNull() {
+			t.Errorf("pageResources() = %v, want null", res)
+		}
+	})
+}
+
+// fontsPage returns the Resources of a page whose /Font dictionary maps
+// each name to object 3, a WinAnsi font with widths for codes 32 to 34.
+func fontsPage(t *testing.T, names ...string) pdf.Value {
+	t.Helper()
+	var b strings.Builder
+	for _, n := range names {
+		fmt.Fprintf(&b, "/%s 3 0 R ", n)
+	}
+	return pdfValue(t, "<< /Font << "+b.String()+">> >>",
+		`<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 34 /Widths [250 500 600] >>`)
+}
+
+func TestPageFonts(t *testing.T) {
+	t.Run("known font", func(t *testing.T) {
+		pf := newPageFonts(fontsPage(t, "F1"))
+		f := pf.get("F1")
+		if f.widths == nil {
+			t.Fatal("widths = nil, want widths")
+		}
+		if got := f.enc.Decode("caf\xe9"); got != "café" {
+			t.Errorf("Decode() = %q, want %q", got, "café")
+		}
+		if got, want := measure(f.widths, " !"), (measured{750, 2, 1}); got != want {
+			t.Errorf("measure() = %+v, want %+v", got, want)
+		}
+	})
+	t.Run("same name twice", func(t *testing.T) {
+		pf := newPageFonts(fontsPage(t, "F1"))
+		if a, b := pf.get("F1"), pf.get("F1"); a != b {
+			t.Errorf("get() = %p then %p, want the same font", a, b)
+		}
+	})
+	t.Run("missing name", func(t *testing.T) {
+		pf := newPageFonts(fontsPage(t, "F1"))
+		f := pf.get("F9")
+		if f == nil {
+			t.Fatal("get() = nil")
+		}
+		if f != missingFont || f.widths != nil {
+			t.Errorf("get() = %+v, want the missing font", f)
+		}
+		if got := f.enc.Decode("caf\xe9"); got != "café" {
+			t.Errorf("Decode() = %q, want %q", got, "café")
+		}
+		if _, ok := pf.fonts["F9"]; ok {
+			t.Error("missing name was cached")
+		}
+	})
+	t.Run("no Resources", func(t *testing.T) {
+		if f := newPageFonts(pdf.Value{}).get("F1"); f != missingFont {
+			t.Errorf("get() = %+v, want the missing font", f)
+		}
+	})
+	t.Run("257 fonts", func(t *testing.T) {
+		names := make([]string, maxWidthFonts+1)
+		for i := range names {
+			names[i] = fmt.Sprintf("F%d", i)
+		}
+		pf := newPageFonts(fontsPage(t, names...))
+		for _, n := range names[:maxWidthFonts] {
+			if pf.get(n).widths == nil {
+				t.Fatalf("get(%q).widths = nil, want widths", n)
+			}
+		}
+		last := pf.get(names[maxWidthFonts])
+		if last == missingFont || last.widths != nil {
+			t.Errorf("font %d = %+v, want a font with unknown widths", maxWidthFonts+1, last)
+		}
+		if got := last.enc.Decode("caf\xe9"); got != "café" {
+			t.Errorf("Decode() = %q, want %q", got, "café")
+		}
+	})
+	t.Run("page width data cap", func(t *testing.T) {
+		// Each font holds 1 range and 32768 widths, so the second font
+		// would bring the page to 65538.
+		const desc = `<< /Type /Font /Subtype /CIDFontType2 /W [0 [%s]] >>`
+		res := pdfValue(t, "<< /Font << /F1 3 0 R /F2 4 0 R >> >>",
+			`<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [5 0 R] >>`,
+			`<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [6 0 R] >>`,
+			fmt.Sprintf(desc, numbers(1<<15, "500")),
+			fmt.Sprintf(desc, numbers(1<<15, "600")),
+		)
+		pf := newPageFonts(res)
+		if pf.get("F1").widths == nil {
+			t.Error("F1 widths = nil, want widths")
+		}
+		if pf.get("F2").widths != nil {
+			t.Error("F2 widths known, want nil past the page cap")
+		}
+	})
+}
+
+func TestMissingFontDecode(t *testing.T) {
+	tests := map[string]string{
+		"":         "",
+		"plain":    "plain",
+		"caf\xe9":  "café",
+		"\x00\xff": "\x00ÿ",
+	}
+	for raw, want := range tests {
+		if got := missingFont.enc.Decode(raw); got != want {
+			t.Errorf("Decode(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
