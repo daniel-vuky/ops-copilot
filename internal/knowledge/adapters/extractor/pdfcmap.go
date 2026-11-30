@@ -37,10 +37,14 @@ const (
 type cmapOutcome int
 
 const (
-	// cmapUnusable: no usable mapping, a stream the library cannot read,
-	// or a library panic while interpreting it.
+	// cmapUnusable: no usable mapping and no well-formed entry dropped for
+	// U+0000, a stream the library cannot read, or a library panic while
+	// interpreting it.
 	cmapUnusable cmapOutcome = iota
-	// cmapUsable: at least one mapping.
+	// cmapUsable: at least one mapping, or only well-formed entries
+	// mapping to U+0000 (a Skia subset whose glyphs have no Unicode): the
+	// CMap is then empty and every code reads U+FFFD or the font's
+	// fallback.
 	cmapUsable
 	// cmapCapped: a cap was passed; the CMap must not be handed to the
 	// library either, which would parse it with no cap.
@@ -241,7 +245,10 @@ type cmapParser struct {
 	limit  int // entries this CMap may read
 	used   int // entries read, dropped ones included
 	spaces int // codespace ranges read, dropped ones included
-	dict   pdf.Value
+	// zeros is true once a well-formed bfchar or array element was dropped
+	// for mapping to U+0000 alone.
+	zeros bool
+	dict  pdf.Value
 
 	block cmapBlock
 	depth int // stack depth at the block's begin…
@@ -251,9 +258,10 @@ type cmapParser struct {
 
 // parseToUnicode reads the ToUnicode CMap stream, with entries the entries
 // its page has left (spec A1). It returns the CMap when usable, the entries
-// it read, and its outcome. used counts every entry read whatever the
-// outcome, dropped ones and those of a capped or unusable CMap included,
-// and is never more than entries or maxCMapEntries. With no entries left
+// it read, and its outcome. A CMap whose only well-formed entries map to
+// U+0000 alone is usable and empty. used counts every entry read whatever
+// the outcome, dropped ones and those of a capped or unusable CMap
+// included, and is never more than entries or maxCMapEntries. With no entries left
 // the stream is not read and counts as capped. A value that is not a
 // stream is unusable, whatever is left. A panic from the library while
 // interpreting makes the CMap unusable; the recovered value is dropped,
@@ -279,7 +287,7 @@ func parseToUnicode(stream pdf.Value, entries int) (cm *toUnicode, used int, out
 		}
 	}()
 	pdf.Interpret(stream, p.do)
-	if !p.cm.finish() {
+	if !p.cm.finish() && !p.zeros {
 		return nil, p.used, cmapUnusable
 	}
 	return p.cm, p.used, cmapUsable
@@ -453,6 +461,7 @@ func (p *cmapParser) addCode(code uint32, n int, dst string) {
 	}
 	if cnt == 1 && p.cm.arena[off] == 0 {
 		p.cm.arena = p.cm.arena[:off]
+		p.zeros = true
 		return
 	}
 	p.cm.chars = append(p.cm.chars, cmapChar{code: code, off: off, n: uint8(n), cnt: cnt}) // #nosec G115 -- n is 1 to 4

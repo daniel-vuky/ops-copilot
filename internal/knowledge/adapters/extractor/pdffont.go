@@ -38,6 +38,10 @@ const (
 	// maxPageCMapEntries is the number of ToUnicode entries read for all
 	// the fonts of a page (spec A1).
 	maxPageCMapEntries = 4 * maxCMapEntries
+	// maxToUnicodeFonts is the number of fonts per page whose ToUnicode
+	// stream is parsed, like maxWidthFonts: a CMap that reads no entry
+	// still costs its stream. A later font's ToUnicode counts as capped.
+	maxToUnicodeFonts = 256
 )
 
 // pageResources returns the /Resources dictionary of page, or of its
@@ -106,6 +110,8 @@ type pageFonts struct {
 	keys map[string]bool
 	// cmapLeft is the number of ToUnicode entries the page may still read.
 	cmapLeft int
+	// cmapFonts is the number of ToUnicode streams the page parsed.
+	cmapFonts int
 }
 
 // newPageFonts returns the font cache of a page whose /Resources is
@@ -157,13 +163,16 @@ func (pf *pageFonts) get(name string) *pdfFont {
 
 // decoder returns the decoder of font (spec A1). A font whose /ToUnicode
 // is a CMap stream is read by parseToUnicode, with the entries the page has
-// left, and every entry it reads is charged to the page. A usable CMap
-// decodes the font through a cmapDecoder. The library never reads a
-// ToUnicode stream, since its reader has no caps: a capped CMap, one not
-// read because the page has no entries left, and an unusable one on a font
-// whose library decoder would read it (see libReadsToUnicode) decode
-// through an empty CMap, so every code takes the cmapDecoder's fallback.
-// Any other font keeps the library's decoder, as before.
+// left, and every entry it reads is charged to the page. A usable CMap, an
+// empty one whose entries all map to U+0000 included, decodes the font
+// through a cmapDecoder: such a Type3 font reads U+FFFD, not its
+// /Differences bytes. The library never reads a ToUnicode stream, since
+// its reader has no caps: a capped CMap, one not read because the page has
+// no entries left or already parsed maxToUnicodeFonts streams, and an
+// unusable one on a font whose library decoder would read it (see
+// libReadsToUnicode) decode through an empty CMap, so every code takes the
+// cmapDecoder's fallback. Any other font keeps the library's decoder, as
+// before.
 func (pf *pageFonts) decoder(font pdf.Value) pdf.TextEncoding {
 	cm, outcome, stream := pf.readToUnicode(font)
 	switch {
@@ -185,11 +194,13 @@ func libReadsToUnicode(font pdf.Value) bool {
 
 // readToUnicode parses the /ToUnicode of font, if it is a stream, and
 // charges the entries read to the page; stream reports whether it is one. A
-// font with no /ToUnicode stream is unusable and charges nothing. A panic
-// while resolving /ToUnicode is read as unusable and not a stream, so the
-// font keeps the library's decoder as before: an encoding that reads
-// /ToUnicode fails the page on it, as before; any other ignores it. The
-// recovered value is dropped, since library panics quote file bytes.
+// font with no /ToUnicode stream is unusable and charges nothing. Past the
+// page's first maxToUnicodeFonts streams, a stream is not read and counts
+// as capped. A panic while resolving /ToUnicode is read as unusable and not
+// a stream, so the font keeps the library's decoder as before: an encoding
+// that reads /ToUnicode fails the page on it, as before; any other ignores
+// it. The recovered value is dropped, since library panics quote file
+// bytes.
 func (pf *pageFonts) readToUnicode(font pdf.Value) (cm *toUnicode, outcome cmapOutcome, stream bool) {
 	defer func() {
 		if recover() != nil {
@@ -200,6 +211,10 @@ func (pf *pageFonts) readToUnicode(font pdf.Value) (cm *toUnicode, outcome cmapO
 	if v.Kind() != pdf.Stream {
 		return nil, cmapUnusable, false
 	}
+	if pf.cmapFonts == maxToUnicodeFonts {
+		return nil, cmapCapped, true
+	}
+	pf.cmapFonts++
 	cm, used, outcome := parseToUnicode(v, pf.cmapLeft)
 	pf.cmapLeft -= used
 	return cm, outcome, true

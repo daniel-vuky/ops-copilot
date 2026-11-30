@@ -841,6 +841,38 @@ func TestPageFontsCMapBudget(t *testing.T) {
 	}
 }
 
+// TestPageFontsToUnicodeStreamCap checks that a page parses the ToUnicode
+// streams of its first maxToUnicodeFonts fonts only: a later font's
+// ToUnicode counts as capped, is not read and charges nothing, so an
+// Identity-H font reads U+FFFD.
+func TestPageFontsToUnicodeStreamCap(t *testing.T) {
+	var names strings.Builder
+	for i := range maxToUnicodeFonts + 1 {
+		fmt.Fprintf(&names, "/F%d 3 0 R ", i)
+	}
+	// Every name is font 3, an Identity-H font whose ToUnicode, object 4,
+	// maps 0007 to A in one entry.
+	pf := newPageFonts(pdfValue(t, "<< /Font << "+names.String()+">> >>",
+		`<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /ToUnicode 4 0 R `+
+			`/DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X >>] >>`,
+		pdfStream("", cmapProgram(twoByteSpace+bfchars("<0007>", "<0041>")))))
+	for i := range maxToUnicodeFonts {
+		if got := pf.get(fmt.Sprintf("F%d", i)).enc.Decode("\x00\x07"); got != "A" {
+			t.Fatalf("get(F%d) Decode() = %q, want %q", i, got, "A")
+		}
+	}
+	if want := maxPageCMapEntries - maxToUnicodeFonts; pf.cmapLeft != want {
+		t.Errorf("cmapLeft = %d, want %d", pf.cmapLeft, want)
+	}
+	last := fmt.Sprintf("F%d", maxToUnicodeFonts)
+	if got := pf.get(last).enc.Decode("\x00\x07"); got != "\uFFFD" {
+		t.Errorf("get(%s) Decode() = %q, want %q", last, got, "\uFFFD")
+	}
+	if want := maxPageCMapEntries - maxToUnicodeFonts; pf.cmapLeft != want {
+		t.Errorf("cmapLeft after %s = %d, want %d", last, pf.cmapLeft, want)
+	}
+}
+
 // hostileCMap makes the library's uncapped readCmap allocate hundreds of
 // megabytes: it sizes its bfchar slice by the count. Our reader finds it
 // unusable.

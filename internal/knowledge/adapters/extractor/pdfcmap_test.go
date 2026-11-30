@@ -407,12 +407,15 @@ func TestParseToUnicode(t *testing.T) {
 			lookups: []cmapLookup{unmapped(0x01, 1), mapped(0x10, 1, "a"), mapped(0x11, 1, "b"), mapped(0x02, 1, "B")},
 		},
 		{
+			// The three pops take the pair and the dictionary begincmap
+			// pushed: endbfchar finds the stack one below the block's depth
+			// (k == -1) and reads nothing.
 			name: "operands popped below the block depth",
 			blocks: space1 + "1 beginbfchar\n<01> <0041>\npop pop pop\nendbfchar\n" +
 				bfchars("<02>", "<0042>"),
 			want:    cmapUsable,
 			used:    1,
-			lookups: []cmapLookup{unmapped(0x01, 1), unmapped(0x03, 1), mapped(0x02, 1, "B")},
+			lookups: []cmapLookup{unmapped(0x01, 1), mapped(0x02, 1, "B")},
 		},
 		{
 			name:    "lookup with a length outside 1 to 4",
@@ -446,8 +449,24 @@ func TestParseToUnicode(t *testing.T) {
 			want:   cmapUnusable,
 		},
 		{
-			name:   "every entry dropped is unusable",
-			blocks: space1 + bfchars("<01>", "<0000>", "<02>", "<004100>"),
+			// A Skia subset such as an Arabic one whose glyphs have no
+			// Unicode: the font has a ToUnicode, it just maps nothing.
+			name:    "only entries mapping to U+0000 is usable and empty",
+			blocks:  space1 + bfchars("<01>", "<0000>", "<02>", "<004100>"),
+			want:    cmapUsable,
+			used:    2,
+			lookups: []cmapLookup{unmapped(0x01, 1), unmapped(0x02, 1)},
+		},
+		{
+			name:    "only array elements mapping to U+0000 is usable and empty",
+			blocks:  space1 + "1 beginbfrange\n<01> <02> [<0000> <41>]\nendbfrange\n",
+			want:    cmapUsable,
+			used:    3,
+			lookups: []cmapLookup{unmapped(0x01, 1), unmapped(0x02, 1)},
+		},
+		{
+			name:   "every entry malformed is unusable",
+			blocks: space1 + bfchars("<02>", "<004100>", "<03>", "<41>"),
 			want:   cmapUnusable,
 			used:   2,
 		},

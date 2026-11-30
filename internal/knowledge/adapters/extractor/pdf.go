@@ -54,14 +54,19 @@ var errPDF = fmt.Errorf("%w: malformed PDF", knowledge.ErrUnparseable)
 //     for system fonts, CJK fallback and emoji included); a code the CMap
 //     does not map reads through the font's WinAnsi, MacRoman or
 //     /Differences encoding, or as U+FFFD for any other font, and a
-//     control character other than tab, LF and CR reads as U+FFFD. The
+//     control character other than tab, LF and CR reads as U+FFFD. A CMap
+//     whose only entries map to U+0000 (a Skia subset whose glyphs have no
+//     Unicode) maps nothing, and its codes read as that fallback too. The
 //     library never reads a ToUnicode stream, since its reader has no
-//     caps: a CMap past its caps or its page's, or one with no usable
-//     mapping on a font with no /Encoding or with /Identity-H, maps
-//     nothing, so all of that font's codes take the fallback;
+//     caps: a CMap past its caps or its page's (entries, or 256 ToUnicode
+//     streams), or one with no usable mapping on a font with no /Encoding
+//     or with /Identity-H, maps nothing, so all of that font's codes take
+//     the fallback;
 //   - letter-spacing of half an em or more splits a word into its letters;
-//   - two one-glyph words spaced by less than half an em, with no space
-//     glyph between them (as in pdfTeX's [(I)-333(a)] TJ), are joined;
+//   - within one text object (BT … ET), two one-glyph words spaced by less
+//     than half an em, with no space glyph between them (as in pdfTeX's
+//     [(I)-333(a)] TJ), are joined; one-glyph runs of separate text
+//     objects, such as Chrome's table cells, keep the normal word gap;
 //   - a small line directly under a much larger heading may be joined to it
 //     with a space: the baseline tolerance is half the larger em, by
 //     design, so that a superscript placed by Td stays on its line;
@@ -69,10 +74,13 @@ var errPDF = fmt.Errorf("%w: malformed PDF", knowledge.ErrUnparseable)
 //   - the library tokenises inline images (BI … ID … EI), so a stray
 //     delimiter in their data fails that page;
 //   - the streams of a /Contents array are read one at a time, so an
-//     operator whose operands sit at the end of the previous stream is
-//     skipped (PDF 32000 §7.8.2 lets a split fall between any two tokens);
+//     operator that needs operands from the end of the previous stream is
+//     skipped and the old font or position stays (PDF 32000 §7.8.2 lets a
+//     split fall between any two tokens); T* still runs, and " still shows
+//     its string;
 //   - for the same reason, a TJ array opened in one stream and closed in
-//     the next is not shown;
+//     the next is not shown, and a split inside a token fails the page (a
+//     string) or loses the token (a name);
 //   - an unmapped glyph reads as U+FFFD;
 //   - a font's decoder is parsed again on every page that uses it, as
 //     before, and its width data is now parsed on every page too;

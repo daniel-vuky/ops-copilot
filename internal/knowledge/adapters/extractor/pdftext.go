@@ -18,10 +18,12 @@ const (
 	// single glyphs is handled by trackingEm.
 	wordGapEm = 0.15
 	// trackingEm replaces wordGapEm between two runs that are each one
-	// glyph, as letter-spaced text is written (Chrome places each glyph
-	// with its own Td, or a TJ number between glyphs): tracking up to half
-	// an em stays inside the word. Such text has real space glyphs between
-	// its words.
+	// glyph and are in the same text object, as letter-spaced text is
+	// written (Chrome places each glyph with its own Td, or a TJ number
+	// between glyphs): tracking up to half an em stays inside the word.
+	// Such text has real space glyphs between its words. Runs of separate
+	// text objects keep wordGapEm: Chrome writes each table cell, and may
+	// write each glyph, as its own BT … ET.
 	trackingEm = 0.5
 	// baselineEm is how far a run may start off the previous run's
 	// baseline and still be on its line.
@@ -142,6 +144,9 @@ type textWalker struct {
 	// a single rune that is not a breaking space. A run of codes with no
 	// text since makes it false.
 	prevGlyph bool
+	// newObject is true when a BT came since the last run with text, so
+	// the next run is in another text object than prev.
+	newObject bool
 }
 
 // maxContentStreams caps the elements of a page's /Contents array.
@@ -268,6 +273,7 @@ func (t *textWalker) apply(op string) {
 		}
 	case "BT":
 		t.setTm(identity)
+		t.newObject = true
 	case "Tf":
 		name, size := t.operand(1), t.operand(0)
 		if f, ok := finite(size); ok && name.Kind() == pdf.Name {
@@ -466,7 +472,7 @@ func (t *textWalker) write(text string, g runGeom) {
 	glyph := isGlyph(text)
 	if t.wrote {
 		gapEm := wordGapEm
-		if glyph && t.prevGlyph {
+		if glyph && t.prevGlyph && !t.newObject {
 			gapEm = trackingEm
 		}
 		sep := t.separator(g, gapEm)
@@ -480,6 +486,7 @@ func (t *textWalker) write(text string, g runGeom) {
 	t.w.write(text)
 	t.wrote = true
 	t.prevGlyph = glyph
+	t.newObject = false
 	t.endsInSpace = endsWithSpace(text)
 	t.lineBreak = false
 	t.prev = g
@@ -503,7 +510,8 @@ func (t *textWalker) write(text string, g runGeom) {
 //     both known and the start is off that baseline or in another
 //     direction, else a space.
 //
-// gapEm is wordGapEm, or trackingEm between two single-glyph runs.
+// gapEm is wordGapEm, or trackingEm between two single-glyph runs of one
+// text object.
 func (t *textWalker) separator(g runGeom, gapEm float64) string {
 	p := t.prev
 	em := knownEm(p, g)
