@@ -15,6 +15,9 @@ import (
 // child's 60 s and the write that follows (ADR 0008 §8).
 const extractTimeout = 2 * time.Minute
 
+// MaxPages is the most pages a file may have (ADR 0008 §4).
+const MaxPages = 5000
+
 // errLibraryTextFull is the permanent error of an extraction whose text
 // would take the library's text over DOCUMENT_MAX_TOTAL_MB (ADR 0008 §4).
 var errLibraryTextFull = errors.New("knowledge: library text full")
@@ -53,9 +56,13 @@ func decodeExtractPayload(raw []byte) (extractPayload, error) {
 // lock is never taken: a replace or delete meanwhile changes the row, and
 // the conditional MarkExtracted or MarkFailed then writes nothing.
 //
+// The Extractor enforces the limits of ADR 0008 §4 on its own; the handler
+// checks the text size and the page count again on what it returns.
+//
 // A permanent extraction error fails the document with its reason and is
 // returned as jobs.Permanent; any other error is returned as is, for the
-// kind's attempts.
+// kind's attempts. When a replace or delete has moved the row on meanwhile,
+// nothing is written and the handler returns nil.
 func (s *Service) extract(ctx context.Context, job jobs.Job) error {
 	p, err := decodeExtractPayload(job.Payload)
 	if err != nil {
@@ -74,15 +81,22 @@ func (s *Service) extract(ctx context.Context, job jobs.Job) error {
 	}
 
 	pages, err := s.extractFile(ctx, d)
+	if err == nil {
+		err = checkLimits(pages, s.maxFile)
+	}
 	switch {
 	case err != nil && ctx.Err() != nil:
 		// The attempt was stopped or timed out: not a failure of the
 		// file (ADR 0008 §5).
 		return fmt.Errorf("knowledge: extract doc %d: %w", d.ID, err)
 	case err != nil && IsPermanent(err):
-		if werr := s.failExtract(ctx, d, job.ID, ReasonFor(err)); werr != nil {
+		marked, werr := s.failExtract(ctx, d, job.ID, ReasonFor(err))
+		if werr != nil {
 			// Not permanent: the next attempt records the reason.
 			return werr
+		}
+		if !marked {
+			return nil // the row moved on: this job is stale
 		}
 		return jobs.Permanent(fmt.Errorf("knowledge: extract doc %d: %w", d.ID, err))
 	case err != nil:
@@ -97,16 +111,19 @@ func (s *Service) extract(ctx context.Context, job jobs.Job) error {
 	full := false
 	err = s.tx.Write(ctx, func(ctx context.Context) error {
 		full = false
-		used, err := s.repo.LiveTextBytes(ctx)
-		if err != nil {
-			return err
+		// A file with no text adds nothing, so it is never "library
+		// text full".
+		if textBytes > 0 {
+			used, err := s.repo.LiveTextBytes(ctx)
+			if err != nil {
+				return err
+			}
+			if used+textBytes > s.maxTotal {
+				full, err = s.repo.MarkFailed(ctx, d.ID, job.ID, d.Hash, ReasonLibraryTextFull)
+				return err
+			}
 		}
-		if used+textBytes > s.maxTotal {
-			full = true
-			_, err := s.repo.MarkFailed(ctx, d.ID, job.ID, d.Hash, ReasonLibraryTextFull)
-			return err
-		}
-		_, err = s.repo.MarkExtracted(ctx, d.ID, job.ID, d.Hash, kept, state, textBytes)
+		_, err := s.repo.MarkExtracted(ctx, d.ID, job.ID, d.Hash, kept, state, textBytes)
 		return err
 	})
 	if err != nil {
@@ -130,14 +147,34 @@ func (s *Service) extractFile(ctx context.Context, d Document) ([]Page, error) {
 }
 
 // failExtract marks d failed with reason, in a Write, if job is still its
-// current job and it is still live, extracting and on the same hash.
-func (s *Service) failExtract(ctx context.Context, d Document, jobID int64, reason string) error {
+// current job and it is still live, extracting and on the same hash. It
+// reports whether it did.
+func (s *Service) failExtract(ctx context.Context, d Document, jobID int64, reason string) (bool, error) {
+	var marked bool
 	err := s.tx.Write(ctx, func(ctx context.Context) error {
-		_, err := s.repo.MarkFailed(ctx, d.ID, jobID, d.Hash, reason)
+		var err error
+		marked, err = s.repo.MarkFailed(ctx, d.ID, jobID, d.Hash, reason)
 		return err
 	})
 	if err != nil {
-		return fmt.Errorf("knowledge: extract doc %d: record failure: %w", d.ID, err)
+		return false, fmt.Errorf("knowledge: extract doc %d: record failure: %w", d.ID, err)
+	}
+	return marked, nil
+}
+
+// checkLimits checks the Extractor's pages against the limits of ADR 0008
+// §4: at most MaxPages pages, and at most maxText bytes of text in all,
+// titles and blank pages included.
+func checkLimits(pages []Page, maxText int64) error {
+	if len(pages) > MaxPages {
+		return ErrTooManyPages
+	}
+	var n int64
+	for _, p := range pages {
+		n += int64(len(p.Title) + len(p.Text))
+	}
+	if n > maxText {
+		return ErrTextTooLarge
 	}
 	return nil
 }

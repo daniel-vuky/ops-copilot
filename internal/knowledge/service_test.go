@@ -65,13 +65,31 @@ func (h *hook) take() func() {
 }
 
 // gatedTx runs afterWrite once the inner Write has returned, so a test can
-// pause the service right after a commit (or a rollback).
+// pause the service right after a commit (or a rollback). failNext, when
+// set, is returned by the next Write instead of running it, once.
 type gatedTx struct {
 	inner      store.Transactor
 	afterWrite hook
+
+	mu       sync.Mutex
+	failNext error
+}
+
+// setFailNext makes the next Write return err without running.
+func (g *gatedTx) setFailNext(err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.failNext = err
 }
 
 func (g *gatedTx) Write(ctx context.Context, fn func(ctx context.Context) error) error {
+	g.mu.Lock()
+	forced := g.failNext
+	g.failNext = nil
+	g.mu.Unlock()
+	if forced != nil {
+		return forced
+	}
 	err := g.inner.Write(ctx, fn)
 	if h := g.afterWrite.take(); h != nil {
 		h()
@@ -86,9 +104,32 @@ func (g *gatedTx) Write(ctx context.Context, fn func(ctx context.Context) error)
 type gatedBlobs struct {
 	knowledge.BlobStore
 	afterStage hook
+	afterOpen  hook
 
 	mu         sync.Mutex
 	publishErr error
+	openErr    error
+}
+
+// Open returns openErr when set, else opens through the inner store. Then
+// it runs afterOpen, if armed.
+func (g *gatedBlobs) Open(hash string) (io.ReadCloser, error) {
+	g.mu.Lock()
+	forced := g.openErr
+	g.mu.Unlock()
+	if h := g.afterOpen.take(); h != nil {
+		defer h()
+	}
+	if forced != nil {
+		return nil, forced
+	}
+	return g.BlobStore.Open(hash)
+}
+
+func (g *gatedBlobs) setOpenErr(err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.openErr = err
 }
 
 func (g *gatedBlobs) Publish(st knowledge.Staged) (bool, error) {
