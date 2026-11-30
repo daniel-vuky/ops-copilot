@@ -77,9 +77,9 @@ var (
 		"/FirstChar 32 /LastChar 126 /Widths [250 " + numbers(94, "500") + "] >>"}
 	// wordFont is a Type0 Identity-H font with a ToUnicode CMap, as Word
 	// and Chrome write: 0001 W, 0002 o, 0003 r, 0004 d, 0005 n, 0006 e,
-	// 0007 x, 0008 t, 0009 space, 000A s. /W gives the codes 1 to 8 half
-	// an em, in both of its forms; 0009 and 000A are not in /W and take
-	// /DW, a quarter of an em.
+	// 0007 x, 0008 t, 0009 space, 000A s, 0020 s. /W gives the codes 1 to
+	// 8 half an em, in both of its forms; 0009, 000A and 0020 are not in
+	// /W and take /DW, a quarter of an em.
 	wordFont = []string{
 		"<< /Type /Font /Subtype /Type0 /BaseFont /Calibri /Encoding /Identity-H /ToUnicode {1} " +
 			"/DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Calibri " +
@@ -88,7 +88,7 @@ var (
 		pdfStream("", toUnicodeCMap(
 			"<0001>", "<0057>", "<0002>", "<006F>", "<0003>", "<0072>", "<0004>", "<0064>",
 			"<0005>", "<006E>", "<0006>", "<0065>", "<0007>", "<0078>", "<0008>", "<0074>",
-			"<0009>", "<0020>", "<000A>", "<0073>",
+			"<0009>", "<0020>", "<000A>", "<0073>", "<0020>", "<0073>",
 		)),
 	}
 	// gapFont is a Type0 Identity-H font whose code 0003 is a glyph a
@@ -164,6 +164,29 @@ var pdfLaTeXTests = []pdfTextTest{
 		content: `BT /F1 10 Tf 1 0 0 1 72 700 Tm (one) Tj 1 0 0 1 90 700 Tm (two) Tj 1 0 0 1 105 700 Tm (s) Tj ET`,
 		want:    "one twos",
 	},
+	{
+		// 1500 moves back 1.5 em: more than one em behind is a new word.
+		name:    "TJ moving back more than one em",
+		content: `BT /F1 10 Tf 72 700 Td [(ab) 1500 (cd)] TJ ET`,
+		want:    "ab cd",
+	},
+	{
+		name:    "TJ moving back less than one em",
+		content: `BT /F1 10 Tf 72 700 Td [(ab) 900 (cd)] TJ ET`,
+		want:    "abcd",
+	},
+	{
+		// "ab" ends at 82; "cd" starts at 66, 1.6 em behind it.
+		name:    "Td more than one em behind the previous end",
+		content: `BT /F1 10 Tf 72 700 Td (ab) Tj -6 0 Td (cd) Tj ET`,
+		want:    "ab cd",
+	},
+	{
+		// "cd" starts at 73, 0.9 em behind the end of "ab".
+		name:    "Td less than one em behind the previous end",
+		content: `BT /F1 10 Tf 72 700 Td (ab) Tj 1 0 Td (cd) Tj ET`,
+		want:    "abcd",
+	},
 }
 
 func TestParsePDFLaTeXStyle(t *testing.T) {
@@ -199,6 +222,24 @@ var pdfNoWidthsTests = []pdfTextTest{
 		content: `BT /F1 10 Tf 1 0 0 1 72 700 Tm (one) Tj 1 0 0 1 100 700 Tm (two) Tj 1 0 0 1 130 700 Tm (three) Tj ET`,
 		want:    "one two three",
 	},
+	{
+		// An empty string has a known advance of zero in any font.
+		name:    "an empty string inside a TJ",
+		content: `BT /F1 12 Tf 72 700 Td [(Hel)()(lo)] TJ ET`,
+		want:    "Hello",
+	},
+	{
+		name:    "an empty Tj between two halves of a word",
+		content: `BT /F1 12 Tf 72 700 Td (Hel) Tj () Tj (lo) Tj ET`,
+		want:    "Hello",
+	},
+	{
+		// "up" starts on the baseline of "abc" but runs up the page: rule
+		// 4 sees the other direction.
+		name:    "a rotated run after a run of unknown width",
+		content: `BT /F1 10 Tf 72 700 Td (abc) Tj 0 1 -1 0 72 700 Tm (up) Tj ET`,
+		want:    "abc\nup",
+	},
 }
 
 func TestParsePDFNoWidths(t *testing.T) {
@@ -231,12 +272,20 @@ var pdfWordStyleTests = []pdfTextTest{
 		want:    "Word\nnext",
 	},
 	{
-		// Tw applies to the single-byte code 32 only, never to a two-byte
-		// code; the space glyph ends the first run, so the -200 gap adds
-		// no second space.
+		// The space glyph ends the first run, so the -200 gap adds no
+		// second space.
 		name:    "TJ with a real space glyph and Tw",
 		content: wordPrefix + `5 Tw [<00010002000300040009> -200 <0005000600070008>] TJ ET`,
 		want:    "Word next",
+	},
+	{
+		// Tw applies to the single-byte code 32 only, never to a two-byte
+		// code, even one whose low byte is 32: "Words" with 0020 as its
+		// "s" advances 24.75 and "next" starts 3.3 past it. With 5 Tw
+		// applied to 0020 "Words" would end at 29.75, past that start.
+		name:    "Tw does not widen a two-byte code",
+		content: wordPrefix + `5 Tw <00010002000300040020> Tj 28.05 0 Td <0005000600070008> Tj ET`,
+		want:    "Words next",
 	},
 	{
 		// "s" (000A) is not in /W and takes /DW 250: "Words" advances
@@ -398,6 +447,37 @@ func TestParsePDFNonFinite(t *testing.T) {
 	}
 }
 
+// pdfDegenerateEmTests use helveticaFont as F1. A run whose geometry is
+// unknown has no em; rule 2 then takes the em of the other run, or, when
+// neither has one, any displacement but zero as a space.
+var pdfDegenerateEmTests = []pdfTextTest{
+	{
+		// "a" is shown at 1e300 points under a Tm scaled by 1e10, so its
+		// em is infinite; "b" at 1e-10 points has an em of 1, and the -500
+		// moves it 0.5 em past "a".
+		name: "a gap after a run with an infinite em",
+		content: `BT /F1 1` + strings.Repeat("0", 300) + `.0 Tf 10000000000 0 0 10000000000 72 700 Tm (a) Tj ` +
+			`/F1 .0000000001 Tf [-500 (b)] TJ ET`,
+		want: "a b",
+	},
+	{
+		// Tm has no y axis, so neither run has an em; -500 moves "b" 5
+		// along the line.
+		name:    "a gap between runs with no em",
+		content: `BT /F1 10 Tf 1 0 0 0 72 700 Tm [(a) -500 (b)] TJ ET`,
+		want:    "a b",
+	},
+	{
+		name:    "no gap between runs with no em",
+		content: `BT /F1 10 Tf 1 0 0 0 72 700 Tm [(a) (b)] TJ ET`,
+		want:    "ab",
+	},
+}
+
+func TestParsePDFDegenerateEm(t *testing.T) {
+	runPDFTextTests(t, map[string][]string{"F1": helveticaFont}, pdfDegenerateEmTests)
+}
+
 // Content streams of TestParsePDFContentsArray. The library joins the
 // streams of an array with no separator, so each ends with a newline.
 const (
@@ -491,7 +571,7 @@ func TestParsePDFDamagedStream(t *testing.T) {
 func FuzzPDFWalk(f *testing.F) {
 	for _, tests := range [][]pdfTextTest{
 		pdfLaTeXTests, pdfNoWidthsTests, pdfWordStyleTests, pdfTextStateTests,
-		pdfLenientTests, pdfMissingFontTests,
+		pdfLenientTests, pdfMissingFontTests, pdfDegenerateEmTests,
 	} {
 		for _, tt := range tests {
 			f.Add(tt.content)

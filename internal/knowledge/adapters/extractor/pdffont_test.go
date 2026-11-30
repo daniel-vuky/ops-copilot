@@ -480,6 +480,25 @@ func TestPageFonts(t *testing.T) {
 			t.Error("missing name was cached")
 		}
 	})
+	t.Run("name whose entry resolves to null", func(t *testing.T) {
+		// F2 refers to an object the file does not have, so its entry is
+		// null: it is cached as missing and resolved once. F9 is no entry
+		// at all and is still never cached.
+		pf := newPageFonts(pdfValue(t, "<< /Font << /F1 3 0 R /F2 99 0 R >> >>",
+			`<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding >>`))
+		if f := pf.get("F2"); f != missingFont {
+			t.Errorf("get(F2) = %+v, want the missing font", f)
+		}
+		if f, ok := pf.fonts["F2"]; !ok || f != missingFont {
+			t.Errorf("fonts[F2] = %+v, %v, want the missing font, cached", f, ok)
+		}
+		if f := pf.get("F9"); f != missingFont {
+			t.Errorf("get(F9) = %+v, want the missing font", f)
+		}
+		if _, ok := pf.fonts["F9"]; ok {
+			t.Error("a name not in /Font was cached")
+		}
+	})
 	t.Run("no Resources", func(t *testing.T) {
 		if f := newPageFonts(pdf.Value{}).get("F1"); f != missingFont {
 			t.Errorf("get() = %+v, want the missing font", f)

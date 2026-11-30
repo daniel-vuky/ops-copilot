@@ -93,6 +93,9 @@ type pageFonts struct {
 	fonts      map[string]*pdfFont
 	widthFonts int // fonts whose width data was parsed
 	widthData  int // ranges plus widths kept for the page
+	// keys holds the names of the /Font dictionary, read on the first
+	// name that resolves to null.
+	keys map[string]bool
 }
 
 // newPageFonts returns the font cache of a page whose /Resources is
@@ -103,7 +106,8 @@ func newPageFonts(resources pdf.Value) *pageFonts {
 
 // get returns the font the page names name; it is never nil. A name the
 // page's /Font does not hold gives missingFont and is not cached; an entry
-// that is not a dictionary gives missingFont too, cached under its name.
+// that is not a dictionary, or that resolves to null, gives missingFont
+// too, cached under its name, so it is resolved once.
 // Every other name is cached with its decoder, so a ToUnicode CMap is
 // parsed once per page; a panic from the decoder propagates and fails the
 // page. Width data is parsed for the first maxWidthFonts fonts only and
@@ -115,6 +119,9 @@ func (pf *pageFonts) get(name string) *pdfFont {
 	}
 	v := pf.dict.Key(name)
 	if v.IsNull() {
+		if pf.hasKey(name) {
+			pf.fonts[name] = missingFont
+		}
 		return missingFont
 	}
 	if v.Kind() != pdf.Dict {
@@ -132,6 +139,20 @@ func (pf *pageFonts) get(name string) *pdfFont {
 	}
 	pf.fonts[name] = f
 	return f
+}
+
+// hasKey reports whether name is a key of the page's /Font dictionary.
+// The keys are read once per page, so the set is bounded by the
+// dictionary.
+func (pf *pageFonts) hasKey(name string) bool {
+	if pf.keys == nil {
+		keys := pf.dict.Keys()
+		pf.keys = make(map[string]bool, len(keys))
+		for _, k := range keys {
+			pf.keys[k] = true
+		}
+	}
+	return pf.keys[name]
 }
 
 // readFontWidths is parseFontWidths with a panic from the library, such as

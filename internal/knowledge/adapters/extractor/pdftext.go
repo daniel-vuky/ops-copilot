@@ -391,7 +391,11 @@ func (t *textWalker) geometry() runGeom {
 
 // advance returns the advance of raw in text space, Σ (w0/1000 × Tfs + Tc
 // + Tw if the code is the single byte 32) × Th, and whether it is known.
+// An empty string advances zero in any font.
 func (t *textWalker) advance(f *pdfFont, raw string) (float64, bool) {
+	if raw == "" {
+		return 0, true
+	}
 	if f.widths == nil {
 		return 0, false
 	}
@@ -428,7 +432,8 @@ func (t *textWalker) write(text string, g runGeom) {
 //  1. A line operator since the previous run: a newline.
 //  2. The displacement since the previous run's end is known: a space if
 //     it is more than wordGapEm forwards or backwardEm backwards, else
-//     nothing.
+//     nothing. The em is taken from the runs whose geometry is known; if
+//     neither is, any displacement but zero is a space.
 //  3. Both the previous end and the new start are known: a newline if the
 //     directions differ by more than 1° or the start is more than
 //     baselineEm off the previous baseline; else a space if the start is
@@ -439,11 +444,17 @@ func (t *textWalker) write(text string, g runGeom) {
 //     direction, else a space.
 func (t *textWalker) separator(g runGeom) string {
 	p := t.prev
-	em := max(p.em, g.em)
+	em := knownEm(p, g)
 	switch {
 	case t.lineBreak:
 		return "\n"
 	case t.dispKnown:
+		if math.IsNaN(em) {
+			if t.disp == 0 {
+				return ""
+			}
+			return " "
+		}
 		if t.disp > wordGapEm*em || t.disp < -backwardEm*em {
 			return " "
 		}
@@ -469,6 +480,21 @@ func (t *textWalker) separator(g runGeom) string {
 	return " "
 }
 
+// knownEm returns the larger em of the runs among p and g whose geometry
+// is known, or NaN if neither is: a run of unknown geometry may have an
+// infinite or zero em, which would hide a real gap.
+func knownEm(p, g runGeom) float64 {
+	switch {
+	case p.ok && g.ok:
+		return max(p.em, g.em)
+	case p.ok:
+		return p.em
+	case g.ok:
+		return g.em
+	}
+	return math.NaN()
+}
+
 // decodeRun returns raw decoded by enc as valid UTF-8: each byte that is
 // not part of a valid sequence becomes U+FFFD, as the library's own text
 // functions do.
@@ -487,7 +513,7 @@ func decodeRun(enc pdf.TextEncoding, raw string) string {
 // isBreakSpace reports whether r is white space that separates words. The
 // no-break spaces count as text.
 func isBreakSpace(r rune) bool {
-	return unicode.IsSpace(r) && r != ' ' && r != ' ' && r != ' '
+	return unicode.IsSpace(r) && r != '\u00a0' && r != '\u2007' && r != '\u202f'
 }
 
 func startsWithSpace(s string) bool {
