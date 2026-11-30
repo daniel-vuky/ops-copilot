@@ -88,6 +88,19 @@ describe("apiFetch", () => {
     expect(calls.map((c) => c.url)).toEqual(["/api/thing"]);
   });
 
+  it("removes every other cached query on a 401, and keeps none of their data", async () => {
+    cacheMe();
+    queryClient.setQueryData(["documents"], { documents: [] });
+    queryClient.setQueryData(["other", 1], "data");
+    mockFetch((url) => (url === "/api/me" ? never() : apiError(401, "unauthenticated")));
+
+    await expect(apiFetch("/api/thing")).rejects.toMatchObject({ status: 401 });
+
+    expect(queryClient.getQueryCache().find({ queryKey: ["documents"] })).toBeUndefined();
+    expect(queryClient.getQueryCache().find({ queryKey: ["other", 1] })).toBeUndefined();
+    expect(queryClient.getQueryCache().find({ queryKey: meQueryKey })).toBeDefined();
+  });
+
   it("does not reset me on a 401 from /api/me itself", async () => {
     cacheMe();
     mockFetch(() => apiError(401, "unauthenticated"));

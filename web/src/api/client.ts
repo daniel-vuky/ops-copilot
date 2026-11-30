@@ -22,17 +22,25 @@ const safeMethods = new Set(["GET", "HEAD", "OPTIONS"]);
 /** The path of the request that loads the signed-in person. */
 const mePath = "/api/me";
 
+/** isMeKey reports whether queryKey is exactly the key of me. */
+function isMeKey(queryKey: readonly unknown[]): boolean {
+  return queryKey.length === meQueryKey.length && queryKey[0] === meQueryKey[0];
+}
+
 /**
  * resetMe drops the cached person so the gate refetches /api/me, which then
- * answers 401 and shows SignIn. It acts only while me is a success, so a 401
- * during that refetch (or a second 401 elsewhere) cannot start a loop.
- * resetQueries, unlike clear or removeQueries, notifies the gate.
+ * answers 401 and shows SignIn. Every other cached query (documents, ...) is
+ * removed first, so the next person in this tab never sees the previous
+ * person's data. It acts only while me is a success, so a 401 during that
+ * refetch (or a second 401 elsewhere) cannot start a loop. resetQueries,
+ * unlike clear or removeQueries, notifies the gate.
  */
 export function resetMe(): Promise<void> {
   if (queryClient.getQueryState(meQueryKey)?.status !== "success") {
     return Promise.resolve();
   }
-  return queryClient.resetQueries({ queryKey: meQueryKey });
+  queryClient.removeQueries({ predicate: (query) => !isMeKey(query.queryKey) });
+  return queryClient.resetQueries({ queryKey: meQueryKey, exact: true });
 }
 
 /** isErrorEnvelope reports whether body is the /api error envelope. */

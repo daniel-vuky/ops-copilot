@@ -1,0 +1,245 @@
+import { useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { ApiError } from "../api/client";
+import type { DocumentJSON, DocumentsResponse } from "../api/types";
+import {
+  checkFile,
+  deleteDocument,
+  documentsQueryKey,
+  fetchDocuments,
+  type Refusal,
+  replaceDocument,
+  uploadDocument,
+  useDocuments,
+} from "../knowledge/api";
+import { DocumentsCard } from "../knowledge/DocumentsCard";
+import { UploadCard } from "../knowledge/UploadCard";
+
+/** Line is one message of the status line. */
+type Line = { id: number; text: string; error: boolean };
+
+/** errorText is the message to show for a failed call. */
+function errorText(err: unknown): string {
+  return err instanceof ApiError ? err.message : "something went wrong";
+}
+
+/** isSignedOut reports whether err is a 401: the session ended. */
+function isSignedOut(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 401;
+}
+
+/** cancelDrag keeps the browser from opening a file dropped next to the drop zone. */
+function cancelDrag(e: DragEvent) {
+  e.preventDefault();
+}
+
+/**
+ * Knowledge is the Knowledge screen (UC-02): the upload card and the
+ * documents table. Files upload one after another; every result, and every
+ * replace or delete result, goes to one status line. A new action clears the
+ * line unless an upload queue is still running. The queue stops when the
+ * session ends (401) or the screen is left.
+ */
+export function Knowledge() {
+  const queryClient = useQueryClient();
+  const documents = useDocuments();
+  const [lines, setLines] = useState<Line[]>([]);
+  const [current, setCurrent] = useState<string | null>(null);
+  const [busy, setBusy] = useState<ReadonlySet<number>>(new Set());
+
+  const nextLine = useRef(0);
+  const queue = useRef<File[]>([]);
+  const running = useRef(false);
+  const queued = useRef({ done: 0, total: 0 });
+  const alive = useRef(true);
+  const docsHeading = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  const say = useCallback((text: string, error: boolean) => {
+    nextLine.current += 1;
+    const id = nextLine.current;
+    setLines((prev) => [...prev, { id, text, error }]);
+  }, []);
+
+  /** startAction clears the status line unless an upload queue is running. */
+  const startAction = useCallback(() => {
+    if (!running.current) {
+      setLines([]);
+    }
+  }, []);
+
+  /**
+   * check runs the client checks against the cached usage. A quota refusal
+   * may come from a stale list, so the list is fetched fresh once and the
+   * file checked again before it is refused.
+   */
+  const check = useCallback(
+    async (file: File, replacing?: DocumentJSON): Promise<Refusal | null> => {
+      const cached = queryClient.getQueryData<DocumentsResponse>(documentsQueryKey);
+      const refusal = checkFile(file, cached?.usage, replacing);
+      if (refusal?.kind !== "quota") {
+        return refusal;
+      }
+      try {
+        const fresh = await queryClient.fetchQuery({
+          queryKey: documentsQueryKey,
+          queryFn: fetchDocuments,
+          staleTime: 0,
+          retry: false,
+        });
+        const row = replacing && (fresh.documents.find((d) => d.id === replacing.id) ?? replacing);
+        return checkFile(file, fresh.usage, row);
+      } catch {
+        return refusal;
+      }
+    },
+    [queryClient],
+  );
+
+  const refresh = useCallback(
+    () => void queryClient.invalidateQueries({ queryKey: documentsQueryKey }),
+    [queryClient],
+  );
+
+  const setRowBusy = useCallback((id: number, on: boolean) => {
+    setBusy((prev) => {
+      const next = new Set(prev);
+      if (on) {
+        next.add(id);
+      } else {
+        next.delete(id);
+      }
+      return next;
+    });
+  }, []);
+
+  /**
+   * drain uploads the queued files one at a time until the queue is empty,
+   * the screen is left, or the session ends.
+   */
+  const drain = useCallback(async () => {
+    running.current = true;
+    try {
+      while (alive.current && queue.current.length > 0) {
+        const file = queue.current.shift() as File;
+        queued.current.done += 1;
+        const refusal = await check(file);
+        if (refusal !== null) {
+          say(`${file.name}: ${refusal.message}`, true);
+          continue;
+        }
+        if (!alive.current) {
+          break;
+        }
+        setCurrent(`Uploading ${file.name} (${queued.current.done} of ${queued.current.total})…`);
+        try {
+          const doc = await uploadDocument(file);
+          say(`${file.name} uploaded as doc ${doc.id}.`, false);
+        } catch (err) {
+          say(`${file.name}: ${errorText(err)}`, true);
+          if (isSignedOut(err)) {
+            break;
+          }
+        }
+        refresh();
+      }
+    } finally {
+      queue.current = [];
+      running.current = false;
+      queued.current = { done: 0, total: 0 };
+      setCurrent(null);
+    }
+  }, [check, refresh, say]);
+
+  const onFiles = useCallback(
+    (files: File[]) => {
+      if (files.length === 0) {
+        return;
+      }
+      startAction();
+      queue.current.push(...files);
+      queued.current.total += files.length;
+      if (!running.current) {
+        void drain();
+      }
+    },
+    [drain, startAction],
+  );
+
+  const onReplace = useCallback(
+    async (doc: DocumentJSON, file: File) => {
+      startAction();
+      setRowBusy(doc.id, true);
+      try {
+        const refusal = await check(file, doc);
+        if (refusal !== null) {
+          say(`Could not replace ${doc.name} with ${file.name}: ${refusal.message}`, true);
+          return;
+        }
+        const next = await replaceDocument(doc.id, file);
+        say(`Replaced doc ${next.id} with ${next.name}.`, false);
+      } catch (err) {
+        say(`Could not replace ${doc.name} with ${file.name}: ${errorText(err)}`, true);
+      } finally {
+        setRowBusy(doc.id, false);
+        refresh();
+      }
+    },
+    [check, refresh, say, setRowBusy, startAction],
+  );
+
+  const onDelete = useCallback(
+    async (doc: DocumentJSON) => {
+      if (!window.confirm(`Delete ${doc.name}? It is removed from the library for everyone.`)) {
+        return;
+      }
+      startAction();
+      setRowBusy(doc.id, true);
+      try {
+        await deleteDocument(doc.id);
+        say(`Deleted ${doc.name}.`, false);
+        // The row and its buttons are gone; keep focus in the card.
+        docsHeading.current?.focus();
+      } catch (err) {
+        say(`Could not delete ${doc.name}: ${errorText(err)}`, true);
+      } finally {
+        setRowBusy(doc.id, false);
+        refresh();
+      }
+    },
+    [refresh, say, setRowBusy, startAction],
+  );
+
+  const data = documents.data;
+  return (
+    <div className="oc-kn" onDragOver={cancelDrag} onDrop={cancelDrag}>
+      <UploadCard usage={data?.usage} onFiles={onFiles}>
+        <div className="small oc-kn-status" role="status" aria-atomic="false">
+          {current !== null && <p className="muted">{current}</p>}
+          {lines.map((line) => (
+            <p key={line.id} className={line.error ? "bad-fg" : undefined}>
+              {line.text}
+            </p>
+          ))}
+        </div>
+      </UploadCard>
+      <DocumentsCard
+        documents={data?.documents}
+        displayTZ={data?.display_tz ?? "UTC"}
+        loadError={documents.error === null ? null : errorText(documents.error)}
+        refreshFailed={documents.isError && data !== undefined}
+        onRetry={() => void documents.refetch()}
+        busy={busy}
+        headingRef={docsHeading}
+        onReplace={(doc, file) => void onReplace(doc, file)}
+        onDelete={(doc) => void onDelete(doc)}
+      />
+    </div>
+  );
+}

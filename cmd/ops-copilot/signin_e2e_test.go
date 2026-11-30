@@ -151,18 +151,22 @@ type browser struct {
 // end of the test, before the store does.
 func startE2E(t *testing.T, cfg config.Config, db *sqlite.DB, idp auth.IdentityProvider) (*browser, *lockedBuffer) {
 	t.Helper()
+	return startE2EWith(t, httpDeps{Config: cfg, DB: db, Provider: idp})
+}
+
+// startE2EWith is startE2E on d, whose Clock, Logger, Ready and UI it sets:
+// the system clock, a debug logger into the returned buffer, a ready
+// /healthz and the placeholder page.
+func startE2EWith(t *testing.T, d httpDeps) (*browser, *lockedBuffer) {
+	t.Helper()
 	logs := &lockedBuffer{}
 	ready := &httpserver.Readiness{}
 	ready.SetReady(true)
-	h, err := newHTTPHandler(httpDeps{
-		Config:   cfg,
-		DB:       db,
-		Clock:    clock.System{},
-		Logger:   logging.New(logs, slog.LevelDebug),
-		Ready:    ready,
-		Provider: idp,
-		UI:       nil,
-	})
+	d.Clock = clock.System{}
+	d.Logger = logging.New(logs, slog.LevelDebug)
+	d.Ready = ready
+	d.UI = nil
+	h, err := newHTTPHandler(d)
 	if err != nil {
 		t.Fatalf("newHTTPHandler: %v", err)
 	}
@@ -178,7 +182,13 @@ func startE2E(t *testing.T, cfg config.Config, db *sqlite.DB, idp auth.IdentityP
 // with its body read.
 func (b *browser) do(method, target string, header http.Header) (*http.Response, []byte) {
 	b.t.Helper()
-	req, err := http.NewRequestWithContext(context.Background(), method, b.srv.URL+target, nil)
+	return b.doBody(method, target, header, nil)
+}
+
+// doBody is do with a request body.
+func (b *browser) doBody(method, target string, header http.Header, body io.Reader) (*http.Response, []byte) {
+	b.t.Helper()
+	req, err := http.NewRequestWithContext(context.Background(), method, b.srv.URL+target, body)
 	if err != nil {
 		b.t.Fatalf("%s %s: %v", method, target, err)
 	}
@@ -195,7 +205,7 @@ func (b *browser) do(method, target string, header http.Header) (*http.Response,
 		b.t.Fatalf("%s %s: %v", method, target, err)
 	}
 	defer func() { _ = res.Body.Close() }()
-	body, err := io.ReadAll(res.Body)
+	resBody, err := io.ReadAll(res.Body)
 	if err != nil {
 		b.t.Fatalf("%s %s: read body: %v", method, target, err)
 	}
@@ -207,7 +217,7 @@ func (b *browser) do(method, target string, header http.Header) (*http.Response,
 		}
 		b.cookies[c.Name] = c.Value
 	}
-	return res, body
+	return res, resBody
 }
 
 // checkCookieAttrs checks the attributes every cookie of ADR 0007 §4

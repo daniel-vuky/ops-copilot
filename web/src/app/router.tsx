@@ -1,4 +1,5 @@
 import { createBrowserRouter, type RouteObject } from "react-router";
+import { Knowledge } from "../pages/Knowledge";
 import { NotFound } from "../pages/NotFound";
 import { DetailPlaceholder, Placeholder } from "../pages/Placeholder";
 import { ErrorPanel } from "../shell/ErrorPanel";
@@ -45,7 +46,7 @@ export const routes: RouteObject[] = [
             element: <DetailPlaceholder param="findingId" />,
             handle: handle("Operate", "CVE finding"),
           },
-          { path: "knowledge", element: <Placeholder />, handle: handle("Operate", "Knowledge") },
+          { path: "knowledge", element: <Knowledge />, handle: handle("Operate", "Knowledge") },
           {
             path: "knowledge/documents/:documentId",
             element: <DetailPlaceholder param="documentId" />,
