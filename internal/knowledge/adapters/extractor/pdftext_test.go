@@ -1026,11 +1026,28 @@ var (
 		cappedSpace+bfchars("<0041>", "<0061>"))
 )
 
+// More fonts of the ToUnicode fixtures.
+var (
+	// controlTUFont is a WinAnsi Helvetica whose ToUnicode maps A and B to
+	// control characters.
+	controlTUFont = withToUnicode(helveticaFont[0], oneByteSpace+bfchars("<41>", "<0001>", "<42>", "<001B>"))
+	// damagedTUFont is a WinAnsi Helvetica whose ToUnicode stream cannot be
+	// read.
+	damagedTUFont = []string{
+		strings.Replace(helveticaFont[0], "<<", "<< /ToUnicode {1}", 1),
+		pdfStream("/Filter /FlateDecode", "not zlib data"),
+	}
+	// garbageTUFont is a WinAnsi Helvetica whose ToUnicode object cannot be
+	// parsed.
+	garbageTUFont = []string{strings.Replace(helveticaFont[0], "<<", "<< /ToUnicode {1}", 1), "<zz>"}
+)
+
 // toUnicodeFonts are the fonts of pdfToUnicodeTests.
 var toUnicodeFonts = map[string][]string{
 	"F1": winAnsiTUFont, "F2": wideTUFont, "F3": macRomanTUFont, "F4": diffTUFont,
 	"F5": type3TUFont, "F6": wordFont, "F7": noEncodingTUFont, "F8": standardTUFont,
 	"F9": cappedType0Font, "F10": cappedWinAnsiFont, "F11": cappedIdentityFont,
+	"F12": controlTUFont, "F13": damagedTUFont, "F14": garbageTUFont,
 }
 
 // pdfToUnicodeTests use toUnicodeFonts. A font's ToUnicode CMap comes
@@ -1074,6 +1091,9 @@ var pdfToUnicodeTests = []pdfTextTest{
 		content: `BT /F11 10 Tf 72 700 Td <0041> Tj ET`,
 		want:    "��",
 	},
+	{name: "mapped control characters", content: `BT /F12 10 Tf 72 700 Td (AB) Tj ET`, want: "��"},
+	{name: "a ToUnicode stream that cannot be read", content: `BT /F13 10 Tf 72 700 Td (Hello) Tj ET`, want: "Hello"},
+	{name: "a ToUnicode object that cannot be parsed", content: `BT /F14 10 Tf 72 700 Td (Hello) Tj ET`, want: "Hello"},
 }
 
 func TestParsePDFToUnicode(t *testing.T) {

@@ -53,8 +53,12 @@ var errPDF = fmt.Errorf("%w: malformed PDF", knowledge.ErrUnparseable)
 //   - a font with a /ToUnicode CMap decodes through it (Skia's Type3 fonts
 //     for system fonts, CJK fallback and emoji included); a code the CMap
 //     does not map reads through the font's WinAnsi, MacRoman or
-//     /Differences encoding, or as U+FFFD for any other font. A CMap past
-//     its caps, or past its page's, is not read by the library either;
+//     /Differences encoding, or as U+FFFD for any other font, and a
+//     control character other than tab, LF and CR reads as U+FFFD. The
+//     library never reads a ToUnicode stream, since its reader has no
+//     caps: a CMap past its caps or its page's, or one with no usable
+//     mapping on a font with no /Encoding or with /Identity-H, maps
+//     nothing, so all of that font's codes take the fallback;
 //   - letter-spacing of half an em or more splits a word into its letters;
 //   - two one-glyph words spaced by less than half an em, with no space
 //     glyph between them (as in pdfTeX's [(I)-333(a)] TJ), are joined;

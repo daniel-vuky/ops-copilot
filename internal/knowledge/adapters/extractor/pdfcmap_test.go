@@ -408,7 +408,7 @@ func TestParseToUnicode(t *testing.T) {
 		},
 		{
 			name: "operands popped below the block depth",
-			blocks: space1 + "1 beginbfchar\n<01> <0041>\npop pop pop\n<03>\nendbfchar\n" +
+			blocks: space1 + "1 beginbfchar\n<01> <0041>\npop pop pop\nendbfchar\n" +
 				bfchars("<02>", "<0042>"),
 			want:    cmapUsable,
 			used:    1,

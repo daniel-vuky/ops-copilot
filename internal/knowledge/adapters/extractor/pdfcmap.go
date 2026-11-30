@@ -94,75 +94,95 @@ type codeSpace struct {
 // lookup returns the text of the code of n bytes (1 to 4) whose
 // big-endian value is code, and whether it is mapped. A code mapped to no
 // text returns an empty slice and true. bfchar entries win over bfrange
-// entries. Callers must not modify the returned slice.
+// entries. Callers must not modify the returned slice. It is find with the
+// shift applied, in a new slice when there is one.
 func (cm *toUnicode) lookup(code uint32, n int) ([]rune, bool) {
+	return shifted(cm.find(code, n))
+}
+
+// find returns the text of the code of n bytes whose big-endian value is
+// code as an arena run and a shift: the text is the run with shift added to
+// its last rune (see shiftRune). It reports whether the code is mapped. The
+// shift is zero for a bfchar entry, for the first code of a bfrange, and
+// for a bfrange whose dst ends in U+FFFD (an unpaired surrogate or a
+// written U+FFFD), which keeps it for every code. A bfrange whose dst is
+// U+0000 alone leaves its first code unmapped; its later codes are shifted
+// past U+0000. find does not allocate. Callers must not modify the run.
+func (cm *toUnicode) find(code uint32, n int) (run []rune, shift uint32, ok bool) {
 	if n < 1 || n > maxCodeLen {
-		return nil, false
+		return nil, 0, false
 	}
 	key := uint8(n)
 	if i, ok := slices.BinarySearchFunc(cm.chars, cmapChar{code: code, n: key}, compareChars); ok {
 		c := cm.chars[i]
-		return cm.arena[c.off : c.off+uint32(c.cnt) : c.off+uint32(c.cnt)], true
+		return cm.arena[c.off : c.off+uint32(c.cnt) : c.off+uint32(c.cnt)], 0, true
 	}
 	i, ok := slices.BinarySearchFunc(cm.ranges, cmapRange{lo: code, n: key}, compareRanges)
 	if !ok {
 		i--
 	}
 	if i < 0 {
-		return nil, false
+		return nil, 0, false
 	}
 	r := cm.ranges[i]
 	if r.n != key || code < r.lo || code > r.hi {
-		return nil, false
+		return nil, 0, false
 	}
-	return cm.rangeText(r, code)
-}
-
-// rangeText returns the text of code in r: its dst with code − base added
-// to the last rune. A last rune of U+FFFD (an unpaired surrogate or a
-// written U+FFFD) is kept unchanged for every code of the range. A result
-// in the surrogate range or past U+10FFFF is U+FFFD; a result of U+0000
-// alone is unmapped. When no rune changes, the result is the arena run
-// itself: callers must not modify it.
-func (cm *toUnicode) rangeText(r cmapRange, code uint32) ([]rune, bool) {
 	end := r.off + uint32(r.cnt)
 	dst := cm.arena[r.off:end:end]
-	if r.cnt == 0 {
-		return dst, true
+	switch {
+	case r.cnt == 0:
+		return dst, 0, true
+	case code == r.base && len(dst) == 1 && dst[0] == 0:
+		return nil, 0, false
+	case code == r.base || dst[len(dst)-1] == unicode.ReplacementChar:
+		return dst, 0, true
 	}
-	if code == r.base || dst[len(dst)-1] == unicode.ReplacementChar {
-		if len(dst) == 1 && dst[0] == 0 {
-			return nil, false
-		}
-		return dst, true
+	return dst, code - r.base, true
+}
+
+// shiftRune returns r + shift; a result in the surrogate range or past
+// U+10FFFF is U+FFFD.
+func shiftRune(r rune, shift uint32) rune {
+	last := int64(r) + int64(shift)
+	if last > unicode.MaxRune || last >= surrogateMin && last <= surrogateMax {
+		return unicode.ReplacementChar
 	}
-	text := slices.Clone(dst)
-	switch last := int64(text[len(text)-1]) + int64(code-r.base); {
-	case last > unicode.MaxRune || last >= surrogateMin && last <= surrogateMax:
-		text[len(text)-1] = unicode.ReplacementChar
-	default:
-		text[len(text)-1] = rune(last) // #nosec G115 -- at most unicode.MaxRune
+	return rune(last) // #nosec G115 -- at most unicode.MaxRune
+}
+
+// shifted returns the text find described: run itself when shift is zero,
+// else a copy with shift added to its last rune.
+func shifted(run []rune, shift uint32, ok bool) ([]rune, bool) {
+	if !ok || shift == 0 {
+		return run, ok
 	}
-	if len(text) == 1 && text[0] == 0 {
-		return nil, false
-	}
+	text := slices.Clone(run)
+	text[len(text)-1] = shiftRune(text[len(text)-1], shift)
 	return text, true
 }
 
 // lookupByValue returns the text of code whatever the length of its
 // source in the CMap; when sources of several lengths map it, the shortest
-// wins. It is how simple fonts and Identity-H fonts, whose codes the font
-// splits, look their codes up.
+// wins. It is findByValue with the shift applied.
 func (cm *toUnicode) lookupByValue(code uint32) ([]rune, bool) {
+	return shifted(cm.findByValue(code))
+}
+
+// findByValue is find for code whatever the length of its source in the
+// CMap; when sources of several lengths map it, the shortest wins. It is
+// how simple fonts and Identity-H fonts, whose codes the font splits, look
+// their codes up.
+func (cm *toUnicode) findByValue(code uint32) (run []rune, shift uint32, ok bool) {
 	for n := 1; n <= maxCodeLen; n++ {
 		if n < maxCodeLen && code >= 1<<(8*n) {
 			continue
 		}
-		if text, ok := cm.lookup(code, n); ok {
-			return text, true
+		if run, shift, ok := cm.find(code, n); ok {
+			return run, shift, true
 		}
 	}
-	return nil, false
+	return nil, 0, false
 }
 
 // split returns the length of the next code of raw for a Type0 font whose

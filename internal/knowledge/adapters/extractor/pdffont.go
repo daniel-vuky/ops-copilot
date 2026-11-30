@@ -158,41 +158,51 @@ func (pf *pageFonts) get(name string) *pdfFont {
 // decoder returns the decoder of font (spec A1). A font whose /ToUnicode
 // is a CMap stream is read by parseToUnicode, with the entries the page has
 // left, and every entry it reads is charged to the page. A usable CMap
-// decodes the font through a cmapDecoder. A capped one, or one not read
-// because the page has no entries left, is never handed to the library,
-// which would parse it with no cap: every code takes the cmapDecoder's
-// fallback. Any other font, and a font whose CMap is unusable, keeps the
-// library's decoder, as before.
+// decodes the font through a cmapDecoder. The library never reads a
+// ToUnicode stream, since its reader has no caps: a capped CMap, one not
+// read because the page has no entries left, and an unusable one on a font
+// whose library decoder would read it (see libReadsToUnicode) decode
+// through an empty CMap, so every code takes the cmapDecoder's fallback.
+// Any other font keeps the library's decoder, as before.
 func (pf *pageFonts) decoder(font pdf.Value) pdf.TextEncoding {
-	cm, outcome := pf.readToUnicode(font)
-	switch outcome {
-	case cmapUsable:
+	cm, outcome, stream := pf.readToUnicode(font)
+	switch {
+	case outcome == cmapUsable:
 		return newCMapDecoder(font, cm)
-	case cmapCapped:
+	case outcome == cmapCapped, stream && libReadsToUnicode(font):
 		return newCMapDecoder(font, &toUnicode{})
 	}
 	lib := pdf.Font{V: font}
 	return lib.Encoder()
 }
 
+// libReadsToUnicode reports whether the library's decoder of font parses
+// its /ToUnicode: it does when /Encoding is absent or /Identity-H.
+func libReadsToUnicode(font pdf.Value) bool {
+	enc := font.Key("Encoding")
+	return enc.IsNull() || enc.Kind() == pdf.Name && enc.Name() == "Identity-H"
+}
+
 // readToUnicode parses the /ToUnicode of font, if it is a stream, and
-// charges the entries read to the page. A font with no /ToUnicode stream is
-// unusable and charges nothing. A panic while resolving /ToUnicode is read
-// as unusable, so the font keeps the library's decoder as before; the
+// charges the entries read to the page; stream reports whether it is one. A
+// font with no /ToUnicode stream is unusable and charges nothing. A panic
+// while resolving /ToUnicode is read as unusable and not a stream, so the
+// font keeps the library's decoder as before: an encoding that reads
+// /ToUnicode fails the page on it, as before; any other ignores it. The
 // recovered value is dropped, since library panics quote file bytes.
-func (pf *pageFonts) readToUnicode(font pdf.Value) (cm *toUnicode, outcome cmapOutcome) {
+func (pf *pageFonts) readToUnicode(font pdf.Value) (cm *toUnicode, outcome cmapOutcome, stream bool) {
 	defer func() {
 		if recover() != nil {
-			cm, outcome = nil, cmapUnusable
+			cm, outcome, stream = nil, cmapUnusable, false
 		}
 	}()
-	stream := font.Key("ToUnicode")
-	if stream.Kind() != pdf.Stream {
-		return nil, cmapUnusable
+	v := font.Key("ToUnicode")
+	if v.Kind() != pdf.Stream {
+		return nil, cmapUnusable, false
 	}
-	cm, used, outcome := parseToUnicode(stream, pf.cmapLeft)
+	cm, used, outcome := parseToUnicode(v, pf.cmapLeft)
 	pf.cmapLeft -= used
-	return cm, outcome
+	return cm, outcome, true
 }
 
 // codeRule is how a font splits a string into the codes its ToUnicode CMap
@@ -212,9 +222,11 @@ const (
 )
 
 // cmapDecoder decodes a font's strings through its ToUnicode CMap. A code
-// the CMap does not map reads through the library's decoder for that one
-// byte when the font is simple and its /Encoding is /WinAnsiEncoding,
-// /MacRomanEncoding or a dictionary; any other code reads as U+FFFD.
+// the CMap does not map reads through the library's decoder of its byte
+// when the font is simple and its /Encoding is /WinAnsiEncoding,
+// /MacRomanEncoding or a dictionary, which never read /ToUnicode; any
+// other code reads as U+FFFD. A control character other than tab, LF and
+// CR, mapped or from the fallback, reads as U+FFFD.
 type cmapDecoder struct {
 	cm   *toUnicode
 	rule codeRule
@@ -229,7 +241,7 @@ type cmapDecoder struct {
 // newCMapDecoder returns the decoder of font through cm. With an empty cm
 // every code takes the fallback.
 func newCMapDecoder(font pdf.Value, cm *toUnicode) *cmapDecoder {
-	d := &cmapDecoder{cm: cm}
+	d := &cmapDecoder{cm: cm, rule: oneByte}
 	switch font.Key("Subtype").Name() {
 	case "Type0":
 		d.rule = codespace
@@ -253,61 +265,85 @@ func newCMapDecoder(font pdf.Value, cm *toUnicode) *cmapDecoder {
 
 // Decode implements pdf.TextEncoding. For an Identity-H font a trailing
 // odd byte reads as U+FFFD, as the library reads it; measure ignores it.
+// Consecutive codes taking the library fallback are decoded by one call.
 func (d *cmapDecoder) Decode(raw string) string {
 	var b strings.Builder
 	b.Grow(len(raw))
+	pending := -1 // start of the codes waiting for the library fallback
 	for i := 0; i < len(raw); {
-		var (
-			text   []rune
-			mapped bool
-			n      int
-		)
-		switch d.rule {
-		case oneByte:
-			n = 1
-			text, mapped = d.cm.lookupByValue(uint32(raw[i]))
-		case twoBytes:
-			n = min(2, len(raw)-i)
-			if n == 2 {
-				text, mapped = d.cm.lookupByValue(beUint32(raw[i : i+2]))
+		run, shift, n, mapped := d.next(raw[i:])
+		if !mapped && !d.font.IsNull() {
+			if pending < 0 {
+				pending = i
 			}
-		case codespace:
-			var ok bool
-			if n, ok = d.cm.split(raw[i:]); ok {
-				text, mapped = d.cm.lookup(beUint32(raw[i:i+n]), n)
-			}
+			i += n
+			continue
+		}
+		if pending >= 0 {
+			d.fallback(&b, raw[pending:i])
+			pending = -1
 		}
 		if mapped {
-			for _, r := range text {
-				b.WriteRune(r)
+			for j, r := range run {
+				if j == len(run)-1 && shift != 0 {
+					r = shiftRune(r, shift)
+				}
+				writeText(&b, r)
 			}
 		} else {
-			d.fallback(&b, raw[i:i+n])
+			b.WriteRune(unicode.ReplacementChar)
 		}
 		i += n
+	}
+	if pending >= 0 {
+		d.fallback(&b, raw[pending:])
 	}
 	return b.String()
 }
 
-// fallback writes the text of code, which the CMap does not map: the
-// library's decoding of the byte for a simple font with a known encoding,
-// where a control character other than tab, LF and CR reads as U+FFFD;
-// U+FFFD for any other font.
-func (d *cmapDecoder) fallback(b *strings.Builder, code string) {
-	if d.font.IsNull() {
-		b.WriteRune(unicode.ReplacementChar)
-		return
+// next splits the next code of rest, which is not empty, by the font's
+// rule and looks it up as find does. n is the code's length in bytes, at
+// least 1.
+func (d *cmapDecoder) next(rest string) (run []rune, shift uint32, n int, mapped bool) {
+	switch d.rule {
+	case twoBytes:
+		if len(rest) < 2 {
+			return nil, 0, len(rest), false
+		}
+		run, shift, mapped = d.cm.findByValue(beUint32(rest[:2]))
+		return run, shift, 2, mapped
+	case codespace:
+		n, ok := d.cm.split(rest)
+		if !ok {
+			return nil, 0, n, false
+		}
+		run, shift, mapped = d.cm.find(beUint32(rest[:n]), n)
+		return run, shift, n, mapped
 	}
+	run, shift, mapped = d.cm.findByValue(uint32(rest[0]))
+	return run, shift, 1, mapped
+}
+
+// fallback writes the library's decoding of codes, one byte each, which
+// the CMap does not map; d.font must not be null.
+func (d *cmapDecoder) fallback(b *strings.Builder, codes string) {
 	if d.lib == nil {
 		lib := pdf.Font{V: d.font}
 		d.lib = lib.Encoder()
 	}
-	for _, r := range d.lib.Decode(code) {
-		if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
-			r = unicode.ReplacementChar
-		}
-		b.WriteRune(r)
+	for _, r := range d.lib.Decode(codes) {
+		writeText(b, r)
 	}
+}
+
+// writeText writes r to b, or U+FFFD for a control character other than
+// tab, LF and CR: neither a CMap nor the library fallback may put one in
+// the text.
+func writeText(b *strings.Builder, r rune) {
+	if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
+		r = unicode.ReplacementChar
+	}
+	b.WriteRune(r)
 }
 
 // hasKey reports whether name is a key of the page's /Font dictionary.
