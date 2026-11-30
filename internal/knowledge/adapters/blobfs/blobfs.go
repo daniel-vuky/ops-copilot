@@ -56,8 +56,14 @@ var _ knowledge.BlobStore = (*Store)(nil)
 // New prepares the upload folder in dataDir, which must exist: it creates
 // uploads/ and uploads/.tmp/ with mode 0700 when missing, and sets them to
 // 0700 when present. It refuses either one when it is not a directory, a
-// symlink included.
+// symlink included. It syncs the parent of a directory it created, and
+// uploads/ once before it returns.
 func New(dataDir string) (*Store, error) {
+	return open(dataDir, (*os.File).Sync)
+}
+
+// open is New with the function that flushes a file or directory to disk.
+func open(dataDir string, sync func(*os.File) error) (*Store, error) {
 	if dataDir == "" {
 		return nil, errors.New("blobfs: data dir is required")
 	}
@@ -68,15 +74,25 @@ func New(dataDir string) (*Store, error) {
 	s := &Store{
 		root: filepath.Join(dir, uploadsDirName),
 		tmp:  filepath.Join(dir, uploadsDirName, tmpDirName),
-		sync: (*os.File).Sync,
+		sync: sync,
 	}
 	for _, d := range []string{s.root, s.tmp} {
-		if _, err := ensureDir(d); err != nil {
+		created, err := ensureDir(d)
+		if err != nil {
 			return nil, err
 		}
 		if err := os.Chmod(d, dirMode); err != nil {
 			return nil, fmt.Errorf("blobfs: set %s mode: %w", d, err)
 		}
+		// uploads/ itself is synced below, after .tmp/ is in it.
+		if created && d == s.root {
+			if err := s.syncPath(dir); err != nil {
+				return nil, fmt.Errorf("blobfs: sync data dir: %w", err)
+			}
+		}
+	}
+	if err := s.syncPath(s.root); err != nil {
+		return nil, fmt.Errorf("blobfs: sync upload folder: %w", err)
 	}
 	return s, nil
 }
@@ -132,13 +148,14 @@ func (s *Store) Stage(r io.Reader, limit int64) (st knowledge.Staged, err error)
 }
 
 // Publish hard-links the temporary file of st to the final name of
-// st.Hash and syncs the directories it changed. When the final name is
-// already there it keeps that file and created is false: Publish never
-// writes over a final name. It removes the temporary file in every case
-// but one: an invalid st.Hash or st.Ref is refused, without touching the
-// file system, and the caller's Discard has nothing it may remove.
-// created reports whether this call made the final name, also when err
-// is not nil.
+// st.Hash, then syncs uploads/ when it created <hh>, and always syncs
+// <hh> after the link. When the final name is already there it keeps that
+// file and created is false: Publish never writes over a final name. That
+// file must be a regular file of st.Size bytes, or Publish returns an
+// error. It removes the temporary file in every case but one: an invalid
+// st.Hash or st.Ref is refused, without touching the file system, and the
+// caller's Discard has nothing it may remove. created reports whether
+// this call made the final name, also when err is not nil.
 func (s *Store) Publish(st knowledge.Staged) (created bool, err error) {
 	if !validHash(st.Hash) {
 		return false, ErrInvalidHash
@@ -168,10 +185,11 @@ func (s *Store) Publish(st knowledge.Staged) (created bool, err error) {
 		}
 	}
 
-	err = os.Link(tmp, filepath.Join(hashDir, st.Hash))
+	final := filepath.Join(hashDir, st.Hash)
+	err = os.Link(tmp, final)
 	switch {
 	case errors.Is(err, fs.ErrExist):
-		return false, nil
+		return false, checkExisting(final, st.Size)
 	case err != nil:
 		return false, fmt.Errorf("blobfs: publish upload: %w", err)
 	}
@@ -204,16 +222,25 @@ func (s *Store) Remove(hash string) error {
 }
 
 // Open opens the file under the final name of hash for reading. A missing
-// file gives an error matching fs.ErrNotExist.
+// file gives an error matching fs.ErrNotExist. It refuses anything but a
+// regular file, a symlink included.
 func (s *Store) Open(hash string) (io.ReadCloser, error) {
 	if !validHash(hash) {
 		return nil, ErrInvalidHash
 	}
-	f, err := os.Open(s.final(hash))
+	path := s.final(hash)
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("blobfs: stat upload: %w", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("blobfs: upload %s is not a regular file", hash)
+	}
+	f, err := os.Open(path) //nolint:gosec // G304: path is the upload folder plus a validated hash
 	if err != nil {
 		return nil, fmt.Errorf("blobfs: open upload: %w", err)
 	}
-	fi, err := f.Stat()
+	fi, err = f.Stat()
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("blobfs: stat upload: %w", err), f.Close())
 	}
@@ -227,6 +254,10 @@ func (s *Store) Open(hash string) (io.ReadCloser, error) {
 // name whose hash live reports false (ADR 0008 §1, start sweep). It never
 // follows a symlink, and it leaves alone any name that is not a final
 // name. It goes on after an error and returns them all.
+//
+// Sweep runs only at start, before any Stage or Publish: it deletes the
+// temporary files of uploads in flight, and it trusts live as a snapshot
+// that no upload changes while it runs.
 func (s *Store) Sweep(live func(hash string) bool) error {
 	var errs []error
 
@@ -301,6 +332,19 @@ func ensureDir(path string) (created bool, err error) {
 		return false, fmt.Errorf("blobfs: %s is not a directory", path)
 	}
 	return false, nil
+}
+
+// checkExisting accepts the file already under a final name only when it
+// is a regular file of size bytes; it never changes it.
+func checkExisting(final string, size int64) error {
+	fi, err := os.Lstat(final)
+	if err != nil {
+		return fmt.Errorf("blobfs: stat existing upload: %w", err)
+	}
+	if !fi.Mode().IsRegular() || fi.Size() != size {
+		return fmt.Errorf("blobfs: existing upload %s is not a regular file of %d bytes", filepath.Base(final), size)
+	}
+	return nil
 }
 
 // removeIfExists removes path; a missing path is not an error.

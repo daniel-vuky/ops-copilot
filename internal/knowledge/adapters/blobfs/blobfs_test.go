@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -264,16 +265,44 @@ func TestStageReadErrorKeepsNoFile(t *testing.T) {
 func TestStageSyncsTempFile(t *testing.T) {
 	t.Parallel()
 	s, dir := newStore(t)
+	data := []byte("sync me")
+	tmpDir := filepath.Join(dir, uploadsDirName, tmpDirName)
 	var synced []string
 	s.sync = func(f *os.File) error {
 		synced = append(synced, f.Name())
+		if filepath.Dir(f.Name()) == tmpDir {
+			fi, err := f.Stat()
+			if err != nil {
+				t.Errorf("stat synced temp file: %v", err)
+			} else if fi.Size() != int64(len(data)) {
+				t.Errorf("temp file synced at %d bytes, want all %d", fi.Size(), len(data))
+			}
+		}
 		return f.Sync()
 	}
 
-	st := stage(t, s, []byte("sync me"))
-	want := filepath.Join(dir, uploadsDirName, tmpDirName, st.Ref)
+	st := stage(t, s, data)
+	want := filepath.Join(tmpDir, st.Ref)
 	if !containsPath(synced, want) {
 		t.Errorf("synced %v, want %s among them", synced, want)
+	}
+}
+
+func TestNewSyncsCreatedDirs(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	var synced []string
+	_, err := open(dir, func(f *os.File) error {
+		synced = append(synced, f.Name())
+		return f.Sync()
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	for _, want := range []string{dir, filepath.Join(dir, uploadsDirName)} {
+		if !containsPath(synced, want) {
+			t.Errorf("synced %v, want %s among them", synced, want)
+		}
 	}
 }
 
@@ -322,17 +351,170 @@ func TestPublishCreatesFinalName(t *testing.T) {
 func TestPublishSyncsDirectories(t *testing.T) {
 	t.Parallel()
 	s, dir := newStore(t)
+	data := []byte("dir sync")
+	hash := hashHex(data)
+	final := finalPath(dir, hash)
+	root := filepath.Join(dir, uploadsDirName)
+	hashDir := filepath.Dir(final)
+	var synced []string
+	s.sync = func(f *os.File) error {
+		synced = append(synced, f.Name())
+		_, err := os.Lstat(final)
+		switch filepath.Clean(f.Name()) {
+		case root:
+			if !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("final name present (err %v) when uploads/ is synced, want it absent", err)
+			}
+		case hashDir:
+			if err != nil {
+				t.Errorf("final name absent (err %v) when <hh> is synced, want it present", err)
+			}
+		}
+		return f.Sync()
+	}
+	publish(t, s, data)
+	for _, want := range []string{hashDir, root} {
+		if !containsPath(synced, want) {
+			t.Errorf("synced %v, want %s among them", synced, want)
+		}
+	}
+}
+
+func TestPublishSyncsExistingHashDir(t *testing.T) {
+	t.Parallel()
+	s, dir := newStore(t)
+	// Two contents in one <hh> directory: the second Publish finds it.
+	a, b := sameHashDirPair()
+	publish(t, s, a)
+	hashDir := filepath.Dir(finalPath(dir, hashHex(b)))
 	var synced []string
 	s.sync = func(f *os.File) error {
 		synced = append(synced, f.Name())
 		return f.Sync()
 	}
-	st, _ := publish(t, s, []byte("dir sync"))
-	hashDir := filepath.Dir(finalPath(dir, st.Hash))
-	for _, want := range []string{hashDir, filepath.Join(dir, uploadsDirName)} {
-		if !containsPath(synced, want) {
-			t.Errorf("synced %v, want %s among them", synced, want)
-		}
+	if _, created := publish(t, s, b); !created {
+		t.Fatal("created = false, want true")
+	}
+	if !containsPath(synced, hashDir) {
+		t.Errorf("synced %v, want the existing %s", synced, hashDir)
+	}
+}
+
+func TestPublishCreatedIsAccurateOnError(t *testing.T) {
+	t.Parallel()
+	boom := errors.New("sync failed")
+	cases := []struct {
+		name        string
+		failOn      func(dir, hash string) string
+		wantCreated bool
+		wantFinal   bool
+	}{
+		{"hash dir sync", func(dir, hash string) string { return filepath.Dir(finalPath(dir, hash)) }, true, true},
+		{"upload folder sync", func(dir, _ string) string { return filepath.Join(dir, uploadsDirName) }, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, dir := newStore(t)
+			st := stage(t, s, []byte("created on error"))
+			fail := tc.failOn(dir, st.Hash)
+			s.sync = func(f *os.File) error {
+				if filepath.Clean(f.Name()) == fail {
+					return boom
+				}
+				return f.Sync()
+			}
+			created, err := s.Publish(st)
+			if !errors.Is(err, boom) {
+				t.Fatalf("Publish err = %v, want the sync error", err)
+			}
+			if created != tc.wantCreated {
+				t.Errorf("created = %v, want %v", created, tc.wantCreated)
+			}
+			_, statErr := os.Lstat(finalPath(dir, st.Hash))
+			if gotFinal := statErr == nil; gotFinal != tc.wantFinal {
+				t.Errorf("final name present = %v (err %v), want %v", gotFinal, statErr, tc.wantFinal)
+			}
+			if names := tmpEntries(t, dir); len(names) != 0 {
+				t.Errorf("tmp dir holds %v, want the temp file removed", names)
+			}
+		})
+	}
+}
+
+func TestPublishSizeMismatch(t *testing.T) {
+	t.Parallel()
+	s, dir := newStore(t)
+	st := stage(t, s, []byte("sized"))
+	st.Size++
+	if _, err := s.Publish(st); err == nil {
+		t.Fatal("Publish with a wrong size succeeded, want an error")
+	}
+	if _, err := os.Lstat(finalPath(dir, st.Hash)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("final name exists (err %v), want none", err)
+	}
+	if names := tmpEntries(t, dir); len(names) != 0 {
+		t.Errorf("tmp dir holds %v, want the temp file removed", names)
+	}
+}
+
+func TestPublishRefusesUnexpectedFinalName(t *testing.T) {
+	t.Parallel()
+	data := []byte("real bytes")
+	cases := map[string]func(t *testing.T, final string){
+		"other size": func(t *testing.T, final string) {
+			if err := os.WriteFile(final, []byte("not the same size"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"directory": func(t *testing.T, final string) {
+			if err := os.Mkdir(final, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"symlink": func(t *testing.T, final string) {
+			target := filepath.Join(t.TempDir(), "target")
+			if err := os.WriteFile(target, bytes.Repeat([]byte{'x'}, len(data)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, final); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, plant := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s, dir := newStore(t)
+			st := stage(t, s, data)
+			final := finalPath(dir, st.Hash)
+			if err := os.MkdirAll(filepath.Dir(final), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			plant(t, final)
+			before, err := os.Lstat(final)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			created, err := s.Publish(st)
+			if err == nil {
+				t.Fatal("Publish succeeded, want an error")
+			}
+			if created {
+				t.Error("created = true, want false")
+			}
+			after, err := os.Lstat(final)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !os.SameFile(before, after) {
+				t.Error("final name replaced, want it untouched")
+			}
+			if names := tmpEntries(t, dir); len(names) != 0 {
+				t.Errorf("tmp dir holds %v, want the temp file removed", names)
+			}
+		})
 	}
 }
 
@@ -379,7 +561,7 @@ func TestPublishNeverOverwritesFinalName(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(final), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	marker := []byte("already here")
+	marker := bytes.Repeat([]byte{'m'}, len(data)) // same size, other bytes
 	if err := os.WriteFile(final, marker, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -447,7 +629,7 @@ func TestDiscardIgnoresBadRef(t *testing.T) {
 	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, ref := range []string{"", ".", "..", "../../victim", "/" + victim, "a/b"} {
+	for _, ref := range badRefs(victim) {
 		s.Discard(knowledge.Staged{Hash: hashHex(nil), Ref: ref})
 	}
 	if _, err := os.Stat(victim); err != nil {
@@ -575,10 +757,10 @@ func TestPublishRefusesBadRef(t *testing.T) {
 	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, ref := range []string{"", ".", "..", "../../victim", victim, "a/b"} {
+	for _, ref := range badRefs(victim) {
 		st := knowledge.Staged{Hash: hashHex([]byte("keep")), Size: 4, Ref: ref}
-		if _, err := s.Publish(st); err == nil {
-			t.Errorf("Publish with Ref %q succeeded, want an error", ref)
+		if _, err := s.Publish(st); !errors.Is(err, errInvalidRef) {
+			t.Errorf("Publish with Ref %q: err = %v, want errInvalidRef", ref, err)
 		}
 	}
 	if _, err := os.Stat(victim); err != nil {
@@ -687,6 +869,31 @@ func TestSweepLeavesSymlinkTargets(t *testing.T) {
 	}
 	if _, err := os.Stat(keep); err != nil {
 		t.Errorf("file behind a symlink: %v, want it kept", err)
+	}
+}
+
+// badRefs returns Refs that Stage cannot have made; victim is an absolute
+// path the test plants.
+func badRefs(victim string) []string {
+	return []string{
+		"", ".", "..", "../../victim", victim, "/" + victim, "a/b",
+		"upload-x/../../../victim",
+		"upload-/../../victim",
+		"upload-..\\x",
+	}
+}
+
+// sameHashDirPair returns two contents whose hashes share their first two
+// characters, so their final names share one <hh> directory.
+func sameHashDirPair() (a, b []byte) {
+	seen := map[string][]byte{}
+	for i := 0; ; i++ {
+		c := []byte(fmt.Sprintf("content %d", i))
+		p := hashHex(c)[:2]
+		if prev, ok := seen[p]; ok {
+			return prev, c
+		}
+		seen[p] = c
 	}
 }
 
