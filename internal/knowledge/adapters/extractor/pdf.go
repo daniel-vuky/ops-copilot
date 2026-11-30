@@ -37,6 +37,25 @@ var errPDF = fmt.Errorf("%w: malformed PDF", knowledge.ErrUnparseable)
 // so a one-page file whose only page fails cannot be parsed. Running out of
 // text budget on any page fails the file as text too large. A panic in the
 // library outside a page is recovered by Run as "cannot be parsed".
+//
+// A page's text is read by walkPage, which keeps word and line breaks by
+// the position of each run of text. Known limitations:
+//   - text inside Form XObjects is not read;
+//   - text comes in content-stream order, not layout reading order, and
+//     right-to-left text is not reordered;
+//   - hyphenated words stay split, and /ActualText is not used;
+//   - Type3, Identity-V and other-CMap fonts have unknown widths, so their
+//     runs are joined by baseline alone;
+//   - invisible text (Tr 3, such as an OCR layer) is kept on purpose;
+//   - the library tokenises inline images (BI … ID … EI), so a stray
+//     delimiter in their data fails that page;
+//   - the library joins the streams of a /Contents array with no separator;
+//   - an unmapped glyph reads as U+FFFD;
+//   - fonts are parsed again on every page that uses them, as before;
+//   - the font caps bound the entries read and kept, not the library's
+//     cost of re-parsing an indirect object each time it is accessed;
+//     that cost is bounded by the child's time and memory limits (ADR 0008
+//     §5).
 func parsePDF(data []byte, maxText int64) ([]Page, error) {
 	r, err := pdf.NewReader(pdfReaderAt(data), int64(len(data)))
 	if err != nil {

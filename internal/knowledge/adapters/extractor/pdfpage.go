@@ -37,13 +37,7 @@ func (w *pageWriter) write(s string) {
 // pdfPageWalk writes the text of page p to w. A panic fails the page and
 // keeps what was written before it. It is a variable so that a test can make
 // it fail.
-var pdfPageWalk = func(p pdf.Page, w *pageWriter) {
-	text, err := p.GetPlainText(nil)
-	if err != nil {
-		panic(err)
-	}
-	w.write(text)
-}
+var pdfPageWalk = walkPage
 
 // readPage returns the normalised text of page p and whether its walk
 // failed. A page with no /Contents is empty and not failed. A panic during
