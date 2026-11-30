@@ -1,9 +1,7 @@
 package extractor
 
 import (
-	"bytes"
 	"fmt"
-	"strings"
 
 	"github.com/ledongthuc/pdf"
 
@@ -12,12 +10,6 @@ import (
 
 func init() {
 	Register(string(knowledge.TypePDF), parsePDF)
-}
-
-// pdfPageText returns the plain text of one PDF page. It is a variable so
-// that a test can make it panic.
-var pdfPageText = func(p pdf.Page) (string, error) {
-	return p.GetPlainText(nil)
 }
 
 // Bounds on the walk of a PDF page tree, so that a tree that contains
@@ -30,15 +22,23 @@ const (
 // errPDF is the cause of a PDF that cannot be parsed.
 var errPDF = fmt.Errorf("%w: malformed PDF", knowledge.ErrUnparseable)
 
-// parsePDF returns one untitled page per PDF page, in page-tree order, with
-// the page's plain text trimmed of surrounding white space; a page with no
-// text, such as a scanned one, is an empty page (ADR 0008 §4). The PDF
+// parsePDF returns one untitled page per PDF page, in page-tree order; a
+// page with no text, such as a scanned one, is an empty page and keeps its
+// number (ADR 0008 §4). A file whose header says PDF 2.x is read like a PDF
+// 1.7 file. Each page's text is normalised by normalizePageText. The PDF
 // library decompresses streams itself, so the child's output, time and
-// memory limits bound it (ADR 0008 §5). A file the library cannot read, or
-// a page whose text it cannot read, cannot be parsed; a panic in the
-// library is recovered by Run as "cannot be parsed".
+// memory limits bound it (ADR 0008 §5). A file the library cannot open
+// cannot be parsed.
+//
+// A page whose text cannot be read, such as one with a damaged stream, is
+// failed: it keeps the text read before the failure, or is empty. The file
+// cannot be parsed when more than half of its pages failed, or when a page
+// failed and no page has text (a failed page's partial text counts as text);
+// so a one-page file whose only page fails cannot be parsed. Running out of
+// text budget on any page fails the file as text too large. A panic in the
+// library outside a page is recovered by Run as "cannot be parsed".
 func parsePDF(data []byte, maxText int64) ([]Page, error) {
-	r, err := pdf.NewReader(bytes.NewReader(data), int64(len(data)))
+	r, err := pdf.NewReader(pdfReaderAt(data), int64(len(data)))
 	if err != nil {
 		return nil, errPDF
 	}
@@ -48,16 +48,22 @@ func parsePDF(data []byte, maxText int64) ([]Page, error) {
 	}
 	budget := &textBudget{left: maxText}
 	pages := make([]Page, 0, len(leaves))
+	failed, hasText := 0, false
 	for _, leaf := range leaves {
-		text, err := pdfPageText(leaf)
+		text, pageFailed, err := readPage(leaf, budget)
 		if err != nil {
-			return nil, errPDF
-		}
-		text = strings.TrimSpace(text)
-		if err := budget.take(len(text)); err != nil {
 			return nil, err
 		}
+		if pageFailed {
+			failed++
+		}
+		if text != "" {
+			hasText = true
+		}
 		pages = append(pages, Page{Text: text})
+	}
+	if 2*failed > len(pages) || failed > 0 && !hasText {
+		return nil, errPDF
 	}
 	return pages, nil
 }
