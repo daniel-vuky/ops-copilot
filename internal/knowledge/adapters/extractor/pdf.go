@@ -44,13 +44,17 @@ var errPDF = fmt.Errorf("%w: malformed PDF", knowledge.ErrUnparseable)
 //   - text comes in content-stream order, not layout reading order, and
 //     right-to-left text is not reordered;
 //   - hyphenated words stay split, and /ActualText is not used;
-//   - Type3, Identity-V and other-CMap fonts have unknown widths, so their
-//     runs are joined by baseline alone;
-//   - Skia (Chrome "Save as PDF") writes system and variable fonts, CJK
-//     fallback fonts and emoji as Type3 fonts: they decode through
-//     /Differences, not /ToUnicode, so their text is garbage, as before,
-//     and their glyphs are joined with a space, their widths being
-//     unknown;
+//   - Identity-V and other-CMap Type0 fonts have unknown widths, and so has
+//     a Type3 font whose /FontMatrix is not a plain scale (b = 0, a > 0):
+//     their runs are joined by baseline alone;
+//   - a Type3 font that scales its glyphs through the CTM (/FontMatrix
+//     [1 0 0 1 0 0], Tf size 1) has an em, taken from Tf, far smaller than
+//     its glyphs, so its word gaps may split words;
+//   - a font with a /ToUnicode CMap decodes through it (Skia's Type3 fonts
+//     for system fonts, CJK fallback and emoji included); a code the CMap
+//     does not map reads through the font's WinAnsi, MacRoman or
+//     /Differences encoding, or as U+FFFD for any other font. A CMap past
+//     its caps, or past its page's, is not read by the library either;
 //   - letter-spacing of half an em or more splits a word into its letters;
 //   - two one-glyph words spaced by less than half an em, with no space
 //     glyph between them (as in pdfTeX's [(I)-333(a)] TJ), are joined;

@@ -3,6 +3,8 @@ package extractor
 import (
 	"math"
 	"sort"
+	"strings"
+	"unicode"
 
 	"github.com/ledongthuc/pdf"
 )
@@ -33,6 +35,9 @@ const (
 	// defaultCIDWidth is the width of a code not in /W when the
 	// descendant has no /DW (PDF 32000 §9.7.4.3).
 	defaultCIDWidth = 1000
+	// maxPageCMapEntries is the number of ToUnicode entries read for all
+	// the fonts of a page (spec A1).
+	maxPageCMapEntries = 4 * maxCMapEntries
 )
 
 // pageResources returns the /Resources dictionary of page, or of its
@@ -99,23 +104,30 @@ type pageFonts struct {
 	// keys holds the names of the /Font dictionary, read on the first
 	// name that resolves to null.
 	keys map[string]bool
+	// cmapLeft is the number of ToUnicode entries the page may still read.
+	cmapLeft int
 }
 
 // newPageFonts returns the font cache of a page whose /Resources is
 // resources.
 func newPageFonts(resources pdf.Value) *pageFonts {
-	return &pageFonts{dict: resources.Key("Font"), fonts: make(map[string]*pdfFont)}
+	return &pageFonts{
+		dict:     resources.Key("Font"),
+		fonts:    make(map[string]*pdfFont),
+		cmapLeft: maxPageCMapEntries,
+	}
 }
 
 // get returns the font the page names name; it is never nil. A name the
 // page's /Font does not hold gives missingFont and is not cached; an entry
 // that is not a dictionary, or that resolves to null, gives missingFont
 // too, cached under its name, so it is resolved once.
-// Every other name is cached with its decoder, so a ToUnicode CMap is
-// parsed once per page; a panic from the decoder propagates and fails the
-// page. Width data is parsed for the first maxWidthFonts fonts only and
-// kept while the page stays within maxWidthData; other fonts, and fonts
-// whose width data cannot be read, have unknown widths.
+// Every other name is cached with its decoder (see decoder), so a ToUnicode
+// CMap is parsed once per page; a panic from the library's decoder
+// propagates and fails the page. Width data is parsed for the first
+// maxWidthFonts fonts only and kept while the page stays within
+// maxWidthData; other fonts, and fonts whose width data cannot be read,
+// have unknown widths.
 func (pf *pageFonts) get(name string) *pdfFont {
 	if f, ok := pf.fonts[name]; ok {
 		return f
@@ -131,8 +143,7 @@ func (pf *pageFonts) get(name string) *pdfFont {
 		pf.fonts[name] = missingFont
 		return missingFont
 	}
-	lib := pdf.Font{V: v}
-	f := &pdfFont{enc: lib.Encoder()}
+	f := &pdfFont{enc: pf.decoder(v)}
 	if pf.widthFonts < maxWidthFonts {
 		pf.widthFonts++
 		if w := readFontWidths(v, &pf.spans); w != nil && w.size <= maxWidthData-pf.widthData {
@@ -142,6 +153,161 @@ func (pf *pageFonts) get(name string) *pdfFont {
 	}
 	pf.fonts[name] = f
 	return f
+}
+
+// decoder returns the decoder of font (spec A1). A font whose /ToUnicode
+// is a CMap stream is read by parseToUnicode, with the entries the page has
+// left, and every entry it reads is charged to the page. A usable CMap
+// decodes the font through a cmapDecoder. A capped one, or one not read
+// because the page has no entries left, is never handed to the library,
+// which would parse it with no cap: every code takes the cmapDecoder's
+// fallback. Any other font, and a font whose CMap is unusable, keeps the
+// library's decoder, as before.
+func (pf *pageFonts) decoder(font pdf.Value) pdf.TextEncoding {
+	cm, outcome := pf.readToUnicode(font)
+	switch outcome {
+	case cmapUsable:
+		return newCMapDecoder(font, cm)
+	case cmapCapped:
+		return newCMapDecoder(font, &toUnicode{})
+	}
+	lib := pdf.Font{V: font}
+	return lib.Encoder()
+}
+
+// readToUnicode parses the /ToUnicode of font, if it is a stream, and
+// charges the entries read to the page. A font with no /ToUnicode stream is
+// unusable and charges nothing. A panic while resolving /ToUnicode is read
+// as unusable, so the font keeps the library's decoder as before; the
+// recovered value is dropped, since library panics quote file bytes.
+func (pf *pageFonts) readToUnicode(font pdf.Value) (cm *toUnicode, outcome cmapOutcome) {
+	defer func() {
+		if recover() != nil {
+			cm, outcome = nil, cmapUnusable
+		}
+	}()
+	stream := font.Key("ToUnicode")
+	if stream.Kind() != pdf.Stream {
+		return nil, cmapUnusable
+	}
+	cm, used, outcome := parseToUnicode(stream, pf.cmapLeft)
+	pf.cmapLeft -= used
+	return cm, outcome
+}
+
+// codeRule is how a font splits a string into the codes its ToUnicode CMap
+// maps (spec A1: code splitting is the font's).
+type codeRule int
+
+const (
+	// oneByte: a simple font (any Subtype but Type0, Type3 included); one
+	// byte per code, looked up by value.
+	oneByte codeRule = iota
+	// twoBytes: a Type0 font with /Encoding /Identity-H; two bytes per
+	// code, looked up by value, as measure splits them.
+	twoBytes
+	// codespace: any other Type0 font; codes are split by the CMap's
+	// codespace ranges and looked up with their length.
+	codespace
+)
+
+// cmapDecoder decodes a font's strings through its ToUnicode CMap. A code
+// the CMap does not map reads through the library's decoder for that one
+// byte when the font is simple and its /Encoding is /WinAnsiEncoding,
+// /MacRomanEncoding or a dictionary; any other code reads as U+FFFD.
+type cmapDecoder struct {
+	cm   *toUnicode
+	rule codeRule
+	// font is the font whose library decoder is the fallback, or null when
+	// the fallback is U+FFFD.
+	font pdf.Value
+	// lib is the library's decoder of font, built on the first code the
+	// CMap does not map.
+	lib pdf.TextEncoding
+}
+
+// newCMapDecoder returns the decoder of font through cm. With an empty cm
+// every code takes the fallback.
+func newCMapDecoder(font pdf.Value, cm *toUnicode) *cmapDecoder {
+	d := &cmapDecoder{cm: cm}
+	switch font.Key("Subtype").Name() {
+	case "Type0":
+		d.rule = codespace
+		if font.Key("Encoding").Name() == "Identity-H" {
+			d.rule = twoBytes
+		}
+	case "Type3":
+		// The library would return each /gN glyph's byte as a rune.
+	default:
+		switch enc := font.Key("Encoding"); enc.Kind() {
+		case pdf.Dict:
+			d.font = font
+		case pdf.Name:
+			if n := enc.Name(); n == "WinAnsiEncoding" || n == "MacRomanEncoding" {
+				d.font = font
+			}
+		}
+	}
+	return d
+}
+
+// Decode implements pdf.TextEncoding. For an Identity-H font a trailing
+// odd byte reads as U+FFFD, as the library reads it; measure ignores it.
+func (d *cmapDecoder) Decode(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		var (
+			text   []rune
+			mapped bool
+			n      int
+		)
+		switch d.rule {
+		case oneByte:
+			n = 1
+			text, mapped = d.cm.lookupByValue(uint32(raw[i]))
+		case twoBytes:
+			n = min(2, len(raw)-i)
+			if n == 2 {
+				text, mapped = d.cm.lookupByValue(beUint32(raw[i : i+2]))
+			}
+		case codespace:
+			var ok bool
+			if n, ok = d.cm.split(raw[i:]); ok {
+				text, mapped = d.cm.lookup(beUint32(raw[i:i+n]), n)
+			}
+		}
+		if mapped {
+			for _, r := range text {
+				b.WriteRune(r)
+			}
+		} else {
+			d.fallback(&b, raw[i:i+n])
+		}
+		i += n
+	}
+	return b.String()
+}
+
+// fallback writes the text of code, which the CMap does not map: the
+// library's decoding of the byte for a simple font with a known encoding,
+// where a control character other than tab, LF and CR reads as U+FFFD;
+// U+FFFD for any other font.
+func (d *cmapDecoder) fallback(b *strings.Builder, code string) {
+	if d.font.IsNull() {
+		b.WriteRune(unicode.ReplacementChar)
+		return
+	}
+	if d.lib == nil {
+		lib := pdf.Font{V: d.font}
+		d.lib = lib.Encoder()
+	}
+	for _, r := range d.lib.Decode(code) {
+		if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
+			r = unicode.ReplacementChar
+		}
+		b.WriteRune(r)
+	}
 }
 
 // hasKey reports whether name is a key of the page's /Font dictionary.
@@ -193,17 +359,22 @@ type cidSpan struct {
 // parseFontWidths reads the widths of font, or returns nil when they are
 // unknown. A simple font (neither Type0 nor Type3) reads /FirstChar,
 // /LastChar and at most maxSimpleWidths /Widths entries; other codes have
-// /FontDescriptor /MissingWidth, default 0. A font with no /Widths has
-// unknown widths. A Type0 font with /Encoding /Identity-H reads its first
-// descendant's /W and /DW; see parseCIDWidths. Any other font has unknown
-// widths, and so has a font with a width that is not a number or is
-// larger than maxGlyphWidth. Font.Width and Font.Widths are never called:
-// they re-read the dictionary for every code. sc is passed on to
-// resolveSpans.
+// /FontDescriptor /MissingWidth, default 0. A Type3 font reads them the
+// same way, scaled from glyph space by its /FontMatrix; see type3Scale. A
+// font with no /Widths has unknown widths. A Type0 font with /Encoding
+// /Identity-H reads its first descendant's /W and /DW; see parseCIDWidths.
+// Any other font has unknown widths, and so has a font with a width that is
+// not a number or is larger than maxGlyphWidth once scaled. Font.Width and
+// Font.Widths are never called: they re-read the dictionary for every
+// code. sc is passed on to resolveSpans.
 func parseFontWidths(font pdf.Value, sc *spanScratch) *fontWidths {
 	switch font.Key("Subtype").Name() {
 	case "Type3":
-		return nil
+		scale, ok := type3Scale(font.Key("FontMatrix"))
+		if !ok {
+			return nil
+		}
+		return parseSimpleWidths(font, scale)
 	case "Type0":
 		if font.Key("Encoding").Name() != "Identity-H" {
 			return nil
@@ -214,17 +385,43 @@ func parseFontWidths(font pdf.Value, sc *spanScratch) *fontWidths {
 		}
 		return parseCIDWidths(desc, sc)
 	}
-	return parseSimpleWidths(font)
+	return parseSimpleWidths(font, 1)
 }
 
-// parseSimpleWidths reads the widths of a simple font for the codes 0 to
-// 255 that /FirstChar, /LastChar and /Widths all cover.
-func parseSimpleWidths(font pdf.Value) *fontWidths {
+// type3Scale returns the factor from a Type3 font's glyph-space widths to
+// thousandths of an em: a × 1000, where m = [a b c d e f] is its
+// /FontMatrix (spec A2). It reports false, so the widths are unknown,
+// unless m is an array of six finite numbers with b = 0 and a > 0, and the
+// factor is finite. c to f do not move a glyph along the baseline. Skia's
+// [1/2048 0 0 -1/2048 0 0] gives 1000/2048.
+func type3Scale(m pdf.Value) (float64, bool) {
+	if m.Kind() != pdf.Array || m.Len() != 6 {
+		return 0, false
+	}
+	var n [6]float64
+	for i := range n {
+		f, ok := finite(m.Index(i))
+		if !ok {
+			return 0, false
+		}
+		n[i] = f
+	}
+	scale := n[0] * 1000
+	if n[0] <= 0 || n[1] != 0 || !isFinite(scale) {
+		return 0, false
+	}
+	return scale, true
+}
+
+// parseSimpleWidths reads the widths of a simple or Type3 font for the
+// codes 0 to 255 that /FirstChar, /LastChar and /Widths all cover, each
+// /Widths entry and /MissingWidth multiplied by scale.
+func parseSimpleWidths(font pdf.Value, scale float64) *fontWidths {
 	arr := font.Key("Widths")
 	if arr.Kind() != pdf.Array {
 		return nil
 	}
-	dflt, ok := defaultWidth(font.Key("FontDescriptor").Key("MissingWidth"), 0)
+	dflt, ok := defaultWidth(font.Key("FontDescriptor").Key("MissingWidth"), 0, scale)
 	if !ok {
 		return nil
 	}
@@ -242,7 +439,7 @@ func parseSimpleWidths(font pdf.Value) *fontWidths {
 	fw.first = int(lo)
 	fw.simple = make([]float64, hi-lo+1)
 	for i := range fw.simple {
-		if fw.simple[i], ok = glyphWidth(arr.Index(int(lo-first) + i)); !ok {
+		if fw.simple[i], ok = scaledWidth(arr.Index(int(lo-first)+i), scale); !ok {
 			return nil
 		}
 	}
@@ -257,7 +454,7 @@ func parseSimpleWidths(font pdf.Value) *fontWidths {
 // past maxWidthData, or that is not well formed, gives unknown widths. sc is
 // passed on to resolveSpans.
 func parseCIDWidths(desc pdf.Value, sc *spanScratch) *fontWidths {
-	dflt, ok := defaultWidth(desc.Key("DW"), defaultCIDWidth)
+	dflt, ok := defaultWidth(desc.Key("DW"), defaultCIDWidth, 1)
 	if !ok {
 		return nil
 	}
@@ -437,20 +634,30 @@ func (fw *fontWidths) cidWidth(c int) float64 {
 // glyphWidth returns v as a width if it is a finite integer or real of at
 // most maxGlyphWidth in magnitude.
 func glyphWidth(v pdf.Value) (float64, bool) {
+	return scaledWidth(v, 1)
+}
+
+// scaledWidth returns v × scale as a width if v is a finite integer or real
+// and the product is finite and at most maxGlyphWidth in magnitude.
+func scaledWidth(v pdf.Value, scale float64) (float64, bool) {
 	f, ok := finite(v)
-	if !ok || math.Abs(f) > maxGlyphWidth {
+	if !ok {
+		return 0, false
+	}
+	f *= scale
+	if !isFinite(f) || math.Abs(f) > maxGlyphWidth {
 		return 0, false
 	}
 	return f, true
 }
 
-// defaultWidth returns the width v, or dflt if v is null. It reports false
-// if v is present but not a valid width.
-func defaultWidth(v pdf.Value, dflt float64) (float64, bool) {
+// defaultWidth returns the width v × scale, or dflt if v is null. It
+// reports false if v is present but not a valid width once scaled.
+func defaultWidth(v pdf.Value, dflt, scale float64) (float64, bool) {
 	if v.IsNull() {
 		return dflt, true
 	}
-	return glyphWidth(v)
+	return scaledWidth(v, scale)
 }
 
 // finite returns v as a number if it is a finite integer or real.

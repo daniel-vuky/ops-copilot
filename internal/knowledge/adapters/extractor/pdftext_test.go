@@ -668,6 +668,234 @@ func TestParsePDFDamagedStream(t *testing.T) {
 	}
 }
 
+// withToUnicode returns a font for makePDFWith: the font dictionary dict,
+// which must start with "<<", given a /ToUnicode CMap holding blocks.
+func withToUnicode(dict, blocks string) []string {
+	return []string{
+		strings.Replace(dict, "<<", "<< /ToUnicode {1}", 1),
+		pdfStream("", cmapProgram(blocks)),
+	}
+}
+
+// Codespace blocks of the ToUnicode fixtures.
+const (
+	oneByteSpace = "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+	twoByteSpace = "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+)
+
+// cappedSpace is a codespace block of 1,025 two-byte ranges, one past
+// maxCodespaceRanges: a CMap that holds it is capped, but the library would
+// read it, and decode its entries, with no cap.
+var cappedSpace = fmt.Sprintf("%d begincodespacerange\n%s\nendcodespacerange\n",
+	maxCodespaceRanges+1, strings.Repeat("<0000> <FFFF>\n", maxCodespaceRanges+1))
+
+// skiaCharProcs is the /CharProcs of the Skia fixtures: every glyph draws
+// the same empty procedure, object {2}. The library never reads it.
+func skiaCharProcs(first, last int) string {
+	var b strings.Builder
+	b.WriteString("/CharProcs << /g0 {2} ")
+	for g := first; g <= last; g++ {
+		fmt.Fprintf(&b, "/g%d {2} ", g)
+	}
+	b.WriteString(">>")
+	return b.String()
+}
+
+// Skia (Chrome "Save as PDF") fonts. Glyph space has 2048 units per em and
+// is flipped by /FontMatrix; /Differences names each glyph /gN, which the
+// library cannot decode, so only the ToUnicode CMap gives the text.
+var (
+	// skiaFont has the codes 03 space (528 units), and 04 S, 05 y, 06 s,
+	// 07 t, 08 e, 09 m, 0A f, 0B o, 0C n, 0D h, 0E a, 0F d, 10 i, 11 g,
+	// each 1024 units (half an em). Codes 00 to 02 are .notdef. At 12
+	// points a letter advances 6 and the space 3.09375.
+	skiaFont = func() []string {
+		var names, widths strings.Builder
+		pairs := []string{"<03>", "<0020>"}
+		for code, r := range "Systemfonhadig" {
+			code += 4
+			fmt.Fprintf(&names, " /g%d", code)
+			widths.WriteString(" 1024")
+			pairs = append(pairs, fmt.Sprintf("<%02X>", code), ucs(string(r)))
+		}
+		dict := "<< /Type /Font /Subtype /Type3 /FontMatrix [.00048828125 0 0 -.00048828125 0 0] " +
+			"/FontBBox [0 0 0 0] /FirstChar 0 /LastChar 17 /Widths [2048 0 0 528" + widths.String() + "] " +
+			"/Encoding << /Type /Encoding /Differences [0 /g0 /g0 /g0 /g3" + names.String() + "] >> " +
+			skiaCharProcs(3, 17) + " /Resources << >> >>"
+		return append(withToUnicode(dict, oneByteSpace+bfchars(pairs...)), pdfStream("", ""))
+	}()
+	// skiaSpaceFont is a real Skia font holding only a space glyph, code 03.
+	skiaSpaceFont = append(withToUnicode(
+		"<< /Type /Font /Subtype /Type3 /FontMatrix [.00048828125 0 0 -.00048828125 0 0] "+
+			"/FontBBox [0 0 0 0] /FirstChar 0 /LastChar 3 /Widths [2048 0 0 528] "+
+			"/Encoding << /Type /Encoding /Differences [0 /g0 /g0 /g0 /g3] >> "+
+			skiaCharProcs(3, 3)+" /Resources << >> >>",
+		oneByteSpace+bfchars("<03>", "<0020>"),
+	), pdfStream("", ""))
+)
+
+// pdfSkiaPage is a heading as Chrome writes it with skiaFont as F1 and
+// skiaSpaceFont as F2: a flipped page, one BT … ET per run, each placed by
+// its own Tm. "System" is split across two runs, the second placed exactly
+// where the first ends ("Sys" advances 18), so the two halves join only if
+// the Type3 widths are known. "tem font" advances 45.09375 and is followed
+// by F2's space, which advances 3.09375.
+const pdfSkiaPage = `1 0 0 -1 0 792 cm ` +
+	`BT 1 0 0 -1 72 100 Tm /F1 12 Tf <040506> Tj ET ` +
+	`BT 1 0 0 -1 90 100 Tm /F1 12 Tf <07080903 0A0B0C07> Tj ET ` +
+	`BT 1 0 0 -1 135.09375 100 Tm /F2 12 Tf <03> Tj ET ` +
+	`BT 1 0 0 -1 138.1875 100 Tm /F1 12 Tf <0D080E0F100C11> Tj ET`
+
+var pdfSkiaTests = []pdfTextTest{
+	{name: "Chrome heading in Type3 fonts", content: pdfSkiaPage, want: "System font heading"},
+}
+
+func TestParsePDFSkiaType3(t *testing.T) {
+	runPDFTextTests(t, map[string][]string{"F1": skiaFont, "F2": skiaSpaceFont}, pdfSkiaTests)
+}
+
+// type3NamedFont is a Type3 font with no ToUnicode whose /Differences uses
+// real glyph names, which the library decodes. Glyph space has 100 units
+// per em: the space is 25 units and every code from 33 to 126 50, so at 10
+// points a letter advances 5.
+var type3NamedFont = []string{
+	"<< /Type /Font /Subtype /Type3 /FontMatrix [.01 0 0 .01 0 0] /FontBBox [0 0 100 100] " +
+		"/FirstChar 32 /LastChar 126 /Widths [25 " + numbers(94, "50") + "] " +
+		"/Encoding << /Type /Encoding /Differences [32 /space 72 /H 100 /d 101 /e 108 /l 111 /o 114 /r 119 /w] >> " +
+		"/CharProcs << /space {1} /H {1} /d {1} /e {1} /l {1} /o {1} /r {1} /w {1} >> /Resources << >> >>",
+	pdfStream("", ""),
+}
+
+// pdfType3WidthsTests use type3NamedFont as F1. Each run is placed by a Td,
+// so it joins the previous one by the previous one's end: "Hel" ends at 87,
+// where "lo" starts; "lo" ends at 97, 0.3 em before "world".
+var pdfType3WidthsTests = []pdfTextTest{
+	{
+		name:    "words joined by Type3 widths",
+		content: `BT /F1 10 Tf 72 700 Td (Hel) Tj 15 0 Td (lo) Tj 13 0 Td (world) Tj ET`,
+		want:    "Hello world",
+	},
+}
+
+func TestParsePDFType3Widths(t *testing.T) {
+	runPDFTextTests(t, map[string][]string{"F1": type3NamedFont}, pdfType3WidthsTests)
+}
+
+// Fonts of the ToUnicode decoding fixtures.
+var (
+	// winAnsiTUFont is a WinAnsi Helvetica whose ToUnicode maps A to B.
+	winAnsiTUFont = withToUnicode(helveticaFont[0], oneByteSpace+bfchars("<41>", "<0042>"))
+	// wideTUFont is a WinAnsi Helvetica whose ToUnicode declares two-byte
+	// codes and maps 0048 (H) to X.
+	wideTUFont = withToUnicode(helveticaFont[0], twoByteSpace+bfchars("<0048>", "<0058>"))
+	// macRomanTUFont is a MacRoman Times whose ToUnicode maps A to Z.
+	macRomanTUFont = withToUnicode(
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding /MacRomanEncoding >>",
+		oneByteSpace+bfchars("<41>", "<005A>"))
+	// diffTUFont is a Type1 font whose /Differences names code 67 eacute and
+	// whose ToUnicode maps A to Z.
+	diffTUFont = withToUnicode(
+		"<< /Type /Font /Subtype /Type1 /BaseFont /X /Encoding << /Type /Encoding /Differences [67 /eacute] >> >>",
+		oneByteSpace+bfchars("<41>", "<005A>"))
+	// type3TUFont is a Skia-style Type3 font with glyphs /g1 (A) and /g2
+	// (B) whose ToUnicode maps B only.
+	type3TUFont = append(withToUnicode(
+		"<< /Type /Font /Subtype /Type3 /FontMatrix [.001 0 0 .001 0 0] /FontBBox [0 0 0 0] "+
+			"/FirstChar 65 /LastChar 66 /Widths [500 500] "+
+			"/Encoding << /Type /Encoding /Differences [65 /g1 /g2] >> /CharProcs << /g1 {2} /g2 {2} >> /Resources << >> >>",
+		oneByteSpace+bfchars("<42>", "<0042>")), pdfStream("", ""))
+	// noEncodingTUFont is a TrueType font with no /Encoding whose ToUnicode
+	// declares two-byte codes and maps 0041 to Z.
+	noEncodingTUFont = withToUnicode(
+		"<< /Type /Font /Subtype /TrueType /BaseFont /X >>", twoByteSpace+bfchars("<0041>", "<005A>"))
+	// standardTUFont is a Type1 font with /StandardEncoding, an encoding
+	// name the library does not know, whose ToUnicode maps A to Z.
+	standardTUFont = withToUnicode(
+		"<< /Type /Font /Subtype /Type1 /BaseFont /X /Encoding /StandardEncoding >>",
+		oneByteSpace+bfchars("<41>", "<005A>"))
+	// cappedType0Font is an Identity-H font whose ToUnicode passes the
+	// codespace cap; the library would decode 0001 as a.
+	cappedType0Font = withToUnicode(
+		"<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H "+
+			"/DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X >>] >>",
+		cappedSpace+bfchars("<0001>", "<0061>"))
+	// cappedWinAnsiFont is a WinAnsi Helvetica whose ToUnicode passes the
+	// codespace cap and maps A to Z.
+	cappedWinAnsiFont = withToUnicode(helveticaFont[0], cappedSpace+bfchars("<41>", "<005A>"))
+	// cappedIdentityFont is a TrueType (simple) font with /Encoding
+	// /Identity-H whose ToUnicode passes the codespace cap; the library would
+	// read the CMap and decode 0041 as a.
+	cappedIdentityFont = withToUnicode(
+		"<< /Type /Font /Subtype /TrueType /BaseFont /X /Encoding /Identity-H >>",
+		cappedSpace+bfchars("<0041>", "<0061>"))
+)
+
+// toUnicodeFonts are the fonts of pdfToUnicodeTests.
+var toUnicodeFonts = map[string][]string{
+	"F1": winAnsiTUFont, "F2": wideTUFont, "F3": macRomanTUFont, "F4": diffTUFont,
+	"F5": type3TUFont, "F6": wordFont, "F7": noEncodingTUFont, "F8": standardTUFont,
+	"F9": cappedType0Font, "F10": cappedWinAnsiFont, "F11": cappedIdentityFont,
+}
+
+// pdfToUnicodeTests use toUnicodeFonts. A font's ToUnicode CMap comes
+// first; a code it does not map reads through the font's encoding when
+// that is WinAnsi, MacRoman or /Differences, and as U+FFFD otherwise. The
+// octal \200 is € in WinAnsiEncoding and \351 is È in MacRomanEncoding.
+var pdfToUnicodeTests = []pdfTextTest{
+	{name: "ToUnicode beats the encoding", content: `BT /F1 10 Tf 72 700 Td (A) Tj ET`, want: "B"},
+	{
+		name:    "an unmapped byte of a WinAnsi font reads through WinAnsi",
+		content: `BT /F1 10 Tf 72 700 Td (A\200) Tj ET`,
+		want:    "B€",
+	},
+	{
+		// The font splits one byte per code and looks 48 up by value.
+		name:    "a simple font whose ToUnicode declares two-byte codes",
+		content: `BT /F2 10 Tf 72 700 Td (Hello) Tj ET`,
+		want:    "Xello",
+	},
+	{
+		name:    "an unmapped byte of a MacRoman font reads through MacRoman",
+		content: `BT /F3 10 Tf 72 700 Td (A\351) Tj ET`,
+		want:    "ZÈ",
+	},
+	{
+		// 43 is named eacute; 09 and 01 are not named, so the library
+		// returns them as they are: a tab is kept, 01 is not text.
+		name:    "an unmapped byte of a Differences font reads through Differences",
+		content: `BT /F4 10 Tf 72 700 Td <41430901> Tj ET`,
+		want:    "Zé\t�",
+	},
+	{name: "an unmapped code of a Type3 font", content: `BT /F5 10 Tf 72 700 Td (AB) Tj ET`, want: "�B"},
+	{name: "an unmapped code of a Type0 font", content: `BT /F6 10 Tf 72 700 Td <0001FFFF> Tj ET`, want: "W�"},
+	{name: "an Identity-H string with a trailing odd byte", content: `BT /F6 10 Tf 72 700 Td <000100> Tj ET`, want: "W�"},
+	{name: "an unmapped code of a font with no encoding", content: `BT /F7 10 Tf 72 700 Td (AB) Tj ET`, want: "Z�"},
+	{name: "an unmapped code of a font with another encoding name", content: `BT /F8 10 Tf 72 700 Td (AB) Tj ET`, want: "Z�"},
+	{name: "a capped ToUnicode on a Type0 font", content: `BT /F9 10 Tf 72 700 Td <0001> Tj ET`, want: "�"},
+	{name: "a capped ToUnicode on a WinAnsi font", content: `BT /F10 10 Tf 72 700 Td (A\200) Tj ET`, want: "A€"},
+	{
+		name:    "a capped ToUnicode on a simple font with Identity-H",
+		content: `BT /F11 10 Tf 72 700 Td <0041> Tj ET`,
+		want:    "��",
+	},
+}
+
+func TestParsePDFToUnicode(t *testing.T) {
+	runPDFTextTests(t, toUnicodeFonts, pdfToUnicodeTests)
+}
+
+func TestParsePDFToUnicodeSimpleWideCodespace(t *testing.T) {
+	runPDFTextTests(t, map[string][]string{"F1": wideTUFont}, []pdfTextTest{
+		{name: "odd-length string", content: `BT /F1 12 Tf 72 700 Td (Hello) Tj ET`, want: "Xello"},
+	})
+}
+
+func TestParsePDFToUnicodeBeatsEncoding(t *testing.T) {
+	runPDFTextTests(t, map[string][]string{"F1": winAnsiTUFont}, []pdfTextTest{
+		{name: "WinAnsi A mapped to B", content: `BT /F1 12 Tf 72 700 Td (A) Tj ET`, want: "B"},
+	})
+}
+
 // FuzzPDFWalk runs the text walk on content streams inside a valid PDF
 // whose pages have every fixture font: no panic may escape parsePDF, and
 // its only errors are "cannot be parsed" and "text too large".
@@ -683,9 +911,25 @@ func FuzzPDFWalk(f *testing.F) {
 	for _, s := range []string{pdfNonFinite, pdfContentsOne + pdfContentsTwo, pdfPageOne, pdfPageTwo, pdfImageOnly} {
 		f.Add(s)
 	}
+	// The ToUnicode and Type3 fixtures name their fonts S, T and U here.
+	for _, seed := range []struct {
+		tests []pdfTextTest
+		from  string
+		to    string
+	}{
+		{pdfSkiaTests, "/F", "/S"}, {pdfType3WidthsTests, "/F", "/T"}, {pdfToUnicodeTests, "/F", "/U"},
+	} {
+		for _, tt := range seed.tests {
+			f.Add(strings.ReplaceAll(tt.content, seed.from, seed.to))
+		}
+	}
 	fonts := map[string][]string{
 		"F1": widthsFont, "F2": macRomanFont, "F3": gapFont, "F4": gapFontNoWidths,
 		"F5": wordFont, "F6": helveticaFont, "F7": trackedFont,
+		"S1": skiaFont, "S2": skiaSpaceFont, "T1": type3NamedFont,
+	}
+	for name, font := range toUnicodeFonts {
+		fonts["U"+strings.TrimPrefix(name, "F")] = font
 	}
 	f.Fuzz(func(t *testing.T, content string) {
 		pages, err := parsePDF(makePDFWith(fonts, content), 1<<16)
