@@ -343,10 +343,17 @@ var blockTags = map[string]bool{
 	"h1": true, "h2": true, "h3": true, "h4": true, "h5": true, "h6": true,
 }
 
-// stripTags removes HTML tags and comments from s, writing a space for a
-// block tag. A '>' inside a quoted attribute value does not end a tag. A
-// '<' that does not start a tag, as in "a < b", is kept, and so is a tag
-// that is never closed; a comment that is never closed runs to the end.
+// stripTags removes HTML tags and comments from s in one pass, finding
+// where each ends as the HTML tokenizer does, and writes a space for a
+// block tag. In a tag, a quote opens a value only after an attribute name
+// and '=', so a '>' inside it does not end the tag, while a stray quote,
+// as in `class=a"b`, is ordinary. "<!-->" and "<!--->" are empty comments;
+// any other comment ends at the first "-->" or "--!>", and one never
+// closed runs to the end of s. "<?", "<!" other than "<!--", and "</" not
+// followed by a letter start a bogus comment that ends at the first '>'.
+// A '<' that starts none of these, as in "a < b", is kept; a tag or bogus
+// comment that is never closed is kept as text from its '<', and scanning
+// stops there.
 func stripTags(s string) string {
 	if !strings.Contains(s, "<") {
 		return s
@@ -357,50 +364,149 @@ func stripTags(s string) string {
 			b.WriteByte(s[i])
 			continue
 		}
-		if strings.HasPrefix(s[i:], "<!--") {
-			end := strings.Index(s[i+len("<!--"):], "-->")
+		rest := s[i:]
+		var end int
+		switch {
+		case strings.HasPrefix(rest, "<!--"):
+			end = commentEnd(rest)
 			if end < 0 {
-				break
+				return b.String()
 			}
-			i += len("<!--") + end + len("-->") - 1
-			continue
+		case isASCIILetter(rest[1]) || rest[1] == '/' && len(rest) > 2 && isASCIILetter(rest[2]):
+			end = tagEnd(rest)
+			if end >= 0 && blockTags[tagName(rest[1:end])] {
+				b.WriteByte(' ')
+			}
+		default:
+			end = strings.IndexByte(rest, '>')
 		}
-		end := tagEnd(s[i:])
 		if end < 0 {
-			b.WriteString(s[i:])
+			b.WriteString(rest)
 			break
-		}
-		if blockTags[tagName(s[i+1:i+end])] {
-			b.WriteByte(' ')
 		}
 		i += end
 	}
 	return b.String()
 }
 
-// tagEnd returns the index of the '>' that closes the tag at the start of
-// tag, skipping single- and double-quoted attribute values, or -1.
-func tagEnd(tag string) int {
-	var quote byte
-	for i := 1; i < len(tag); i++ {
-		c := tag[i]
-		switch {
-		case quote != 0:
-			if c == quote {
-				quote = 0
-			}
-		case c == '"' || c == '\'':
-			quote = c
-		case c == '>':
+// commentEnd returns the index of the '>' that ends the comment at the
+// start of s, which starts with "<!--", or -1 if it is never closed:
+// the '>' of "<!-->" or "<!--->", else that of the first "-->" or "--!>"
+// after the "<!--".
+func commentEnd(s string) int {
+	const open = len("<!--")
+	switch {
+	case strings.HasPrefix(s[open:], ">"):
+		return open
+	case strings.HasPrefix(s[open:], "->"):
+		return open + 1
+	}
+	for i := open; i < len(s); i++ {
+		if s[i] != '>' {
+			continue
+		}
+		if i-2 >= open && s[i-2:i] == "--" || i-3 >= open && s[i-3:i] == "--!" {
 			return i
 		}
 	}
 	return -1
 }
 
-// startsTag reports whether c, after a '<', starts an HTML tag.
+// tagState is a state of the HTML tokenizer inside a start or end tag.
+// The "after attribute value (quoted)" and "self-closing start tag" states
+// move on as "before attribute name" does, so they share it.
+type tagState int
+
+const (
+	inTagName tagState = iota
+	beforeAttrName
+	inAttrName
+	afterAttrName
+	beforeAttrValue
+	inQuotedValue
+	inUnquotedValue
+)
+
+// tagEnd returns the index of the '>' that closes the start or end tag at
+// the start of tag ("<" or "</" then a letter), or -1 if it is never
+// closed. It follows the HTML tokenizer's tag and attribute states.
+func tagEnd(tag string) int {
+	start := 1
+	if tag[1] == '/' {
+		start = 2
+	}
+	state := inTagName
+	var quote byte
+	for i := start; i < len(tag); i++ {
+		c := tag[i]
+		if state == inQuotedValue {
+			if c == quote {
+				state = beforeAttrName
+			}
+			continue
+		}
+		if c == '>' {
+			return i
+		}
+		switch state {
+		case inTagName:
+			if isHTMLSpace(c) || c == '/' {
+				state = beforeAttrName
+			}
+		case beforeAttrName:
+			if !isHTMLSpace(c) && c != '/' {
+				state = inAttrName
+			}
+		case inAttrName:
+			switch {
+			case c == '=':
+				state = beforeAttrValue
+			case isHTMLSpace(c):
+				state = afterAttrName
+			case c == '/':
+				state = beforeAttrName
+			}
+		case afterAttrName:
+			switch {
+			case c == '=':
+				state = beforeAttrValue
+			case c == '/':
+				state = beforeAttrName
+			case !isHTMLSpace(c):
+				state = inAttrName
+			}
+		case beforeAttrValue:
+			switch {
+			case c == '"' || c == '\'':
+				quote = c
+				state = inQuotedValue
+			case !isHTMLSpace(c):
+				state = inUnquotedValue
+			}
+		case inUnquotedValue:
+			if isHTMLSpace(c) {
+				state = beforeAttrName
+			}
+		}
+	}
+	return -1
+}
+
+// isHTMLSpace reports whether c is white space between the parts of an
+// HTML tag.
+func isHTMLSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
+// isASCIILetter reports whether c is an ASCII letter.
+func isASCIILetter(c byte) bool {
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+}
+
+// startsTag reports whether c, after a '<', starts an HTML tag, comment or
+// bogus comment.
 func startsTag(c byte) bool {
-	return c == '/' || c == '!' || c == '?' || ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
+	return c == '/' || c == '!' || c == '?' || isASCIILetter(c)
 }
 
 // tagName returns the lower-case name of the tag whose text between '<'
