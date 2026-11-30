@@ -2,7 +2,7 @@
 
 A small internal tool for about 20 users and one engineer (Daniel). It watches New Relic, Azure alerts and CVEs in the stacks he runs, serves his documents to Claude over MCP, investigates alerts with Claude and suggests a fix. It never acts on the fix.
 
-It is one Go binary on SQLite with an embedded React SPA. See [ADR 0001](docs/decisions/0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) (architecture), [ADR 0002](docs/decisions/0002-sign-in-with-google-and-an-embedded-oauth-server.md) (sign-in and access), [ADR 0003](docs/decisions/0003-investigate-through-a-locked-down-tool-surface.md) (investigator) and [ADR 0007](docs/decisions/0007-set-conventions-for-web-sign-in-and-sessions.md) (web sign-in and sessions). It replaces the earlier multi-service attempt in the `opts-copilot` repository. Do not bring back anything from that design unless an ADR says so.
+It is one Go binary on SQLite with an embedded React SPA. See [ADR 0001](docs/decisions/0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) (architecture), [ADR 0002](docs/decisions/0002-sign-in-with-google-and-an-embedded-oauth-server.md) (sign-in and access), [ADR 0003](docs/decisions/0003-investigate-through-a-locked-down-tool-surface.md) (investigator), [ADR 0007](docs/decisions/0007-set-conventions-for-web-sign-in-and-sessions.md) (web sign-in and sessions) and [ADR 0008](docs/decisions/0008-set-conventions-for-documents.md) (documents). It replaces the earlier multi-service attempt in the `opts-copilot` repository. Do not bring back anything from that design unless an ADR says so.
 
 ## Sources of truth
 
@@ -95,7 +95,7 @@ Include the final review's four sections in the PR body.
 |---|---|
 | `area:auth` | Allowlist, roles, Google sign-in, OAuth 2.1 server, API keys, webhook tokens (0002: 1–11, 13–14; 0007) |
 | `area:mcp` | Public `/mcp` docs tools (0002: 12) and the investigator's internal MCP endpoint (0003: 2–3) |
-| `area:knowledge` | Document upload, extraction, FTS5 search (0001: 9) |
+| `area:knowledge` | Document upload, extraction, FTS5 search (0001: 9; 0008) |
 | `area:monitoring` | Projects, severity, webhook ingest and dedupe (0001: 7, 8, 10) |
 | `area:cve` | OSV scanning and stacks (0001: 11) |
 | `area:investigation` | Investigator modes, cli lockdown, secret filter, reports, budgets, runs (0003) |
@@ -139,6 +139,7 @@ Include the final review's four sections in the PR body.
 - One SQLite writer connection, `busy_timeout` 5 s, writes in `BEGIN IMMEDIATE`; backups and pre-migration snapshots with `VACUUM INTO`.
 - Jobs run on an in-process scheduler backed by a job table (CVE scans, extraction, retention, backups, notifications, investigations: 2 running and 20 waiting by default). At start, jobs left `running` are requeued; 3 attempts by default, and a kind may set its own (ADR 0006 §4).
 - Document extraction runs in a child process (`ops-copilot extract`) with a 60 s timeout and a 512 MB memory limit.
+- Documents (ADR 0008) are stored by SHA-256 under `<DATA_DIR>/uploads/<hh>/<hash>` behind one in-process lock, and extracted by the `doc.extract` job (one at a time) in the `ops-copilot extract` child (60 s, 512 MB, environment only `GOMEMLIMIT`). Limits: `DOCUMENT_MAX_FILE_MB` (default 20) and `DOCUMENT_MAX_TOTAL_MB` (default 200).
 - Plain HTTP on one public port: `/api/*` (JSON), `/mcp`, `/oauth/*`, `/.well-known/*`, `/hooks/*`, `/healthz`, and the SPA for everything else. TLS belongs to the proxy in front; `PUBLIC_URL` is the external origin.
 - The React + TypeScript + Vite SPA is embedded with `go:embed`. React Router and TanStack Query, hand-written API types, no UI kit.
 - Images are pushed to GHCR with a commit-SHA tag and a moving `main`/`main-cli` tag: `ops-copilot` (distroless, `api` investigator) and `ops-copilot-cli` (Node and pinned Claude CLI, `cli` investigator). A deployment runs one of them.
