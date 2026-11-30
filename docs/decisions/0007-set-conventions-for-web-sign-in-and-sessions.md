@@ -4,7 +4,7 @@ Date: 2026-11-29
 
 ## Status
 
-Amended by [0008](0008-set-conventions-for-documents.md)
+Amended by [0008](0008-set-conventions-for-documents.md) and [0009](0009-set-a-read-deadline-for-api-request-bodies-and-drain-refused-ones.md)
 
 Amends [0002](0002-sign-in-with-google-and-an-embedded-oauth-server.md) §5 and §6, and clarifies 0002 §1–4 and §11–13 and [0001](0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) §2 and §5.
 
