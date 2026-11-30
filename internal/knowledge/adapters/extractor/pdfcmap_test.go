@@ -379,6 +379,49 @@ func TestParseToUnicode(t *testing.T) {
 			},
 		},
 		{
+			name:   "bfrange whose dst ends in U+FFFD keeps it for every code",
+			blocks: space1 + "3 beginbfrange\n<10> <12> <D800>\n<20> <21> <0041DC00>\n<30> <31> <FFFD>\nendbfrange\n",
+			want:   cmapUsable,
+			used:   3,
+			lookups: []cmapLookup{
+				mapped(0x10, 1, "\uFFFD"), mapped(0x11, 1, "\uFFFD"), mapped(0x12, 1, "\uFFFD"),
+				mapped(0x20, 1, "A\uFFFD"), mapped(0x21, 1, "A\uFFFD"),
+				mapped(0x30, 1, "\uFFFD"), mapped(0x31, 1, "\uFFFD"),
+			},
+		},
+		{
+			name:   "overlapping ranges: the lower start wins, whatever the order",
+			blocks: space1 + "2 beginbfrange\n<14> <20> <0030>\n<10> <1F> <0061>\nendbfrange\n",
+			want:   cmapUsable,
+			used:   2,
+			lookups: []cmapLookup{
+				mapped(0x10, 1, "a"), mapped(0x14, 1, "e"), mapped(0x1F, 1, "p"), mapped(0x20, 1, "<"),
+			},
+		},
+		{
+			name: "begin inside an open block abandons it",
+			blocks: space1 + "1 beginbfchar\n<01> <0041>\n1 beginbfrange\n<10> <11> <0061>\nendbfrange\nendbfchar\n" +
+				bfchars("<02>", "<0042>"),
+			want:    cmapUsable,
+			used:    2,
+			lookups: []cmapLookup{unmapped(0x01, 1), mapped(0x10, 1, "a"), mapped(0x11, 1, "b"), mapped(0x02, 1, "B")},
+		},
+		{
+			name: "operands popped below the block depth",
+			blocks: space1 + "1 beginbfchar\n<01> <0041>\npop pop pop\n<03>\nendbfchar\n" +
+				bfchars("<02>", "<0042>"),
+			want:    cmapUsable,
+			used:    1,
+			lookups: []cmapLookup{unmapped(0x01, 1), unmapped(0x03, 1), mapped(0x02, 1, "B")},
+		},
+		{
+			name:    "lookup with a length outside 1 to 4",
+			data:    bfchars("<01>", "<0041>", "<00000001>", "<0042>"),
+			want:    cmapUsable,
+			used:    2,
+			lookups: []cmapLookup{unmapped(0x01, 0), unmapped(0x01, -1), unmapped(0x01, 5), mapped(0x01, 1, "A"), mapped(0x01, 4, "B")},
+		},
+		{
 			name: "a range inside another, then one overlapping both",
 			blocks: space1 + "3 beginbfrange\n<10> <1F> <0061>\n<12> <13> <0030>\n<15> <25> <0041>\nendbfrange\n" +
 				"2 beginbfrange\n<0010> <001F> <0061>\n<0010> <0011> <0030>\nendbfrange\n",
@@ -545,19 +588,27 @@ func TestParseToUnicode(t *testing.T) {
 	}
 }
 
+// TestParseToUnicodeNotAStream checks that a value that is not a stream is
+// unusable and not interpreted, whatever budget is left; an array of
+// valid CMap streams included.
 func TestParseToUnicodeNotAStream(t *testing.T) {
-	for _, obj := range []string{"<< /Length 0 >>", "[1 0 R]", "null", "(beginbfchar)"} {
-		cm, used, outcome := parseToUnicode(pdfValueOrNull(t, obj), maxCMapEntries)
-		if cm != nil || used != 0 || outcome != cmapUnusable {
-			t.Errorf("parseToUnicode(%s) = %v, %d, %s, want nil, 0, unusable", obj, cm, used, outcomeName(outcome))
+	valid := pdfStream("", cmapProgram(bfchars("<01>", "<0041>")))
+	for _, obj := range []string{"<< /Length 0 >>", "[3 0 R]", "null", "(beginbfchar)"} {
+		for _, entries := range []int{maxCMapEntries, 0} {
+			cm, used, outcome := parseToUnicode(pdfValueOrNull(t, obj, valid), entries)
+			if cm != nil || used != 0 || outcome != cmapUnusable {
+				t.Errorf("parseToUnicode(%s, %d) = %v, %d, %s, want nil, 0, unusable",
+					obj, entries, cm, used, outcomeName(outcome))
+			}
 		}
 	}
 }
 
-// pdfValueOrNull is pdfValue that allows object 2 to be null.
-func pdfValueOrNull(t *testing.T, obj string) pdf.Value {
+// pdfValueOrNull is pdfValue that allows object 2 to be null; extraObjs
+// become objects 3, 4, and so on.
+func pdfValueOrNull(t *testing.T, obj string, extraObjs ...string) pdf.Value {
 	t.Helper()
-	data := writePDF([]string{"<< /Type /Catalog /X 2 0 R >>", obj})
+	data := writePDF(append([]string{"<< /Type /Catalog /X 2 0 R >>", obj}, extraObjs...))
 	r, err := pdf.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		t.Fatalf("pdf.NewReader() error = %v", err)
@@ -647,6 +698,11 @@ func TestToUnicodeSplit(t *testing.T) {
 			splits: []split{{"\xD8\x00\x00\x41\x00", 4, true}, {"\xDC\x00\x00\x41", 4, false}},
 		},
 		{
+			name:   "ranges written out of order",
+			blocks: "3 begincodespacerange\n<E0> <FF>\n<00> <7F>\n<A0> <DF>\nendcodespacerange\n",
+			splits: []split{{"\x41", 1, true}, {"\xA5", 1, true}, {"\xE1", 1, true}, {"\x90", 1, false}},
+		},
+		{
 			name:   "lengths outside 1 to 4 are not declared",
 			blocks: "2 begincodespacerange\n<0000000000> <FFFFFFFFFF>\n<00> <7F>\nendcodespacerange\n",
 			splits: []split{{"\x41\x42", 1, true}, {"\x90\x42", 1, false}},
@@ -718,6 +774,19 @@ func TestToUnicodeLookupIsolated(t *testing.T) {
 	got, _ := cm.lookup(0x01, 1)
 	_ = append(got, 'Z')
 	checkLookups(t, cm, []cmapLookup{mapped(0x01, 1, "A"), mapped(0x02, 1, "B")})
+
+	// A range's first code and a range ending in U+FFFD return the arena
+	// run itself.
+	blocks := "2 beginbfrange\n<10> <11> <0061>\n<20> <21> <0041DC00>\nendbfrange\n" + bfchars("<12>", "<0058>", "<22>", "<0059>")
+	cm, _, _ = parseToUnicode(cmapValue(t, "", cmapProgram(blocks)), maxCMapEntries)
+	for _, code := range []uint32{0x10, 0x20} {
+		got, _ := cm.lookup(code, 1)
+		_ = append(got, 'Z')
+	}
+	checkLookups(t, cm, []cmapLookup{
+		mapped(0x10, 1, "a"), mapped(0x11, 1, "b"), mapped(0x12, 1, "X"),
+		mapped(0x20, 1, "A\uFFFD"), mapped(0x22, 1, "Y"),
+	})
 }
 
 func FuzzCMap(f *testing.F) {

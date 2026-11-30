@@ -75,8 +75,9 @@ type cmapChar struct {
 }
 
 // cmapRange maps the codes lo to hi of n bytes to arena[off : off+cnt],
-// with c − base added to the last rune for code c. base is the range's
-// first code as written; lo may be above it once overlaps are cut.
+// with c − base added to the last rune for code c, unless that rune is
+// U+FFFD, which every code keeps as is. base is the range's first code as
+// written; lo may be above it once overlaps are cut.
 type cmapRange struct {
 	lo, hi, base uint32
 	off          uint32
@@ -118,13 +119,24 @@ func (cm *toUnicode) lookup(code uint32, n int) ([]rune, bool) {
 }
 
 // rangeText returns the text of code in r: its dst with code − base added
-// to the last rune. A result in the surrogate range or past U+10FFFF is
-// U+FFFD; a result of U+0000 alone is unmapped.
+// to the last rune. A last rune of U+FFFD (an unpaired surrogate or a
+// written U+FFFD) is kept unchanged for every code of the range. A result
+// in the surrogate range or past U+10FFFF is U+FFFD; a result of U+0000
+// alone is unmapped. When no rune changes, the result is the arena run
+// itself: callers must not modify it.
 func (cm *toUnicode) rangeText(r cmapRange, code uint32) ([]rune, bool) {
+	end := r.off + uint32(r.cnt)
+	dst := cm.arena[r.off:end:end]
 	if r.cnt == 0 {
-		return []rune{}, true
+		return dst, true
 	}
-	text := slices.Clone(cm.arena[r.off : r.off+uint32(r.cnt)])
+	if code == r.base || dst[len(dst)-1] == unicode.ReplacementChar {
+		if len(dst) == 1 && dst[0] == 0 {
+			return nil, false
+		}
+		return dst, true
+	}
+	text := slices.Clone(dst)
 	switch last := int64(text[len(text)-1]) + int64(code-r.base); {
 	case last > unicode.MaxRune || last >= surrogateMin && last <= surrogateMax:
 		text[len(text)-1] = unicode.ReplacementChar
@@ -223,15 +235,19 @@ type cmapParser struct {
 // outcome, dropped ones and those of a capped or unusable CMap included,
 // and is never more than entries or maxCMapEntries. With no entries left
 // the stream is not read and counts as capped. A value that is not a
-// stream is unusable. A panic from the library while interpreting makes
-// the CMap unusable; the recovered value is dropped, since library panics
-// quote file bytes.
+// stream is unusable, whatever is left. A panic from the library while
+// interpreting makes the CMap unusable; the recovered value is dropped,
+// since library panics quote file bytes. The caps bound what this reader
+// keeps and the operators it runs; the work pdf.Interpret does between
+// operators (decompression, a flood of operands, nested arrays and
+// dictionaries) is bounded by the extraction child's time and memory
+// limits (ADR 0008 §5), not by them.
 func parseToUnicode(stream pdf.Value, entries int) (cm *toUnicode, used int, outcome cmapOutcome) {
-	if entries <= 0 {
-		return nil, 0, cmapCapped
-	}
 	if stream.Kind() != pdf.Stream {
 		return nil, 0, cmapUnusable
+	}
+	if entries <= 0 {
+		return nil, 0, cmapCapped
 	}
 	p := &cmapParser{cm: &toUnicode{}, limit: min(entries, maxCMapEntries), bound: -1}
 	defer func() {
@@ -321,7 +337,10 @@ func newScratchDict() pdf.Value {
 	if r == nil {
 		return pdf.Value{}
 	}
-	return r.Trailer().Key("Root")
+	if v := r.Trailer().Key("Root"); v.Kind() == pdf.Dict && len(v.Keys()) == 0 {
+		return v
+	}
+	return pdf.Value{}
 }
 
 // begin opens a block of kind. An integer on top of the stack is its
@@ -503,9 +522,11 @@ func (cm *toUnicode) appendUTF16(s string) (off uint32, cnt uint8, ok bool) {
 
 // finish sorts the entries and codespace ranges for lookup and reports
 // whether the CMap maps anything. Of two bfchar entries for the same code
-// and length, the first defined is kept. Overlapping ranges of one length
-// are cut so that the one with the lower start keeps the codes they share
-// (the first defined on equal starts).
+// and length, the first defined is kept. Each element of an array-dst
+// bfrange is stored as a bfchar entry, so it too wins over a string-dst
+// range covering its code. Overlapping ranges of one length are cut so
+// that the one with the lower start keeps the codes they share (the first
+// defined on equal starts).
 func (cm *toUnicode) finish() bool {
 	slices.SortStableFunc(cm.chars, compareChars)
 	cm.chars = slices.CompactFunc(cm.chars, func(a, b cmapChar) bool { return compareChars(a, b) == 0 })
