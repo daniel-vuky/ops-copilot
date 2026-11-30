@@ -1,6 +1,7 @@
 package httpapi_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
@@ -138,6 +140,9 @@ type env struct {
 	router   *httpserver.Router
 	logs     *logBuffer
 	maxFile  int64
+	svc      *knowledge.Service
+	logger   *slog.Logger
+	api      http.Handler // the /api tree behind the guard, without the body policy
 }
 
 func newEnv(t *testing.T, maxFile, maxTotal int64) *env {
@@ -203,6 +208,9 @@ func newEnv(t *testing.T, maxFile, maxTotal int64) *env {
 		router:   httpserver.NewRouter(logger, nil, nil, signIn.API()),
 		logs:     logs,
 		maxFile:  maxFile,
+		svc:      svc,
+		logger:   logger,
+		api:      signIn.API(),
 	}
 }
 
@@ -840,5 +848,218 @@ func TestUploadFolderFaultIsInternal(t *testing.T) {
 	}
 	if !strings.Contains(logs, `"request_id"`) {
 		t.Errorf("the fault line has no request id: %s", logs)
+	}
+}
+
+// rawWait bounds every read and write of a rawConn: far longer than any
+// answer of these tests takes.
+const rawWait = 20 * time.Second
+
+// stalledMessage is the message of a body that stopped arriving.
+const stalledMessage = "the upload stopped arriving; try again"
+
+// listen serves e's routes on a real TCP server, with the /api tree behind
+// limits as the binary wires it (ADR 0009 §1), and returns its address.
+func (e *env) listen(limits httpserver.BodyLimits) string {
+	e.t.Helper()
+	srv := httptest.NewServer(httpserver.NewRouter(e.logger, nil, nil, limits.Wrap(e.api)))
+	e.t.Cleanup(srv.Close)
+	return srv.Listener.Addr().String()
+}
+
+// productionLimits is the body policy of the binary for e's library.
+func (e *env) productionLimits() httpserver.BodyLimits {
+	return httpserver.BodyLimits{
+		DrainLimit: e.svc.MaxBodyBytes(),
+		Base:       httpserver.DefaultBodyBase,
+		MinRate:    httpserver.DefaultBodyMinRate,
+		MaxDrains:  httpserver.DefaultMaxDrains,
+	}
+}
+
+// rawConn is one client connection that writes a whole request before it
+// reads the answer, as a browser may while it uploads. Go's client reads
+// while it writes, so it would get an answer even when net/http closes the
+// connection on an unread body.
+type rawConn struct {
+	t    *testing.T
+	conn net.Conn
+	br   *bufio.Reader
+}
+
+func dialRaw(t *testing.T, addr string) *rawConn {
+	t.Helper()
+	var d net.Dialer
+	conn, err := d.DialContext(t.Context(), "tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return &rawConn{t: t, conn: conn, br: bufio.NewReader(conn)}
+}
+
+// wire returns req as written on the wire.
+func wire(t *testing.T, req *http.Request) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := req.Write(&buf); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// write writes b whole, failing the test when the server stops reading.
+func (c *rawConn) write(b []byte) {
+	c.t.Helper()
+	if err := c.conn.SetWriteDeadline(time.Now().Add(rawWait)); err != nil {
+		c.t.Fatalf("set write deadline: %v", err)
+	}
+	if _, err := c.conn.Write(b); err != nil {
+		c.t.Fatalf("write %d bytes: %v", len(b), err)
+	}
+}
+
+// read reads one answer with its body.
+func (c *rawConn) read() result {
+	c.t.Helper()
+	if err := c.conn.SetReadDeadline(time.Now().Add(rawWait)); err != nil {
+		c.t.Fatalf("set read deadline: %v", err)
+	}
+	res, err := http.ReadResponse(c.br, nil)
+	if err != nil {
+		c.t.Fatalf("read answer: %v", err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		c.t.Fatalf("read answer body: %v", err)
+	}
+	return result{status: res.StatusCode, header: res.Header, body: body}
+}
+
+// roundTrip writes req whole, then reads its answer.
+func (c *rawConn) roundTrip(req *http.Request) result {
+	c.t.Helper()
+	c.write(wire(c.t, req))
+	return c.read()
+}
+
+// wantKept fails unless the connection still serves a request after res:
+// the refused body was read to its end, so net/http kept the connection.
+func (c *rawConn) wantKept(what string, res result, next *http.Request, status int) {
+	c.t.Helper()
+	if v := res.header.Get("Connection"); v != "" {
+		c.t.Errorf("%s: Connection %q, want the connection kept", what, v)
+	}
+	if got := c.roundTrip(next); got.status != status {
+		c.t.Errorf("%s: next request on the connection: status %d, body %s; want %d", what, got.status, got.body, status)
+	}
+}
+
+// A replacement of a deleted document is refused before its body is read;
+// a client that streams its whole 3 MiB body before reading still gets the
+// JSON 404, and the connection survives (ADR 0009 §3).
+func TestReplaceOfDeletedDocumentWhileStreaming(t *testing.T) {
+	e := newEnv(t, 4*mib, 10*mib)
+	ana := e.signedIn(anaEmail, anaName)
+	if res := ana.upload("a.md", []byte("a")); res.status != http.StatusCreated {
+		t.Fatalf("POST: status %d, body %s", res.status, res.body)
+	}
+	if res := e.serve(ana.request(http.MethodDelete, "/api/documents/1", nil, "")); res.status != http.StatusNoContent {
+		t.Fatalf("DELETE: status %d, body %s", res.status, res.body)
+	}
+
+	c := dialRaw(t, e.listen(e.productionLimits()))
+	body, ct := multipartBody(t, part{field: "file", filename: "b.md", content: bytes.Repeat([]byte("b"), 3*mib)})
+	res := c.roundTrip(ana.request(http.MethodPut, "/api/documents/1/file", body, ct))
+	if msg := wantError(t, "PUT", res, http.StatusNotFound, "not_found"); msg != "document not found" {
+		t.Errorf("PUT: message %q, want %q", msg, "document not found")
+	}
+	c.wantKept("PUT", res, ana.request(http.MethodGet, "/api/documents", nil, ""), http.StatusOK)
+	e.wantNothingStored(ana, "PUT of a deleted document")
+}
+
+// The guard's refusals of a 5 MiB upload reach a client that sends its
+// whole body before reading, and the connection survives (ADR 0009 §1).
+func TestGuardRefusalWhileStreaming(t *testing.T) {
+	e := newEnv(t, 8*mib, 20*mib)
+	addr := e.listen(e.productionLimits())
+	ana := e.signedIn(anaEmail, anaName)
+
+	expiredID, err := auth.NewToken()
+	if err != nil {
+		t.Fatalf("NewToken: %v", err)
+	}
+	created := time.Now().Add(-2 * time.Hour)
+	if err := e.sessions.CreateSession(t.Context(), auth.Session{
+		IDHash: auth.HashToken(expiredID), Email: anaEmail, Name: anaName,
+		CreatedAt: created, ExpiresAt: created.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	expired := &client{e: e, session: expiredID, csrf: auth.CSRFToken(expiredID)}
+	staleCSRF := &client{e: e, session: ana.session, csrf: auth.CSRFToken("another session")}
+
+	for _, tc := range []struct {
+		name   string
+		c      *client
+		status int
+		code   string
+		next   int // status of a GET on the same connection afterwards
+	}{
+		{"expired session", expired, http.StatusUnauthorized, "unauthenticated", http.StatusUnauthorized},
+		{"stale CSRF token", staleCSRF, http.StatusForbidden, "csrf", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := dialRaw(t, addr)
+			body, ct := multipartBody(t, part{field: "file", filename: "a.md", content: bytes.Repeat([]byte("a"), 5*mib)})
+			res := c.roundTrip(tc.c.request(http.MethodPost, "/api/documents", body, ct))
+			wantError(t, "POST", res, tc.status, tc.code)
+			c.wantKept("POST", res, tc.c.request(http.MethodGet, "/api/documents", nil, ""), tc.next)
+		})
+	}
+	e.wantNothingStored(ana, "refused uploads")
+}
+
+// An upload whose body stops arriving ends at its read deadline with 400
+// bad_request and the timeout message, whether it stalls before the file
+// part or inside it, and its temporary file is removed (ADR 0009 §2).
+func TestStalledUpload(t *testing.T) {
+	const base = 200 * time.Millisecond
+	e := newEnv(t, 2*mib, 10*mib)
+	limits := e.productionLimits()
+	// The deadline is Base alone for these small bodies.
+	limits.Base, limits.MinRate = base, 1<<40
+	addr := e.listen(limits)
+	ana := e.signedIn(anaEmail, anaName)
+
+	body, ct := multipartBody(t, part{field: "file", filename: "a.md", content: bytes.Repeat([]byte("a"), 64<<10)})
+	full := wire(t, ana.request(http.MethodPost, "/api/documents", body, ct))
+	bodyAt := bytes.Index(full, []byte("\r\n\r\n")) + 4
+	for _, tc := range []struct {
+		name string
+		sent int // bytes of the body sent before the stall
+	}{
+		// NextPart is still reading the part's headers.
+		{"before the file part", 10},
+		// The file part is being staged.
+		{"inside the file part", 32 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := dialRaw(t, addr)
+			start := time.Now()
+			c.write(full[:bodyAt+tc.sent])
+			res := c.read()
+			if elapsed := time.Since(start); elapsed < base {
+				t.Errorf("answered after %v, before the %v deadline", elapsed, base)
+			}
+			if msg := wantError(t, "POST", res, http.StatusBadRequest, "bad_request"); msg != stalledMessage {
+				t.Errorf("message %q, want %q", msg, stalledMessage)
+			}
+			e.wantNothingStored(ana, tc.name)
+		})
+	}
+	if logs := e.logs.String(); strings.Contains(logs, "document request failed") {
+		t.Errorf("a stalled upload was logged as a fault: %s", logs)
 	}
 }

@@ -1,0 +1,134 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/clock"
+)
+
+// rawWait bounds every read and write of the raw client below.
+const rawWait = 20 * time.Second
+
+// serveHTTP serves newHTTPHandler(d) on a plain HTTP test server, with the
+// system clock, a discarding logger and a ready /healthz, and returns its
+// address.
+func serveHTTP(t *testing.T, d httpDeps) string {
+	t.Helper()
+	ready := &httpserver.Readiness{}
+	ready.SetReady(true)
+	d.Config = e2eConfig()
+	d.DB = openE2EDB(t)
+	d.Provider = newFakeIDP()
+	d.Clock = clock.System{}
+	d.Logger = slog.New(slog.DiscardHandler)
+	d.Ready = ready
+	h, err := newHTTPHandler(d)
+	if err != nil {
+		t.Fatalf("newHTTPHandler: %v", err)
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	return srv.Listener.Addr().String()
+}
+
+// refusedUploadKept sends an anonymous POST /api/documents with a body of n
+// bytes from a client that writes the whole request before it reads, as a
+// browser may while it uploads, then GET /healthz on the same connection.
+// It reports whether the guard's 401 arrived and the connection served the
+// second request; otherwise it says what happened instead.
+func refusedUploadKept(t *testing.T, addr string, n int) (bool, string) {
+	t.Helper()
+	var d net.Dialer
+	conn, err := d.DialContext(t.Context(), "tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(time.Now().Add(rawWait)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	head := fmt.Sprintf("POST /api/documents HTTP/1.1\r\nHost: ops.example.test\r\n"+
+		"Content-Type: application/octet-stream\r\nContent-Length: %d\r\n\r\n", n)
+	if _, err := conn.Write(append([]byte(head), bytes.Repeat([]byte("x"), n)...)); err != nil {
+		return false, "write: " + err.Error()
+	}
+	status, closing, err := readAnswer(br)
+	switch {
+	case err != nil:
+		return false, "read: " + err.Error()
+	case status != http.StatusUnauthorized:
+		return false, fmt.Sprintf("status %d, want 401", status)
+	case closing:
+		return false, "Connection: close"
+	}
+	if _, err := io.WriteString(conn, "GET /healthz HTTP/1.1\r\nHost: ops.example.test\r\n\r\n"); err != nil {
+		return false, "second write: " + err.Error()
+	}
+	status, _, err = readAnswer(br)
+	if err != nil || status != http.StatusOK {
+		return false, fmt.Sprintf("second answer: status %d, error %v", status, err)
+	}
+	return true, ""
+}
+
+// readAnswer reads one answer and its body, and reports its status and
+// whether the server announced it closes the connection.
+func readAnswer(br *bufio.Reader) (int, bool, error) {
+	res, err := http.ReadResponse(br, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if _, err := io.Copy(io.Discard, res.Body); err != nil {
+		return 0, false, err
+	}
+	return res.StatusCode, res.Close, nil
+}
+
+// The /api tree is wrapped in the body policy of ADR 0009: a refused body
+// up to the drain limit is read and discarded, so the guard's answer
+// reaches a client that sends everything before reading, and the
+// connection survives. The drain limit is the documents' body bound, or
+// the multipart slack alone without a library, and a closed Stopping stops
+// the drains.
+func TestAPIBodyPolicyWired(t *testing.T) {
+	const maxFile = 1 << 20
+	stopped := make(chan struct{})
+	close(stopped)
+	docs := knowledge.NewService(knowledge.ServiceDeps{MaxFileBytes: maxFile, MaxTotalBytes: 10 * maxFile})
+	withDocs := serveHTTP(t, httpDeps{Knowledge: docs})
+	withoutDocs := serveHTTP(t, httpDeps{})
+	stopping := serveHTTP(t, httpDeps{Knowledge: docs, Stopping: stopped})
+
+	for _, tc := range []struct {
+		name string
+		addr string
+		n    int
+		kept bool
+	}{
+		{"documents bound", withDocs, maxFile + knowledge.BodySlack, true},
+		{"past the documents bound", withDocs, maxFile + knowledge.BodySlack + 1, false},
+		{"slack without a library", withoutDocs, knowledge.BodySlack, true},
+		{"past the slack without a library", withoutDocs, knowledge.BodySlack + 1, false},
+		{"stopping", stopping, 512 << 10, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kept, why := refusedUploadKept(t, tc.addr, tc.n)
+			if kept != tc.kept {
+				t.Errorf("%d bytes: kept %v (%s), want %v", tc.n, kept, why, tc.kept)
+			}
+		})
+	}
+}

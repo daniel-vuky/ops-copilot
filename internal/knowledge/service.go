@@ -101,6 +101,13 @@ func (s *Service) MaxFileBytes() int64 {
 	return s.maxFile
 }
 
+// MaxBodyBytes returns the bound of an upload or a replacement request:
+// the file limit plus BodySlack. It is the largest /api body bound, so the
+// /api body policy's drain limit follows it (ADR 0009 §3).
+func (s *Service) MaxBodyBytes() int64 {
+	return s.maxFile + BodySlack
+}
+
 // MaxTotalBytes returns DOCUMENT_MAX_TOTAL_MB in bytes.
 func (s *Service) MaxTotalBytes() int64 {
 	return s.maxTotal
@@ -200,7 +207,7 @@ func (s *Service) Upload(ctx context.Context, p auth.Principal, rawName string, 
 func (s *Service) preCheck(ctx context.Context, op string, contentLength, replaced int64) (int64, error) {
 	// The file limit is checked first, so a file over it is too_large
 	// even when the library is full.
-	if contentLength > s.maxFile+BodySlack {
+	if contentLength > s.MaxBodyBytes() {
 		return 0, ErrTooLarge
 	}
 	used, err := s.repo.LiveBytes(ctx)

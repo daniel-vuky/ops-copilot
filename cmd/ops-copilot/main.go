@@ -165,6 +165,8 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		logger.LogAttrs(ctx, slog.LevelWarn, "web UI not embedded; serving the placeholder page")
 	}
 	ready := &httpserver.Readiness{}
+	// Closed when the server starts to shut down; see serve below.
+	stopping := make(chan struct{})
 	handler, err := newHTTPHandler(httpDeps{
 		Config: cfg,
 		DB:     db,
@@ -182,6 +184,7 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		}),
 		UI:        ui,
 		Knowledge: docs,
+		Stopping:  stopping,
 	})
 	if err != nil {
 		logger.LogAttrs(ctx, slog.LevelError, "http handler setup failed", slog.Any("error", err))
@@ -198,7 +201,13 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 	logger.LogAttrs(ctx, slog.LevelInfo, "listening", slog.String("addr", ln.Addr().String()))
 
 	srv := httpserver.NewServer(handler, ready, logger)
-	serve := func(ctx context.Context) error { return srv.Run(ctx, ln) }
+	serve := func(ctx context.Context) error {
+		// Drains of refused /api bodies stop as the shutdown starts, so
+		// they never hold it (ADR 0009 §3).
+		stop := context.AfterFunc(ctx, func() { close(stopping) })
+		defer stop()
+		return srv.Run(ctx, ln)
+	}
 	if err := runTogether(ctx, serve, sched.Run); err != nil {
 		logger.LogAttrs(ctx, slog.LevelError, "stopped", slog.Any("error", err))
 		return exitError
@@ -227,13 +236,20 @@ type httpDeps struct {
 	// Knowledge is the document library served under /api/documents; nil
 	// mounts no document route.
 	Knowledge *knowledge.Service
+	// Stopping is closed when the server starts to shut down, so drains
+	// of refused /api bodies stop at once (ADR 0009 §3); nil means never.
+	Stopping <-chan struct{}
 }
 
 // newHTTPHandler returns the handler of the public port: the router with
 // the SPA, /healthz, the /oauth/google/* sign-in routes, and all of /api
-// behind the single guard (ADR 0007 §6). Sessions live in d.DB; the login
-// cookie is sealed with a key made here, so one handler is built per
-// process (ADR 0007 §3). It fails only when that key cannot be made.
+// behind the single guard (ADR 0007 §6), itself behind the body policy of
+// ADR 0009. The policy's drain limit is the largest /api body bound:
+// d.Knowledge's MaxBodyBytes, or knowledge.BodySlack without a library, so
+// a later /api route with a larger bound must raise it here. Sessions live
+// in d.DB; the login cookie is sealed with a key made here, so one handler
+// is built per process (ADR 0007 §3). It fails only when that key cannot be
+// made.
 func newHTTPHandler(d httpDeps) (http.Handler, error) {
 	sealer, err := auth.NewLoginSealer()
 	if err != nil {
@@ -252,10 +268,19 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 		Logger:          d.Logger,
 		Clock:           d.Clock,
 	})
+	drainLimit := int64(knowledge.BodySlack)
 	if d.Knowledge != nil {
 		knowhttp.Register(signIn, d.Knowledge, d.Config.DisplayTZ)
+		drainLimit = d.Knowledge.MaxBodyBytes()
 	}
-	router := httpserver.NewRouter(d.Logger, d.Ready, httpserver.SPAHandler(d.UI), signIn.API())
+	api := httpserver.BodyLimits{
+		DrainLimit: drainLimit,
+		Base:       httpserver.DefaultBodyBase,
+		MinRate:    httpserver.DefaultBodyMinRate,
+		MaxDrains:  httpserver.DefaultMaxDrains,
+		Done:       d.Stopping,
+	}.Wrap(signIn.API())
+	router := httpserver.NewRouter(d.Logger, d.Ready, httpserver.SPAHandler(d.UI), api)
 	signIn.RegisterOAuth(router)
 	return router, nil
 }
