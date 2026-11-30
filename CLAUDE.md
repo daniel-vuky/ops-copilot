@@ -130,7 +130,7 @@ Include the final review's four sections in the PR body.
 - **Language.** Talk to Daniel in Vietnamese. Code, comments, docs, ADRs, commits, issues and PRs are in English.
 - **Public text.** The repository is public: issues, PRs, commits and files must not contain real hostnames, emails, tokens, webhook URLs or customer names.
 - **Verify before claiming.** Run the checks (`make check`) and read their output before saying something works.
-- **CI.** `.github/workflows/check.yml` runs `make check` through the same toolchain image on every PR to `main` and every push to `main`. `main` accepts changes only through a PR whose `make check` is green; direct pushes (docs-only ones included), force-pushes and deletion of `main` are rejected for everyone, admins included.
+- **CI.** `.github/workflows/check.yml` runs `make check` through the same toolchain image on every PR to `main` and every push to `main`. `main` accepts changes only through a PR whose `make check` is green; direct pushes (docs-only ones included), force-pushes and deletion of `main` are rejected for everyone, admins included. `.github/workflows/images.yml` builds and smoke-tests both images on every PR and publishes them to GHCR on every push to `main`.
 
 ## Architecture (from ADR 0001)
 
@@ -164,6 +164,8 @@ Include the final review's four sections in the PR body.
 | `make test` | Frontend tests (Vitest), then Go tests |
 | `make build` | Vite build into `web/dist/app`, then the static binary into `bin/ops-copilot`, then checks the embedded UI |
 | `make check` | `lint`, `test`, `build` in that order; stops at the first failure |
+| `make images` | Build the `ops-copilot` and `ops-copilot-cli` images from `build/image/Dockerfile`, tagged `local` (`VERSION`, `IMAGE_TAG`) |
+| `make smoke-images` | Start each image built by `make images` and check it through Docker only; run `make images smoke-images` together so `VERSION` matches |
 | `make shell` | Interactive bash in the toolchain |
 | `make clean` | Remove `bin` and the build output under `web/dist` |
 

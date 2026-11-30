@@ -1,0 +1,20 @@
+# Build context for build/image/Dockerfile (make images). The image build
+# runs its own pnpm install, Vite build and go build, so host build outputs
+# and dependencies stay out; so do secrets, docs and tooling config.
+.git
+bin
+web/node_modules
+web/dist/*
+!web/dist/.gitkeep
+**/.env*
+docs
+.claude
+.superpowers
+.github
+**/.DS_Store
+
+# design/ holds the UI references; the SPA imports only oc-glass.css.
+design/*
+!design/ui
+design/ui/*
+!design/ui/oc-glass.css

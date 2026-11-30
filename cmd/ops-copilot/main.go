@@ -33,8 +33,9 @@ import (
 	"github.com/daniel-vuky/ops-copilot/web"
 )
 
-// version can be set at build time with -ldflags "-X main.version=<v>".
-// The build does not set it yet (SU-09 will), so it reports "dev".
+// version is set at build time with -ldflags "-X main.version=<v>": the
+// image build (build/image/Dockerfile, make images) sets the commit. make
+// build-go does not set it, so a local binary reports "dev".
 var version = "dev"
 
 // Exit statuses.
@@ -128,6 +129,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 
 	ui := web.App()
 	if ui == nil {
+		// build/image/smoke.sh fails an image whose logs contain this
+		// message; keep the two in step.
 		logger.LogAttrs(ctx, slog.LevelWarn, "web UI not embedded; serving the placeholder page")
 	}
 	ready := &httpserver.Readiness{}
