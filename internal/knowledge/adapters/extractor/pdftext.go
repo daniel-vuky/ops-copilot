@@ -15,6 +15,12 @@ const (
 	// words. Kerning and tracking stay below it; a space glyph (about a
 	// quarter of an em) and LaTeX's -333 word adjustment are above it.
 	wordGapEm = 0.15
+	// trackingEm replaces wordGapEm between two runs that are each one
+	// glyph, as letter-spaced text is written (Chrome places each glyph
+	// with its own Td, or a TJ number between glyphs): tracking up to half
+	// an em stays inside the word. Such text has real space glyphs between
+	// its words.
+	trackingEm = 0.5
 	// baselineEm is how far a run may start off the previous run's
 	// baseline and still be on its line.
 	baselineEm = 0.5
@@ -130,6 +136,10 @@ type textWalker struct {
 	disp        float64 // displacement since prev's end, along its direction
 	dispKnown   bool
 	lineBreak   bool // a T*, ' or " since prev
+	// prevGlyph is true when the last run shown was one glyph: its text is
+	// a single rune that is not a breaking space. A run of codes with no
+	// text since makes it false.
+	prevGlyph bool
 }
 
 // walkPage writes the text of page p to w. It interprets the page's
@@ -273,14 +283,16 @@ func (t *textWalker) apply(op string) {
 			t.show(s.RawString())
 		}
 	case `"`:
+		// The string is shown even when the spacing operands are missing
+		// or not numbers; Tw and Tc are set only when both are.
 		if s := t.operand(0); s.Kind() == pdf.String {
 			aw, okW := finite(t.operand(2))
 			ac, okC := finite(t.operand(1))
 			if okW && okC {
 				t.ts.wordSpace, t.ts.charSpace = aw, ac
-				t.nextLine()
-				t.show(s.RawString())
 			}
+			t.nextLine()
+			t.show(s.RawString())
 		}
 	}
 }
@@ -361,6 +373,9 @@ func (t *textWalker) show(raw string) {
 		} else {
 			t.dispKnown = false
 		}
+		if raw != "" {
+			t.prevGlyph = false
+		}
 	} else {
 		t.write(text, g)
 	}
@@ -409,8 +424,13 @@ func (t *textWalker) advance(f *pdfFont, raw string) (float64, bool) {
 // page, and no space next to text that already ends or starts with white
 // space.
 func (t *textWalker) write(text string, g runGeom) {
+	glyph := isGlyph(text)
 	if t.wrote {
-		sep := t.separator(g)
+		gapEm := wordGapEm
+		if glyph && t.prevGlyph {
+			gapEm = trackingEm
+		}
+		sep := t.separator(g, gapEm)
 		if sep == " " && (t.endsInSpace || startsWithSpace(text)) {
 			sep = ""
 		}
@@ -420,6 +440,7 @@ func (t *textWalker) write(text string, g runGeom) {
 	}
 	t.w.write(text)
 	t.wrote = true
+	t.prevGlyph = glyph
 	t.endsInSpace = endsWithSpace(text)
 	t.lineBreak = false
 	t.prev = g
@@ -431,18 +452,20 @@ func (t *textWalker) write(text string, g runGeom) {
 //
 //  1. A line operator since the previous run: a newline.
 //  2. The displacement since the previous run's end is known: a space if
-//     it is more than wordGapEm forwards or backwardEm backwards, else
+//     it is more than gapEm forwards or backwardEm backwards, else
 //     nothing. The em is taken from the runs whose geometry is known; if
 //     neither is, any displacement but zero is a space.
 //  3. Both the previous end and the new start are known: a newline if the
 //     directions differ by more than 1° or the start is more than
 //     baselineEm off the previous baseline; else a space if the start is
-//     more than wordGapEm past the previous end or backwardEm behind it,
-//     else nothing.
+//     more than gapEm past the previous end or backwardEm behind it, else
+//     nothing.
 //  4. Otherwise: a newline if the previous baseline and the new start are
 //     both known and the start is off that baseline or in another
 //     direction, else a space.
-func (t *textWalker) separator(g runGeom) string {
+//
+// gapEm is wordGapEm, or trackingEm between two single-glyph runs.
+func (t *textWalker) separator(g runGeom, gapEm float64) string {
 	p := t.prev
 	em := knownEm(p, g)
 	switch {
@@ -455,7 +478,7 @@ func (t *textWalker) separator(g runGeom) string {
 			}
 			return " "
 		}
-		if t.disp > wordGapEm*em || t.disp < -backwardEm*em {
+		if t.disp > gapEm*em || t.disp < -backwardEm*em {
 			return " "
 		}
 		return ""
@@ -467,7 +490,7 @@ func (t *textWalker) separator(g runGeom) string {
 			return " "
 		case p.dir.dot(g.dir) < sameDirCos || off > baselineEm*em:
 			return "\n"
-		case gap > wordGapEm*em || gap < -backwardEm*em:
+		case gap > gapEm*em || gap < -backwardEm*em:
 			return " "
 		}
 		return ""
@@ -514,6 +537,13 @@ func decodeRun(enc pdf.TextEncoding, raw string) string {
 // no-break spaces count as text.
 func isBreakSpace(r rune) bool {
 	return unicode.IsSpace(r) && r != '\u00a0' && r != '\u2007' && r != '\u202f'
+}
+
+// isGlyph reports whether s is one rune that is not a breaking space, as
+// the text of a single glyph is.
+func isGlyph(s string) bool {
+	r, n := utf8.DecodeRuneInString(s)
+	return n > 0 && n == len(s) && !isBreakSpace(r)
 }
 
 func startsWithSpace(s string) bool {

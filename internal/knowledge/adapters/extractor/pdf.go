@@ -46,12 +46,22 @@ var errPDF = fmt.Errorf("%w: malformed PDF", knowledge.ErrUnparseable)
 //   - hyphenated words stay split, and /ActualText is not used;
 //   - Type3, Identity-V and other-CMap fonts have unknown widths, so their
 //     runs are joined by baseline alone;
+//   - Skia (Chrome "Save as PDF") writes system and variable fonts, CJK
+//     fallback fonts and emoji as Type3 fonts: they decode through
+//     /Differences, not /ToUnicode, so their text is garbage, as before,
+//     and their glyphs are joined with a space, their widths being
+//     unknown;
+//   - letter-spacing of half an em or more splits a word into its letters;
+//   - a small line directly under a much larger heading may be joined to it
+//     with a space: the baseline tolerance is half the larger em, by
+//     design, so that a superscript placed by Td stays on its line;
 //   - invisible text (Tr 3, such as an OCR layer) is kept on purpose;
 //   - the library tokenises inline images (BI … ID … EI), so a stray
 //     delimiter in their data fails that page;
 //   - the library joins the streams of a /Contents array with no separator;
 //   - an unmapped glyph reads as U+FFFD;
-//   - fonts are parsed again on every page that uses them, as before;
+//   - a font's decoder is parsed again on every page that uses it, as
+//     before, and its width data is now parsed on every page too;
 //   - the font caps bound the entries read and kept, not the library's
 //     cost of re-parsing an indirect object each time it is accessed;
 //     that cost is bounded by the child's time and memory limits (ADR 0008

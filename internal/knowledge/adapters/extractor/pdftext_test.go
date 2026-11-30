@@ -325,6 +325,15 @@ var pdfTextStateTests = []pdfTextTest{
 		want:    "one\ntwos",
 	},
 	{
+		// The aw operand is a name, so " sets neither Tw nor Tc but still
+		// shows "two" on the next line: with Tc still 2 "two" advances
+		// 3 x (5 + 2) = 21, where "s" starts. Tc set to 0 would end "two"
+		// at 15 and leave a gap of 0.6 em.
+		name:    `" with a spacing operand that is not a number keeps Tw and Tc`,
+		content: `BT /F1 10 Tf 2 Tc 12 TL 72 700 Td (one) Tj /x 0 (two) " 21 0 Td (s) Tj ET`,
+		want:    "one\ntwos",
+	},
+	{
 		// At 50 Tz "ab" advances 5, so "cd" at 7 is 0.2 em past it; the em
 		// stays 10. Unscaled, "ab" would end at 10, past the start of "cd".
 		name:    "Tz scales the advance",
@@ -407,6 +416,90 @@ var pdfTextStateTests = []pdfTextTest{
 	},
 }
 
+// trackedFont is a Type0 Identity-H font whose codes are the Unicode code
+// points of the ASCII letters and the space, mapped by a ToUnicode CMap as
+// Chrome's Skia writes them: each letter is half an em wide (/DW) and the
+// space a quarter. At 10 points a letter advances 5 and a space 2.5.
+var trackedFont = func() []string {
+	var pairs []string
+	for _, r := range " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz" {
+		code := fmt.Sprintf("<%04X>", r)
+		pairs = append(pairs, code, code)
+	}
+	return []string{
+		"<< /Type /Font /Subtype /Type0 /BaseFont /Tracked /Encoding /Identity-H /ToUnicode {1} " +
+			"/DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Tracked " +
+			"/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> " +
+			"/DW 500 /W [32 [250]] >>] >>",
+		pdfStream("", toUnicodeCMap(pairs...)),
+	}
+}()
+
+// trackedRuns returns text in trackedFont at 10 points the way Chrome
+// writes CSS letter-spacing: one Tj per glyph, each placed by a Td that
+// adds 2 (0.2 em) to the glyph's advance, spaces included.
+func trackedRuns(text string) string {
+	var b strings.Builder
+	for _, r := range text {
+		step := 7.0
+		if r == ' ' {
+			step = 4.5
+		}
+		fmt.Fprintf(&b, "<%04X> Tj %g 0 Td ", r, step)
+	}
+	return b.String()
+}
+
+// hexRun returns text as one Tj in trackedFont.
+func hexRun(text string) string {
+	var b strings.Builder
+	b.WriteString("<")
+	for _, r := range text {
+		fmt.Fprintf(&b, "%04X", r)
+	}
+	b.WriteString("> Tj ")
+	return b.String()
+}
+
+// pdfTrackingTests use widthsFont as F1 and trackedFont as F7. Between two
+// single-glyph runs a word space needs a gap of more than trackingEm (0.5
+// em), so letter-spaced text stays one word; longer runs keep wordGapEm.
+var pdfTrackingTests = []pdfTextTest{
+	{
+		// Chrome's letter-spacing: 0.2 em between glyphs, real space glyphs
+		// between words; "percent" is one run with no tracking.
+		name:    "one Td per glyph with 0.2 em tracking",
+		content: `BT /F7 10 Tf 72 700 Td ` + trackedRuns("TRACKING FIFTEEN ") + hexRun("percent") + `ET`,
+		want:    "TRACKING FIFTEEN percent",
+	},
+	{
+		name:    "TJ with 0.2 em tracking",
+		content: `BT /F1 10 Tf 72 700 Td [(H)-200(E)-200(Y)] TJ ET`,
+		want:    "HEY",
+	},
+	{
+		name:    "a TJ gap of 0.6 em between single glyphs",
+		content: `BT /F1 10 Tf 72 700 Td [(A)-600(B)] TJ ET`,
+		want:    "A B",
+	},
+	{
+		// "A" ends at 77 and "B" starts at 83: 0.6 em.
+		name:    "a Td gap of 0.6 em between single glyphs",
+		content: `BT /F1 10 Tf 72 700 Td (A) Tj 11 0 Td (B) Tj ET`,
+		want:    "A B",
+	},
+	{
+		// Guard: runs of more than one glyph keep wordGapEm.
+		name:    "a TJ gap of 0.2 em between longer runs",
+		content: `BT /F1 10 Tf 72 700 Td [(ab)-200(cd)] TJ ET`,
+		want:    "ab cd",
+	},
+}
+
+func TestParsePDFLetterSpacing(t *testing.T) {
+	runPDFTextTests(t, map[string][]string{"F1": widthsFont, "F7": trackedFont}, pdfTrackingTests)
+}
+
 func TestParsePDFTextState(t *testing.T) {
 	fonts := map[string][]string{"F1": widthsFont, "F2": macRomanFont, "F3": gapFont, "F4": gapFontNoWidths}
 	runPDFTextTests(t, fonts, pdfTextStateTests)
@@ -419,6 +512,16 @@ var pdfLenientTests = []pdfTextTest{
 	{name: "too few operands", content: `BT /F1 10 Tf 700 Td (b) Tj ET`, want: "b"},
 	{name: "1e400 is an unknown operator", content: `BT /F1 10 Tf 72 700 Td 1e400 (c) Tj ET`, want: "c"},
 	{name: "Tf with one operand", content: `BT /F1 Tf 72 700 Td (d) Tj ET`, want: "d"},
+	{
+		name:    `" with only its string`,
+		content: `BT /F1 10 Tf 12 TL 72 700 Td (one) Tj (two) " ET`,
+		want:    "one\ntwo",
+	},
+	{
+		name:    `" with spacing operands that are not numbers`,
+		content: `BT /F1 10 Tf 12 TL 72 700 Td (one) Tj /x /y (two) " ET`,
+		want:    "one\ntwo",
+	},
 }
 
 func TestParsePDFLenientOperands(t *testing.T) {
@@ -453,11 +556,11 @@ func TestParsePDFNonFinite(t *testing.T) {
 var pdfDegenerateEmTests = []pdfTextTest{
 	{
 		// "a" is shown at 1e300 points under a Tm scaled by 1e10, so its
-		// em is infinite; "b" at 1e-10 points has an em of 1, and the -500
-		// moves it 0.5 em past "a".
+		// em is infinite; "b" at 1e-10 points has an em of 1, and the -600
+		// moves it 0.6 em past "a", past trackingEm for two single glyphs.
 		name: "a gap after a run with an infinite em",
 		content: `BT /F1 1` + strings.Repeat("0", 300) + `.0 Tf 10000000000 0 0 10000000000 72 700 Tm (a) Tj ` +
-			`/F1 .0000000001 Tf [-500 (b)] TJ ET`,
+			`/F1 .0000000001 Tf [-600 (b)] TJ ET`,
 		want: "a b",
 	},
 	{
@@ -571,7 +674,7 @@ func TestParsePDFDamagedStream(t *testing.T) {
 func FuzzPDFWalk(f *testing.F) {
 	for _, tests := range [][]pdfTextTest{
 		pdfLaTeXTests, pdfNoWidthsTests, pdfWordStyleTests, pdfTextStateTests,
-		pdfLenientTests, pdfMissingFontTests, pdfDegenerateEmTests,
+		pdfLenientTests, pdfMissingFontTests, pdfDegenerateEmTests, pdfTrackingTests,
 	} {
 		for _, tt := range tests {
 			f.Add(tt.content)
@@ -582,7 +685,7 @@ func FuzzPDFWalk(f *testing.F) {
 	}
 	fonts := map[string][]string{
 		"F1": widthsFont, "F2": macRomanFont, "F3": gapFont, "F4": gapFontNoWidths,
-		"F5": wordFont, "F6": helveticaFont,
+		"F5": wordFont, "F6": helveticaFont, "F7": trackedFont,
 	}
 	f.Fuzz(func(t *testing.T, content string) {
 		pages, err := parsePDF(makePDFWith(fonts, content), 1<<16)
