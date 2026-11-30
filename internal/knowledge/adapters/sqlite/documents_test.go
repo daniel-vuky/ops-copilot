@@ -263,17 +263,44 @@ func TestLiveHashIsUnique(t *testing.T) {
 		_, err := r.Insert(ctx, newDoc(hashOf(1), docNow))
 		return err
 	})
-	if err == nil {
-		t.Fatal("second live row with the same hash: Insert succeeded, want an error")
-	}
+	assertUniqueHash(t, "second live Insert", err)
 
 	// UpdateFile cannot move a live document onto another live document's
 	// hash either.
 	other := mustInsert(t, db, r, newDoc(hashOf(2), docNow))
 	d := newDoc(hashOf(1), docNow)
 	d.ID = other
-	if err := write(t, db, func(ctx context.Context) error { return r.UpdateFile(ctx, d) }); err == nil {
-		t.Fatal("UpdateFile onto a live hash succeeded, want an error")
+	err = write(t, db, func(ctx context.Context) error { return r.UpdateFile(ctx, d) })
+	assertUniqueHash(t, "UpdateFile onto a live hash", err)
+}
+
+// assertUniqueHash fails unless err comes from the unique index on the hash
+// of live documents.
+func assertUniqueHash(t *testing.T, what string, err error) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "UNIQUE constraint failed: documents.hash") {
+		t.Errorf("%s = %v, want the UNIQUE constraint on documents.hash", what, err)
+	}
+}
+
+// TestUpdateFileFailedDocumentWithItsOwnHash checks the retry of ADR 0008
+// §2: a failed document replaced by its own file is not refused by the
+// unique index.
+func TestUpdateFileFailedDocumentWithItsOwnHash(t *testing.T) {
+	t.Parallel()
+	db, r := openDocs(t)
+	id := mustInsert(t, db, r, newDoc(hashOf(1), docNow))
+	mustSetJob(t, db, r, id, 7)
+	if ok, err := markFailed(t, db, r, id, 7, hashOf(1), knowledge.ReasonUnparseable); err != nil || !ok {
+		t.Fatalf("MarkFailed = %v, %v", ok, err)
+	}
+	d := newDoc(hashOf(1), docNow.Add(time.Hour))
+	d.ID = id
+	if err := write(t, db, func(ctx context.Context) error { return r.UpdateFile(ctx, d) }); err != nil {
+		t.Fatalf("UpdateFile with the same hash: %v", err)
+	}
+	if got := mustGet(t, r, id); got.State != knowledge.StateExtracting || got.FailureReason != "" {
+		t.Errorf("after retry = %q %q, want extracting and no reason", got.State, got.FailureReason)
 	}
 }
 
@@ -360,8 +387,8 @@ func TestListLiveOrder(t *testing.T) {
 	}
 
 	_, empty := openDocs(t)
-	if list, err := empty.ListLive(t.Context()); err != nil || len(list) != 0 {
-		t.Errorf("ListLive on empty = %v, %v; want none", list, err)
+	if list, err := empty.ListLive(t.Context()); err != nil || list == nil || len(list) != 0 {
+		t.Errorf("ListLive on empty = %#v, %v; want an empty non-nil slice", list, err)
 	}
 }
 
@@ -458,8 +485,42 @@ func TestUpdateFile(t *testing.T) {
 		t.Errorf("after UpdateFile state, text, reason = %q, %d, %q; want extracting, 0, none",
 			got.State, got.TextBytes, got.FailureReason)
 	}
-	if got.JobID != 7 {
-		t.Errorf("after UpdateFile JobID = %d, want 7 (unchanged)", got.JobID)
+	if got.JobID != 0 {
+		t.Errorf("after UpdateFile JobID = %d, want 0 (no current job until SetJob)", got.JobID)
+	}
+	var jobNull bool
+	err := db.Reader().QueryRowContext(t.Context(), "SELECT job_id IS NULL FROM documents WHERE id = ?", id).
+		Scan(&jobNull)
+	if err != nil || !jobNull {
+		t.Errorf("job_id IS NULL = %v, %v; want true", jobNull, err)
+	}
+}
+
+// TestUpdateFileResetsTextBytes checks that a replaced document's text no
+// longer counts towards the library text limit.
+func TestUpdateFileResetsTextBytes(t *testing.T) {
+	t.Parallel()
+	db, r := openDocs(t)
+	id := mustInsert(t, db, r, newDoc(hashOf(1), docNow))
+	mustSetJob(t, db, r, id, 7)
+	ok, err := markExtracted(t, db, r, id, 7, hashOf(1), []knowledge.Page{{Number: 1, Text: "hello"}},
+		knowledge.StateExtracted, 500)
+	if err != nil || !ok {
+		t.Fatalf("MarkExtracted = %v, %v", ok, err)
+	}
+	if n, err := r.LiveTextBytes(t.Context()); err != nil || n != 500 {
+		t.Fatalf("LiveTextBytes before = %d, %v; want 500", n, err)
+	}
+	d := newDoc(hashOf(2), docNow.Add(time.Hour))
+	d.ID = id
+	if err := write(t, db, func(ctx context.Context) error { return r.UpdateFile(ctx, d) }); err != nil {
+		t.Fatalf("UpdateFile: %v", err)
+	}
+	if got := mustGet(t, r, id); got.TextBytes != 0 {
+		t.Errorf("TextBytes after UpdateFile = %d, want 0", got.TextBytes)
+	}
+	if n, err := r.LiveTextBytes(t.Context()); err != nil || n != 0 {
+		t.Errorf("LiveTextBytes after UpdateFile = %d, %v; want 0", n, err)
 	}
 }
 
@@ -503,6 +564,14 @@ func TestSetJob(t *testing.T) {
 	mustSetJob(t, db, r, id, 12)
 	if got := mustGet(t, r, id); got.JobID != 12 {
 		t.Errorf("JobID = %d, want 12", got.JobID)
+	}
+	for _, job := range []int64{0, -1} {
+		if err := write(t, db, func(ctx context.Context) error { return r.SetJob(ctx, id, job) }); err == nil {
+			t.Errorf("SetJob(%d) succeeded, want an error", job)
+		}
+	}
+	if got := mustGet(t, r, id); got.JobID != 12 {
+		t.Errorf("JobID after refused SetJob = %d, want 12", got.JobID)
 	}
 }
 
@@ -620,10 +689,12 @@ func TestMarkConditions(t *testing.T) {
 	}
 	cases := []struct {
 		name    string
+		noJob   bool
 		prepare func(t *testing.T, db *platformsqlite.DB, r *Documents, id int64)
 		call    setup
 	}{
 		{name: "wrong job", call: setup{jobID: 8, hash: hashOf(1)}},
+		{name: "no job yet", noJob: true, call: setup{jobID: 0, hash: hashOf(1)}},
 		{name: "other hash", call: setup{jobID: 7, hash: hashOf(2)}},
 		{
 			name:    "deleted row",
@@ -669,7 +740,9 @@ func TestMarkConditions(t *testing.T) {
 				t.Parallel()
 				db, r := openDocs(t)
 				id := mustInsert(t, db, r, newDoc(hashOf(1), docNow))
-				mustSetJob(t, db, r, id, 7)
+				if !tc.noJob {
+					mustSetJob(t, db, r, id, 7)
+				}
 				if tc.prepare != nil {
 					tc.prepare(t, db, r, id)
 				}
@@ -802,5 +875,60 @@ func TestInsertRequiresUploadedAt(t *testing.T) {
 	err := write(t, db, func(ctx context.Context) error { _, err := r.Insert(ctx, d); return err })
 	if err == nil || !strings.Contains(err.Error(), "UploadedAt") {
 		t.Errorf("Insert with zero UploadedAt = %v, want an UploadedAt error", err)
+	}
+}
+
+// countingQuerier wraps a Querier and records the argument count of each
+// ExecContext.
+type countingQuerier struct {
+	platformsqlite.Querier
+	execArgs []int
+}
+
+func (c *countingQuerier) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	c.execArgs = append(c.execArgs, len(args))
+	return c.Querier.ExecContext(ctx, query, args...)
+}
+
+func TestInsertPageBatches(t *testing.T) {
+	t.Parallel()
+	db, _ := openDocs(t)
+	pages := make([]knowledge.Page, 250)
+	for i := range pages {
+		pages[i] = knowledge.Page{Number: i + 1, Text: fmt.Sprintf("text %d", i+1)}
+	}
+	var batches, empty []int
+	err := write(t, db, func(ctx context.Context) error {
+		q, err := db.WriteTx(ctx)
+		if err != nil {
+			return err
+		}
+		c := &countingQuerier{Querier: q}
+		if err := insertPageBatches(ctx, c, hashOf(1), pages); err != nil {
+			return err
+		}
+		batches = c.execArgs
+
+		c = &countingQuerier{Querier: q}
+		if err := insertPageBatches(ctx, c, hashOf(2), nil); err != nil {
+			return err
+		}
+		if err := insertPages(ctx, c, hashOf(2), nil); err != nil {
+			return err
+		}
+		empty = c.execArgs
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("insert pages: %v", err)
+	}
+	if fmt.Sprint(batches) != "[400 400 200]" {
+		t.Errorf("INSERT argument counts = %v, want [400 400 200]", batches)
+	}
+	if len(empty) != 0 {
+		t.Errorf("no pages ran %d statements, want none", len(empty))
+	}
+	if got := pagesOf(t, db, hashOf(1)); len(got) != 250 {
+		t.Errorf("stored %d pages, want 250", len(got))
 	}
 }

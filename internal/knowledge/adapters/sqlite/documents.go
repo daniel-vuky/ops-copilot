@@ -101,7 +101,7 @@ func (r *Documents) ListLive(ctx context.Context) ([]knowledge.Document, error) 
 		return nil, fmt.Errorf("documents store: list: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
-	var out []knowledge.Document
+	out := []knowledge.Document{}
 	for rows.Next() {
 		d, err := scanDoc(rows)
 		if err != nil {
@@ -141,7 +141,9 @@ func (r *Documents) sumLive(ctx context.Context, column string) (int64, error) {
 	return n, err
 }
 
-// UpdateFile implements knowledge.Repository.
+// UpdateFile implements knowledge.Repository. It also clears the current
+// job: the caller queues the new extraction and records it with SetJob in
+// the same Write.
 func (r *Documents) UpdateFile(ctx context.Context, d knowledge.Document) error {
 	if d.UploadedAt.IsZero() {
 		return errors.New("documents store: update file: UploadedAt must be set")
@@ -152,7 +154,7 @@ func (r *Documents) UpdateFile(ctx context.Context, d knowledge.Document) error 
 	}
 	res, err := q.ExecContext(ctx, `UPDATE documents
 		SET name = ?, type = ?, size_bytes = ?, hash = ?, state = ?, failure_reason = NULL, text_bytes = 0,
-		    uploaded_at = ?, uploaded_by = ?, uploaded_by_name = ?
+		    job_id = NULL, uploaded_at = ?, uploaded_by = ?, uploaded_by_name = ?
 		WHERE id = ? AND deleted_at IS NULL`,
 		d.Name, string(d.Type), d.SizeBytes, d.Hash, string(knowledge.StateExtracting),
 		d.UploadedAt, d.UploadedBy, d.UploadedByName, d.ID)
@@ -162,8 +164,11 @@ func (r *Documents) UpdateFile(ctx context.Context, d knowledge.Document) error 
 	return liveRowChanged(res, "update file")
 }
 
-// SetJob implements knowledge.Repository.
+// SetJob implements knowledge.Repository. A job id is always positive.
 func (r *Documents) SetJob(ctx context.Context, id, jobID int64) error {
+	if jobID <= 0 {
+		return fmt.Errorf("documents store: set job: job id %d is not positive", jobID)
+	}
 	q, err := r.db.WriteTx(ctx)
 	if err != nil {
 		return fmt.Errorf("documents store: set job: %w", err)
@@ -176,7 +181,9 @@ func (r *Documents) SetJob(ctx context.Context, id, jobID int64) error {
 }
 
 // MarkExtracted implements knowledge.Repository. The conditional UPDATE
-// runs first, so the pages are touched only when it matched the row.
+// runs first, so the pages are touched only when it matched the row. On an
+// error the row and pages may be partly written; the caller must return it
+// so the Write rolls back.
 func (r *Documents) MarkExtracted(ctx context.Context, id, jobID int64, hash string, pages []knowledge.Page,
 	state knowledge.State, textBytes int64,
 ) (bool, error) {
@@ -197,10 +204,8 @@ func (r *Documents) MarkExtracted(ctx context.Context, id, jobID int64, hash str
 	if _, err := q.ExecContext(ctx, "DELETE FROM document_pages WHERE hash = ?", hash); err != nil {
 		return false, fmt.Errorf("documents store: mark extracted: delete pages: %w", err)
 	}
-	for start := 0; start < len(pages); start += pageBatch {
-		if err := insertPages(ctx, q, hash, pages[start:min(start+pageBatch, len(pages))]); err != nil {
-			return false, fmt.Errorf("documents store: mark extracted: insert pages: %w", err)
-		}
+	if err := insertPageBatches(ctx, q, hash, pages); err != nil {
+		return false, fmt.Errorf("documents store: mark extracted: insert pages: %w", err)
 	}
 	return true, nil
 }
@@ -241,9 +246,23 @@ func markCurrent(ctx context.Context, q platformsqlite.Querier, id, jobID int64,
 	return n == 1, nil
 }
 
-// insertPages inserts pages of hash in one multi-row INSERT. A page with no
-// title stores NULL.
+// insertPageBatches inserts pages of hash in multi-row INSERTs of up to
+// pageBatch rows each.
+func insertPageBatches(ctx context.Context, q platformsqlite.Querier, hash string, pages []knowledge.Page) error {
+	for start := 0; start < len(pages); start += pageBatch {
+		if err := insertPages(ctx, q, hash, pages[start:min(start+pageBatch, len(pages))]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// insertPages inserts pages of hash in one multi-row INSERT, and nothing
+// when pages is empty. A page with no title stores NULL.
 func insertPages(ctx context.Context, q platformsqlite.Querier, hash string, pages []knowledge.Page) error {
+	if len(pages) == 0 {
+		return nil
+	}
 	args := make([]any, 0, 4*len(pages))
 	for _, p := range pages {
 		args = append(args, hash, p.Number, nullString(p.Title), p.Text)
