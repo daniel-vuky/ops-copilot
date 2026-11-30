@@ -42,10 +42,21 @@ func docxBody(body string) string {
 	return docxBodyNS("http://schemas.openxmlformats.org/wordprocessingml/2006/main", body)
 }
 
-// docxBodyNS wraps body in a w:document element whose w: prefix is ns.
-func docxBodyNS(ns, body string) string {
+// xmlNS is a namespace declaration, xmlns:prefix="uri".
+type xmlNS struct {
+	prefix string
+	uri    string
+}
+
+// docxBodyNS wraps body in a w:document element whose w: prefix is ns and
+// that also declares extra.
+func docxBodyNS(ns, body string, extra ...xmlNS) string {
+	var decls strings.Builder
+	for _, x := range extra {
+		decls.WriteString(` xmlns:` + x.prefix + `="` + x.uri + `"`)
+	}
 	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<w:document xmlns:w="` + ns + `">` +
+		`<w:document xmlns:w="` + ns + `"` + decls.String() + `>` +
 		`<w:body>` + body + `</w:body></w:document>`
 }
 
@@ -218,6 +229,18 @@ func TestParseDOCXRefused(t *testing.T) {
 			want: knowledge.ErrUnparseable,
 		},
 		{
+			name: "truncated inside a skipped Fallback",
+			data: func(t *testing.T) []byte {
+				doc := altContentDocument("", "", altTextBox)
+				cut := strings.Index(doc, "</w:txbxContent></v:textbox>")
+				if cut < 0 {
+					t.Fatal("fixture has no Fallback text box")
+				}
+				return makeDOCX(t, doc[:cut])
+			},
+			want: knowledge.ErrUnparseable,
+		},
+		{
 			name: "one text node over the limit",
 			data: func(t *testing.T) []byte {
 				return makeDOCX(t, docxBody(`<w:p><w:r><w:t>`+strings.Repeat("x", 99)+`</w:t><w:t>yy</w:t></w:r></w:p>`))
@@ -246,6 +269,174 @@ func TestParseDOCXRefused(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Namespaces of the alternate content fixtures.
+const (
+	testWordNS       = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+	testWordStrictNS = "http://purl.oclc.org/ooxml/wordprocessingml/main"
+	testMCNS         = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+)
+
+// altNS declares mc and the namespaces Word uses inside alternate content.
+var altNS = []xmlNS{
+	{prefix: "mc", uri: testMCNS},
+	{prefix: "wps", uri: "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"},
+	{prefix: "v", uri: "urn:schemas-microsoft-com:vml"},
+	{prefix: "w16se", uri: "http://schemas.microsoft.com/office/word/2015/wordml/symex"},
+}
+
+// altTextBox is a paragraph "Before " whose second run holds a text box
+// "Box" twice: as a wps shape in the Choice and as VML in the Fallback,
+// the way Word writes it.
+const altTextBox = `<w:p><w:r><w:t xml:space="preserve">Before </w:t></w:r>` +
+	`<w:r><mc:AlternateContent>` +
+	`<mc:Choice Requires="wps"><w:drawing><wps:wsp><wps:txbx><w:txbxContent>` +
+	`<w:p><w:r><w:t>Box</w:t></w:r></w:p>` +
+	`</w:txbxContent></wps:txbx></wps:wsp></w:drawing></mc:Choice>` +
+	`<mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent>` +
+	`<w:p><w:r><w:t>Box</w:t></w:r></w:p>` +
+	`</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>` +
+	`</mc:AlternateContent></w:r></w:p>`
+
+// docxAltContentTests are the mc:AlternateContent cases of
+// TestParseDOCXAlternateContent, also the seeds of FuzzDOCXText.
+var docxAltContentTests = []struct {
+	name string
+	ns   string // the w: namespace
+	mc   string // the prefix bound to the markup-compatibility namespace
+	body string
+	want string
+}{
+	{
+		// The text box paragraph is a second paragraph.
+		name: "wps text box with a VML fallback is read once",
+		body: altTextBox,
+		want: "Before \nBox",
+	},
+	{
+		name: "nested alternate content is read once",
+		body: `<w:p><w:r><mc:AlternateContent><mc:Choice Requires="a">` +
+			`<mc:AlternateContent><mc:Choice Requires="b"><w:t>Inner</w:t></mc:Choice>` +
+			`<mc:Fallback><w:t>Inner</w:t></mc:Fallback></mc:AlternateContent>` +
+			`</mc:Choice><mc:Fallback><w:t>Inner</w:t></mc:Fallback>` +
+			`</mc:AlternateContent></w:r></w:p>`,
+		want: "Inner",
+	},
+	{
+		name: "only the first of two Choices is read",
+		body: `<w:p><w:r><mc:AlternateContent>` +
+			`<mc:Choice Requires="a"><w:t>One</w:t></mc:Choice>` +
+			`<mc:Choice Requires="b"><w:t>Two</w:t></mc:Choice>` +
+			`<mc:Fallback><w:t>Three</w:t></mc:Fallback>` +
+			`</mc:AlternateContent></w:r></w:p>`,
+		want: "One",
+	},
+	{
+		// Word's emoji form: the Choice holds no w:t, the text is only in
+		// the Fallback.
+		name: "symEx Choice without text reads the Fallback",
+		body: `<w:p><w:r><mc:AlternateContent><mc:Choice Requires="w16se">` +
+			`<w16se:symEx w16se:font="Segoe UI Emoji" w16se:char="1F600"/></mc:Choice>` +
+			`<mc:Fallback><w:t>😀</w:t></mc:Fallback></mc:AlternateContent></w:r></w:p>`,
+		want: "😀",
+	},
+	{
+		name: "only a Fallback is read",
+		body: `<w:p><w:r><mc:AlternateContent><mc:Fallback><w:t>Fb</w:t></mc:Fallback>` +
+			`</mc:AlternateContent></w:r></w:p>`,
+		want: "Fb",
+	},
+	{
+		// The Choice's empty paragraph is the first line (empty) and the
+		// Fallback's paragraph the second: a paragraph newline is not text,
+		// so the Fallback is read.
+		name: "Choice with only an empty paragraph reads the Fallback",
+		body: `<mc:AlternateContent><mc:Choice Requires="a"><w:p/></mc:Choice>` +
+			`<mc:Fallback><w:p><w:r><w:t>Fb</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent>`,
+		want: "\nFb",
+	},
+	{
+		name: "text after the alternate content is kept",
+		body: `<w:p><w:r><mc:AlternateContent><mc:Choice Requires="a"><w:t>Alt</w:t></mc:Choice>` +
+			`<mc:Fallback><w:t>Alt</w:t></mc:Fallback></mc:AlternateContent>` +
+			`<w:t xml:space="preserve"> After</w:t></w:r></w:p>` +
+			`<w:p><w:r><w:t>Next</w:t></w:r></w:p>`,
+		want: "Alt After\nNext",
+	},
+	{
+		name: "a stray Fallback outside alternate content is read",
+		body: `<w:p><w:r><mc:Fallback><w:t>Stray</w:t></mc:Fallback></w:r></w:p>`,
+		want: "Stray",
+	},
+	{
+		name: "a stray Choice outside alternate content is read",
+		body: `<w:p><w:r><mc:Choice Requires="a"><w:t>Stray</w:t></mc:Choice></w:r></w:p>`,
+		want: "Stray",
+	},
+	{
+		// The inner mc:Choice is a grandchild of the AlternateContent, so it
+		// is an ordinary element and does not count as a second Choice.
+		name: "a Choice that is not a direct child is an ordinary element",
+		body: `<w:p><w:r><mc:AlternateContent><mc:Choice Requires="a">` +
+			`<w:t>A</w:t><w:r><mc:Choice Requires="b"><w:t>B</w:t></mc:Choice></w:r>` +
+			`</mc:Choice><mc:Fallback><w:t>F</w:t></mc:Fallback>` +
+			`</mc:AlternateContent></w:r></w:p>`,
+		want: "AB",
+	},
+	{
+		name: "Strict namespace text box is read once",
+		ns:   testWordStrictNS,
+		body: altTextBox,
+		want: "Before \nBox",
+	},
+	{
+		name: "the markup-compatibility namespace is matched by URI, not prefix",
+		mc:   "x",
+		body: strings.NewReplacer("<mc:", "<x:", "</mc:", "</x:").Replace(altTextBox),
+		want: "Before \nBox",
+	},
+}
+
+// altContentDocument returns the document.xml of an alternate content case.
+func altContentDocument(ns, mc, body string) string {
+	if ns == "" {
+		ns = testWordNS
+	}
+	decls := append([]xmlNS(nil), altNS...)
+	if mc != "" {
+		decls[0].prefix = mc
+	}
+	return docxBodyNS(ns, body, decls...)
+}
+
+func TestParseDOCXAlternateContent(t *testing.T) {
+	for _, tt := range docxAltContentTests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := makeDOCX(t, altContentDocument(tt.ns, tt.mc, tt.body))
+			pages, err := parseDOCX(data, 1000)
+			if err != nil {
+				t.Fatalf("parseDOCX() error = %v", err)
+			}
+			want := []Page{{Text: tt.want}}
+			if !reflect.DeepEqual(pages, want) {
+				t.Errorf("parseDOCX() = %q, want %q", pages, want)
+			}
+		})
+	}
+}
+
+func FuzzDOCXText(f *testing.F) {
+	for _, tt := range docxAltContentTests {
+		f.Add(altContentDocument(tt.ns, tt.mc, tt.body))
+	}
+	f.Fuzz(func(t *testing.T, doc string) {
+		const maxText = 1000
+		text, err := docxText(strings.NewReader(doc), maxText)
+		if err == nil && int64(len(text)) > maxText {
+			t.Errorf("docxText() returned %d bytes, want at most %d", len(text), maxText)
+		}
+	})
 }
 
 func TestRunDOCX(t *testing.T) {
