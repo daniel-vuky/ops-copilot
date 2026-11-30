@@ -1,8 +1,9 @@
 // Command ops-copilot is the single Ops Copilot binary. With no argument it
 // loads its configuration from the environment, opens the SQLite store in
-// DATA_DIR, requeues the jobs a previous run left running, and serves the
-// public HTTP port, with the embedded SPA for every UI path, beside the job
-// scheduler until SIGINT or SIGTERM; "ops-copilot version" prints its
+// DATA_DIR, requeues the jobs a previous run left running, sweeps the upload
+// folder of files no document uses, and serves the public HTTP port, with
+// the embedded SPA for every UI path, beside the job scheduler until SIGINT
+// or SIGTERM; "ops-copilot version" prints its
 // version; "ops-copilot extract <type> <max text bytes>" is the document
 // extraction child of ADR 0008 §5.
 package main
@@ -25,7 +26,12 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/auth/adapters/google"
 	"github.com/daniel-vuky/ops-copilot/internal/auth/adapters/httpapi"
 	authsqlite "github.com/daniel-vuky/ops-copilot/internal/auth/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
+	"github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/blobfs"
+	"github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/childproc"
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/extractor"
+	knowhttp "github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/httpapi"
+	knowsqlite "github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/clock"
@@ -77,9 +83,9 @@ func main() {
 // in for tests. It serves until ctx is done and returns the exit status: 0
 // after a clean shutdown or "version", 1 for a configuration error, a store
 // that fails to open (including a schema newer than this binary), a job
-// recovery failure, an HTTP handler setup failure, a listen error, a server
-// or shutdown error, a scheduler error or a store close error, 2 for a usage
-// error. "extract" is dispatched before the configuration is read: it
+// recovery failure, an upload folder that cannot be set up or swept, an
+// HTTP handler setup failure, a listen error, a server or shutdown error, a
+// scheduler error or a store close error, 2 for a usage error. "extract" is dispatched before the configuration is read: it
 // raises the process's oom_score_adj and returns extractor.Run's status for
 // the file on stdin. The server and the
 // scheduler run side by side; when either stops, the other is stopped too.
@@ -137,8 +143,13 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdin i
 	logger.LogAttrs(ctx, slog.LevelInfo, "store opened", slog.String("path", db.Path()))
 
 	sched := jobs.New(sqlite.NewJobStore(db), db, jobs.Options{Clock: clock.System{}, Logger: logger})
-	if err := sched.Recover(ctx); err != nil {
-		logger.LogAttrs(ctx, slog.LevelError, "job recovery failed", slog.Any("error", err))
+	docs, err := knowledgeDeps(ctx, cfg, db, sched, logger)
+	if err != nil {
+		var se *startError
+		if !errors.As(err, &se) {
+			se = &startError{msg: "start failed", err: err}
+		}
+		logger.LogAttrs(ctx, slog.LevelError, se.msg, slog.Any("error", se.err))
 		return exitError
 	}
 
@@ -164,7 +175,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdin i
 			Clock:        clock.System{},
 			Logger:       logger,
 		}),
-		UI: ui,
+		UI:        ui,
+		Knowledge: docs,
 	})
 	if err != nil {
 		logger.LogAttrs(ctx, slog.LevelError, "http handler setup failed", slog.Any("error", err))
@@ -207,6 +219,9 @@ type httpDeps struct {
 	Provider auth.IdentityProvider
 	// UI is the embedded SPA build; nil serves the placeholder page.
 	UI fs.FS
+	// Knowledge is the document library served under /api/documents; nil
+	// mounts no document route.
+	Knowledge *knowledge.Service
 }
 
 // newHTTPHandler returns the handler of the public port: the router with
@@ -232,9 +247,62 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 		Logger:          d.Logger,
 		Clock:           d.Clock,
 	})
+	if d.Knowledge != nil {
+		knowhttp.Register(signIn, d.Knowledge, d.Config.DisplayTZ)
+	}
 	router := httpserver.NewRouter(d.Logger, d.Ready, httpserver.SPAHandler(d.UI), signIn.API())
 	signIn.RegisterOAuth(router)
 	return router, nil
+}
+
+// startError is a start step that failed: msg is the message of its log
+// line.
+type startError struct {
+	msg string
+	err error
+}
+
+func (e *startError) Error() string { return e.msg + ": " + e.err.Error() }
+
+func (e *startError) Unwrap() error { return e.err }
+
+// knowledgeDeps builds the document library of ADR 0008 on db and sched
+// and prepares it for start, in this order: it registers the doc.extract
+// kind, requeues the jobs a previous run left running (sched.Recover, which
+// needs every kind registered first), then sweeps the upload folder (ADR
+// 0008 §1). Call it before the scheduler runs and before the HTTP listener
+// opens, since the sweep removes the temporary files of uploads in flight.
+// The text extraction runs in the "extract" child of this same binary. A
+// failure is a *startError naming the step.
+func knowledgeDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, sched *jobs.Scheduler,
+	logger *slog.Logger,
+) (*knowledge.Service, error) {
+	blobs, err := blobfs.New(cfg.DataDir)
+	if err != nil {
+		return nil, &startError{msg: "upload folder setup failed", err: err}
+	}
+	svc := knowledge.NewService(knowledge.ServiceDeps{
+		Repo:          knowsqlite.NewDocuments(db),
+		Blobs:         blobs,
+		Extractor:     childproc.New(childproc.Options{}),
+		Jobs:          sched,
+		Tx:            db,
+		Clock:         clock.System{},
+		MaxFileBytes:  cfg.DocumentMaxFileBytes,
+		MaxTotalBytes: cfg.DocumentMaxTotalBytes,
+		Logger:        logger,
+	})
+	if err := sched.Register(svc.ExtractKind()); err != nil {
+		return nil, &startError{msg: "job kind registration failed", err: err}
+	}
+	if err := sched.Recover(ctx); err != nil {
+		return nil, &startError{msg: "job recovery failed", err: err}
+	}
+	if err := svc.Sweep(ctx); err != nil {
+		return nil, &startError{msg: "upload sweep failed", err: err}
+	}
+	logger.LogAttrs(ctx, slog.LevelInfo, "uploads swept")
+	return svc, nil
 }
 
 // newGoogleClient returns the HTTP client of every request to Google: a

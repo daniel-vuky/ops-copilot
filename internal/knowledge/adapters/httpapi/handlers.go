@@ -1,0 +1,350 @@
+// Package httpapi is the HTTP adapter of the document library (ADR 0008):
+// GET and POST /api/documents, PUT /api/documents/{id}/file and DELETE
+// /api/documents/{id}. The routes are mounted behind the single /api guard
+// (ADR 0007 §6), which has already checked the session, the allowlist and
+// the CSRF token, and put the Principal in the request context.
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"mime/multipart"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/daniel-vuky/ops-copilot/internal/auth"
+	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/logging"
+)
+
+// Route patterns of this package.
+const (
+	listPattern    = "GET /api/documents"
+	uploadPattern  = "POST /api/documents"
+	replacePattern = "PUT /api/documents/{id}/file"
+	deletePattern  = "DELETE /api/documents/{id}"
+)
+
+// fileField is the form name of the one multipart part that holds the file.
+const fileField = "file"
+
+// bodySlack is what a request may carry beyond the file itself, for the
+// multipart framing: the body is bounded at the file limit plus 1 MiB.
+const bodySlack = 1 << 20
+
+// mb is the unit of DOCUMENT_MAX_FILE_MB and DOCUMENT_MAX_TOTAL_MB (ADR
+// 0008: 2^20 bytes).
+const mb = 1 << 20
+
+// APIMux is where the routes are mounted: the inner mux behind the /api
+// guard (the sign-in adapter's Handlers).
+type APIMux interface {
+	HandleAPI(pattern string, handler http.Handler)
+}
+
+// handlers serves the document routes over one knowledge.Service.
+type handlers struct {
+	svc       *knowledge.Service
+	displayTZ string
+}
+
+// Register mounts the document routes on h, behind its guard. displayTZ is
+// DISPLAY_TZ, returned by GET /api/documents so the UI shows dates in that
+// zone (ADR 0001 §2).
+func Register(h APIMux, svc *knowledge.Service, displayTZ string) {
+	hs := &handlers{svc: svc, displayTZ: displayTZ}
+	h.HandleAPI(listPattern, http.HandlerFunc(hs.list))
+	h.HandleAPI(uploadPattern, http.HandlerFunc(hs.upload))
+	h.HandleAPI(replacePattern, http.HandlerFunc(hs.replace))
+	h.HandleAPI(deletePattern, http.HandlerFunc(hs.remove))
+}
+
+// documentJSON is one document of the /api/documents answers. The web
+// client's DocumentJSON (web/src/api/types.ts) has the same fields.
+type documentJSON struct {
+	ID             int64  `json:"id"`
+	Name           string `json:"name"`
+	Type           string `json:"type"`
+	SizeBytes      int64  `json:"size_bytes"`
+	State          string `json:"state"`
+	FailureReason  string `json:"failure_reason,omitempty"`
+	UploadedAt     string `json:"uploaded_at"`
+	UploadedBy     string `json:"uploaded_by"`
+	UploadedByName string `json:"uploaded_by_name"`
+}
+
+// usageJSON is the library's size and its limits, in bytes.
+type usageJSON struct {
+	UsedBytes    int64 `json:"used_bytes"`
+	LimitBytes   int64 `json:"limit_bytes"`
+	MaxFileBytes int64 `json:"max_file_bytes"`
+}
+
+// listJSON is the answer of GET /api/documents.
+type listJSON struct {
+	Documents []documentJSON `json:"documents"`
+	Usage     usageJSON      `json:"usage"`
+	DisplayTZ string         `json:"display_tz"`
+}
+
+// toJSON returns the JSON form of d. The failure reason is sent only for a
+// failed document, and the upload time in UTC.
+func toJSON(d knowledge.Document) documentJSON {
+	j := documentJSON{
+		ID:             d.ID,
+		Name:           d.Name,
+		Type:           string(d.Type),
+		SizeBytes:      d.SizeBytes,
+		State:          string(d.State),
+		UploadedAt:     d.UploadedAt.UTC().Format(time.RFC3339),
+		UploadedBy:     d.UploadedBy,
+		UploadedByName: d.UploadedByName,
+	}
+	if d.State == knowledge.StateFailed {
+		j.FailureReason = d.FailureReason
+	}
+	return j
+}
+
+// list answers GET /api/documents with the live documents, newest first,
+// the library's usage and the display zone.
+func (hs *handlers) list(w http.ResponseWriter, r *http.Request) {
+	docs, usage, err := hs.svc.List(r.Context())
+	if err != nil {
+		hs.fail(w, r, "list", err)
+		return
+	}
+	out := listJSON{
+		// Never null, even with no document.
+		Documents: make([]documentJSON, 0, len(docs)),
+		Usage: usageJSON{
+			UsedBytes:    usage.UsedBytes,
+			LimitBytes:   usage.LimitBytes,
+			MaxFileBytes: usage.MaxFileBytes,
+		},
+		DisplayTZ: hs.displayTZ,
+	}
+	for _, d := range docs {
+		out.Documents = append(out.Documents, toJSON(d))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// upload answers POST /api/documents: 201 and the new document.
+func (hs *handlers) upload(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	hs.withFile(w, r, "upload", func(name string, body io.Reader) (knowledge.Document, error) {
+		return hs.svc.Upload(r.Context(), p, name, body, r.ContentLength)
+	}, http.StatusCreated)
+}
+
+// replace answers PUT /api/documents/{id}/file: 200 and the document, which
+// keeps its number (ADR 0008 §2).
+func (hs *handlers) replace(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	id, ok := docID(w, r)
+	if !ok {
+		return
+	}
+	hs.withFile(w, r, "replace", func(name string, body io.Reader) (knowledge.Document, error) {
+		return hs.svc.Replace(r.Context(), p, id, name, body, r.ContentLength)
+	}, http.StatusOK)
+}
+
+// remove answers DELETE /api/documents/{id}: 204.
+func (hs *handlers) remove(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	id, ok := docID(w, r)
+	if !ok {
+		return
+	}
+	if err := hs.svc.Delete(r.Context(), p, id); err != nil {
+		hs.fail(w, r, "delete", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// withFile reads the multipart body of an upload or a replacement, streams
+// its file part to save, and answers status and the document it returns.
+//
+// A declared length over the file limit plus 1 MiB is refused with 413
+// too_large before the body is read. The body is bounded at that length
+// (http.MaxBytesReader) and read as a stream, never parsed into memory or
+// temporary files. A request that is not multipart, has no "file" part, or
+// whose body is malformed or cut short is refused with 400 bad_request; one
+// that passes the bound is 413 too_large.
+func (hs *handlers) withFile(w http.ResponseWriter, r *http.Request, op string,
+	save func(name string, body io.Reader) (knowledge.Document, error), status int,
+) {
+	bound := hs.svc.MaxFileBytes() + bodySlack
+	if r.ContentLength > bound {
+		hs.fail(w, r, op, knowledge.ErrTooLarge)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, bound)
+
+	part, err := filePart(r)
+	if err != nil {
+		hs.fail(w, r, op, err)
+		return
+	}
+	body := &markedReader{r: part}
+	d, err := save(part.FileName(), body)
+	if err != nil && body.err != nil {
+		// A read of the part failed: the body broke the bound or the
+		// multipart framing, or the client went away. That, not the
+		// service's wrapped read error, is the answer.
+		err = bodyError(body.err)
+	}
+	if err != nil {
+		hs.fail(w, r, op, err)
+		return
+	}
+	writeJSON(w, status, toJSON(d))
+}
+
+// filePart returns the first part of r's multipart body whose form name is
+// "file", skipping any other part. It returns knowledge.ErrBadRequest when
+// the body is not multipart, is malformed or has no such part, and
+// knowledge.ErrTooLarge when it passes the bound.
+func filePart(r *http.Request) (*multipart.Part, error) {
+	mr, err := r.MultipartReader()
+	if err != nil {
+		return nil, knowledge.ErrBadRequest
+	}
+	for {
+		part, err := mr.NextPart()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, knowledge.ErrBadRequest
+			}
+			return nil, bodyError(err)
+		}
+		if part.FormName() == fileField {
+			return part, nil
+		}
+	}
+}
+
+// bodyError maps a failed read of the request body: past the bound is
+// knowledge.ErrTooLarge, anything else knowledge.ErrBadRequest.
+func bodyError(err error) error {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return knowledge.ErrTooLarge
+	}
+	return knowledge.ErrBadRequest
+}
+
+// markedReader records the first error of its reader other than io.EOF, so
+// the handler can tell a broken request body from a fault of the upload
+// folder, which the BlobStore reports the same way.
+type markedReader struct {
+	r   io.Reader
+	err error
+}
+
+func (m *markedReader) Read(p []byte) (int, error) {
+	n, err := m.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && m.err == nil {
+		m.err = err
+	}
+	return n, err
+}
+
+// principal returns the person the guard signed in, or answers 500 when
+// the route was mounted outside the guard.
+func principal(w http.ResponseWriter, r *http.Request) (auth.Principal, bool) {
+	p, ok := auth.PrincipalFrom(r.Context())
+	if !ok {
+		httpserver.WriteJSONError(w, http.StatusInternalServerError, "internal", "internal error")
+	}
+	return p, ok
+}
+
+// docID returns the {id} of the path, or answers 404 when it is not a
+// positive decimal number, as no document has such a number.
+func docID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	raw := r.PathValue("id")
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != raw {
+		httpserver.WriteJSONError(w, http.StatusNotFound, "not_found", "document not found")
+		return 0, false
+	}
+	return id, true
+}
+
+// fail answers err with the error envelope of ADR 0007 §6 and the codes of
+// ADR 0008. Any error it does not know is a fault: it is logged with the
+// request logger and answered 500 internal, with no detail, since its text
+// may name paths of the upload folder.
+func (hs *handlers) fail(w http.ResponseWriter, r *http.Request, op string, err error) {
+	var dup *knowledge.DuplicateError
+	switch {
+	case errors.As(err, &dup):
+		httpserver.WriteJSONError(w, http.StatusConflict, "duplicate",
+			fmt.Sprintf("already in the library as doc %d", dup.DocID))
+	case errors.Is(err, knowledge.ErrBadRequest):
+		httpserver.WriteJSONError(w, http.StatusBadRequest, "bad_request",
+			"send one file, in a multipart part named file, with a valid name")
+	case errors.Is(err, knowledge.ErrUnsupportedType):
+		httpserver.WriteJSONError(w, http.StatusUnsupportedMediaType, "unsupported_type",
+			"only Markdown, PDF, DOCX and draw.io files can be added")
+	case errors.Is(err, knowledge.ErrTooLarge):
+		httpserver.WriteJSONError(w, http.StatusRequestEntityTooLarge, "too_large",
+			"larger than the "+formatMB(hs.svc.MaxFileBytes())+" MB limit for one file")
+	case errors.Is(err, knowledge.ErrQuotaExceeded):
+		httpserver.WriteJSONError(w, http.StatusRequestEntityTooLarge, "quota_exceeded",
+			"would take the library over its size limit")
+	case errors.Is(err, knowledge.ErrNotFound):
+		httpserver.WriteJSONError(w, http.StatusNotFound, "not_found", "document not found")
+	default:
+		ctx := r.Context()
+		logging.FromContext(ctx).LogAttrs(ctx, faultLevel(ctx), "document request failed",
+			slog.String("op", op), slog.String("error", err.Error()))
+		httpserver.WriteJSONError(w, http.StatusInternalServerError, "internal", "internal error")
+	}
+}
+
+// faultLevel is the level of a fault met while serving a request with ctx:
+// error, or debug once ctx has ended, since a client that went away is not
+// a fault of the server.
+func faultLevel(ctx context.Context) slog.Level {
+	if ctx.Err() != nil {
+		return slog.LevelDebug
+	}
+	return slog.LevelError
+}
+
+// formatMB returns b in MB (2^20 bytes), without trailing zeros.
+func formatMB(b int64) string {
+	return strconv.FormatFloat(float64(b)/mb, 'f', -1, 64)
+}
+
+// writeJSON writes v as JSON with status.
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		httpserver.WriteJSONError(w, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
