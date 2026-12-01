@@ -127,3 +127,67 @@ func TestErrNotAllowedText(t *testing.T) {
 		t.Errorf("ErrNotAllowed = %q, want %q", got, "auth: not allowed")
 	}
 }
+
+func TestAllowlistReceivesMail(t *testing.T) {
+	t.Parallel()
+
+	al := auth.NewAllowlist(
+		[]string{"owner@example.test"},
+		[]string{"example.com"},
+		[]string{"owner@example.test", "adminonly@example.net"},
+	)
+
+	tests := []struct {
+		name, email string
+		want        bool
+	}{
+		{"listed email", "owner@example.test", true},
+		{"listed email, upper case", "Owner@EXAMPLE.test", true},
+		{"email of a listed domain", "alice@example.com", true},
+		{"email of a listed domain, upper case", "Alice@Example.COM", true},
+		{"other email at a listed email's domain", "other@example.test", false},
+		{"other domain", "alice@example.org", false},
+		{"subdomain of a listed domain", "alice@sub.example.com", false},
+		{"look-alike suffix", "mallory@evilexample.com", false},
+		{"in ADMIN_EMAILS only", "adminonly@example.net", false},
+		{"empty", "", false},
+		{"no at", "example.com", false},
+		{"two ats", "alice@x@example.com", false},
+		{"display name", "Alice <alice@example.com>", false},
+		{"surrounding space", " alice@example.com", false},
+		{"Kelvin sign", "Kelvin@example.com", false},
+		{"non-ASCII domain", "alice@example.Kom", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := al.ReceivesMail(tt.email); got != tt.want {
+				t.Errorf("ReceivesMail(%q) = %v, want %v", tt.email, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestReceivesMailIsNotTheCredentialCheck(t *testing.T) {
+	t.Parallel()
+
+	// A domain email receives mail without any hd, but the credential check
+	// still needs the matching hd (ADR 0007 §1, ADR 0012 §3).
+	al := auth.NewAllowlist(nil, []string{"example.com"}, nil)
+	if !al.ReceivesMail("alice@example.com") {
+		t.Error("ReceivesMail(alice@example.com) = false, want true")
+	}
+	if _, err := al.Check("alice@example.com", ""); !errors.Is(err, auth.ErrNotAllowed) {
+		t.Errorf("Check(alice@example.com, \"\") = %v, want ErrNotAllowed", err)
+	}
+}
+
+func TestAllowlistZeroValueReceivesNoMail(t *testing.T) {
+	t.Parallel()
+
+	var al auth.Allowlist
+	if al.ReceivesMail("owner@example.com") {
+		t.Error("zero Allowlist ReceivesMail = true, want false")
+	}
+}
