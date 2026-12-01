@@ -4,7 +4,7 @@ Date: 2026-11-30
 
 ## Status
 
-Accepted
+Amended by [0010](0010-set-conventions-for-document-search.md)
 
 Amends [0001](0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) §3, §4 and §9, and [0007](0007-set-conventions-for-web-sign-in-and-sessions.md) §6 (five error codes: `400 bad_request`, `409 duplicate`, `413 too_large`, `413 quota_exceeded` and `415 unsupported_type`). Applies [0006](0006-set-conventions-for-the-job-scheduler.md) §3 and §4.
 
