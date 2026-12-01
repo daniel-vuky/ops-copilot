@@ -1,0 +1,26 @@
+{{/*
+  The frame of the consent and error pages (ADR 0011 §8, design/ui/Consent.dc.html).
+  Under the CSP of ADR 0002 §6: one stylesheet from this origin, no inline
+  style or script, no remote font or image. Each page defines "title" and "content".
+*/}}{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{{template "title" .}} · Ops Copilot</title>
+<link rel="stylesheet" href="/oauth/assets/consent.css">
+</head>
+<body>
+<div class="oc-root oc-page">
+<main class="glass glass-strong oc-card">
+<div class="oc-brand">
+<span class="oc-brand-mark" aria-hidden="true"><span class="oc-brand-sq oc-brand-sq-blue"></span><span class="oc-brand-sq oc-brand-sq-green"></span></span>
+<span class="strong">Ops Copilot</span>
+</div>
+{{template "content" .}}
+</main>
+</div>
+</body>
+</html>
+{{end}}

@@ -1,0 +1,57 @@
+{{/*
+  The consent page (ADR 0002 §10, ADR 0011 §7–8, UC-05 #20), data consentView.
+  Allow and Deny post to /oauth/consent; Sign out posts to /oauth/signout.
+*/}}{{define "title"}}Allow access{{end}}
+{{define "content"}}
+<div>
+<h1 class="h1">Allow an app to read Ops Copilot documents?</h1>
+<form method="post" action="/oauth/signout" class="row oc-who">
+<input type="hidden" name="request" value="{{.RequestID}}">
+<input type="hidden" name="token" value="{{.SignOutToken}}">
+<span class="muted">Signed in as <span class="strong oc-ink oc-wrap">{{.Email}}</span>.</span>
+<button class="linkbtn link oc-linkbtn-tight" type="submit">Not you? Sign out</button>
+</form>
+</div>
+
+<div class="glass-sunk oc-app">
+<div class="between">
+<span class="small muted">The app calls itself</span>
+<span class="tag">Name supplied by the app · not verified</span>
+</div>
+{{if .ClientName}}
+<p class="oc-client oc-wrap">{{.ClientName}}</p>
+{{else}}
+<p class="oc-client muted">The app gave no name</p>
+{{end}}
+<div>
+<span class="small muted">It will return you to</span>
+<p class="mono oc-host oc-wrap">{{.RedirectHost}}{{if .Loopback}} (this computer){{end}}</p>
+<p class="small muted oc-note">Only allow if you started this from that app just now.</p>
+</div>
+</div>
+
+<div class="oc-scope">
+<p class="overline oc-flush">It will be able to</p>
+<ul class="oc-list">
+<li class="oc-item"><svg class="oc-ico oc-ico-ok" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 6 9 17l-5-5"></path></svg>
+<span>Search and read the shared document library (uploaded by everyone on the team)</span></li>
+</ul>
+<p class="overline oc-flush oc-gap">It will not be able to</p>
+<ul class="oc-list">
+<li class="oc-item"><svg class="oc-ico oc-ico-bad" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"></path></svg>
+<span>Read code, New Relic data, investigations or settings</span></li>
+<li class="oc-item"><svg class="oc-ico oc-ico-bad" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"></path></svg>
+<span>Upload, change or delete anything</span></li>
+</ul>
+</div>
+
+<p class="small muted oc-flush">Access lasts up to <span class="mono">30</span> days. You can revoke it any time in Settings.</p>
+
+<p class="small muted oc-flush">Deny sends you back to the app with nothing shared.</p>
+<form method="post" action="/oauth/consent" class="row oc-actions">
+<input type="hidden" name="request" value="{{.RequestID}}">
+<input type="hidden" name="token" value="{{.ConsentToken}}">
+<button class="btn" type="submit" name="decision" value="deny">Deny</button>
+<button class="btn btn-primary" type="submit" name="decision" value="allow">Allow</button>
+</form>
+{{end}}

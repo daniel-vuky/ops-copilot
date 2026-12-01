@@ -128,6 +128,16 @@ func lineIndex(lines []map[string]any, msg string) int {
 // output.
 func serveUntilHealthy(t *testing.T, env func(string) string) (code int, stdout, stderr *bytes.Buffer) {
 	t.Helper()
+	return serveUntilHealthyThen(t, env, nil)
+}
+
+// serveUntilHealthyThen is serveUntilHealthy that calls whileUp, when not
+// nil, with the client after /healthz answered 200 and before it cancels
+// the program.
+func serveUntilHealthyThen(t *testing.T, env func(string) string, whileUp func(*http.Client)) (
+	code int, stdout, stderr *bytes.Buffer,
+) {
+	t.Helper()
 	addr := env("LISTEN_ADDR")
 	stdout, stderr = &bytes.Buffer{}, &bytes.Buffer{}
 
@@ -170,6 +180,9 @@ func serveUntilHealthy(t *testing.T, env func(string) string) (code int, stdout,
 		time.Sleep(10 * time.Millisecond)
 	}
 
+	if whileUp != nil {
+		whileUp(client)
+	}
 	cancel()
 	select {
 	case code = <-done:

@@ -160,6 +160,14 @@ func startE2E(t *testing.T, cfg config.Config, db *sqlite.DB, idp auth.IdentityP
 func startE2EWith(t *testing.T, d httpDeps) (*browser, *lockedBuffer) {
 	t.Helper()
 	logs := &lockedBuffer{}
+	return startE2ELogged(t, d, logs), logs
+}
+
+// startE2ELogged is startE2EWith logging into logs, so that a service the
+// test builds itself, such as the OAuth server, can log into the same
+// buffer.
+func startE2ELogged(t *testing.T, d httpDeps, logs *lockedBuffer) *browser {
+	t.Helper()
 	ready := &httpserver.Readiness{}
 	ready.SetReady(true)
 	d.Clock = clock.System{}
@@ -174,7 +182,7 @@ func startE2EWith(t *testing.T, d httpDeps) (*browser, *lockedBuffer) {
 	t.Cleanup(srv.Close)
 	client := srv.Client()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &browser{t: t, srv: srv, client: client, cookies: map[string]string{}}, logs
+	return &browser{t: t, srv: srv, client: client, cookies: map[string]string{}}
 }
 
 // do sends method target with the browser's cookies and the given headers,
