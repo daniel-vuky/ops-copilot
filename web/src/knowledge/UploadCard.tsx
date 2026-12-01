@@ -91,8 +91,8 @@ export function UploadCard({ usage, onFiles, children }: UploadCardProps) {
           <input type="file" multiple accept={accept} className="sr" onChange={onChange} />
         </label>
         <p className="small muted oc-kn-note">
-          Text is extracted on the server. A scanned PDF has no text to extract and is marked “No
-          text”. The library is shared by everyone on the team.
+          Text is extracted on the server and indexed for keyword search. A scanned PDF has no text
+          to extract and is marked “No text”. The library is shared by everyone on the team.
         </p>
         {children}
       </div>

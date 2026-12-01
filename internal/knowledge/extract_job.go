@@ -12,8 +12,9 @@ import (
 )
 
 // extractTimeout is the limit of one doc.extract attempt: it covers the
-// child's 60 s and the write that follows (ADR 0008 §8).
-const extractTimeout = 2 * time.Minute
+// child's 60 s, the write of the pages and the indexing that follows (ADR
+// 0010 §5).
+const extractTimeout = 5 * time.Minute
 
 // MaxPages is the most pages a file may have (ADR 0008 §4). The extraction
 // child, the parent's check of its output and the job all use it.
@@ -23,9 +24,9 @@ const MaxPages = 5000
 // would take the library's text over DOCUMENT_MAX_TOTAL_MB (ADR 0008 §4).
 var errLibraryTextFull = errors.New("knowledge: library text full")
 
-// ExtractKind returns the doc.extract job kind (ADR 0008 §8): one job at a
-// time, 2 minutes per attempt and the default attempts of ADR 0006 §4.
-// Register it on the scheduler before Recover.
+// ExtractKind returns the doc.extract job kind (ADR 0008 §8, ADR 0010 §5):
+// one job at a time, 5 minutes per attempt and the default attempts of ADR
+// 0006 §4. Register it on the scheduler before Recover.
 func (s *Service) ExtractKind() jobs.Kind {
 	return jobs.Kind{
 		Name:        KindExtract,
@@ -50,8 +51,10 @@ func decodeExtractPayload(raw []byte) (extractPayload, error) {
 
 // extract is the doc.extract handler. Delivery is at least once (ADR 0006
 // §1), so it continues from the document's state: it does nothing unless
-// job is the document's current job and the document is live, holds the
-// payload's hash and is still extracting (ADR 0008 §8).
+// job is the document's current job and the document is live and holds
+// the payload's hash (ADR 0008 §8). An extracting document is extracted,
+// its pages recorded, and then indexed from those pages; an extracted one
+// is indexed from its stored pages (ADR 0010 §5). Any other state is final.
 //
 // The row is read and the file extracted outside any Write, and the one
 // lock is never taken: a replace or delete meanwhile changes the row, and
@@ -77,7 +80,18 @@ func (s *Service) extract(ctx context.Context, job jobs.Job) error {
 	if err != nil {
 		return fmt.Errorf("knowledge: extract doc %d: %w", p.DocumentID, err)
 	}
-	if d.DeletedAt != nil || d.JobID != job.ID || d.Hash != p.Hash || d.State != StateExtracting {
+	if d.DeletedAt != nil || d.JobID != job.ID || d.Hash != p.Hash {
+		return nil
+	}
+	switch d.State {
+	case StateExtracting:
+	case StateExtracted:
+		pages, err := s.repo.Pages(ctx, d.Hash)
+		if err != nil {
+			return fmt.Errorf("knowledge: index doc %d: read pages: %w", d.ID, err)
+		}
+		return s.index(ctx, d, job.ID, pages)
+	default:
 		return nil
 	}
 
@@ -109,9 +123,9 @@ func (s *Service) extract(ctx context.Context, job jobs.Job) error {
 	if len(kept) == 0 {
 		state = StateNoText
 	}
-	full := false
+	full, marked := false, false
 	err = s.tx.Write(ctx, func(ctx context.Context) error {
-		full = false
+		full, marked = false, false
 		// A file with no text adds nothing, so it is never "library
 		// text full".
 		if textBytes > 0 {
@@ -124,7 +138,8 @@ func (s *Service) extract(ctx context.Context, job jobs.Job) error {
 				return err
 			}
 		}
-		_, err := s.repo.MarkExtracted(ctx, d.ID, job.ID, d.Hash, kept, state, textBytes)
+		var err error
+		marked, err = s.repo.MarkExtracted(ctx, d.ID, job.ID, d.Hash, kept, state, textBytes)
 		return err
 	})
 	if err != nil {
@@ -133,7 +148,11 @@ func (s *Service) extract(ctx context.Context, job jobs.Job) error {
 	if full {
 		return jobs.Permanent(fmt.Errorf("knowledge: extract doc %d: %w", d.ID, errLibraryTextFull))
 	}
-	return nil
+	if !marked || state != StateExtracted {
+		return nil // the row moved on, or the file has no text to index
+	}
+	// The pages just recorded are indexed from memory, not read back.
+	return s.index(ctx, d, job.ID, kept)
 }
 
 // extractFile opens d's file and extracts its pages, with the text limit

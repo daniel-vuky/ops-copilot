@@ -124,8 +124,8 @@ func defaultCommand(typ knowledge.Type, maxText int64) (string, []string) {
 //   - knowledge.ErrTextTooLarge or ErrTooManyPages when the decoded output
 //     passes a limit;
 //   - knowledge.ErrBadOutput for any other exit status, a signal the
-//     Runner did not send, stdout over four times maxText, or output that
-//     is not one strict JSON object;
+//     Runner did not send, stdout over four times maxText, output that
+//     is not one strict JSON object, or headings that break ADR 0010 §1;
 //   - a transient error when the child cannot start or r cannot be read.
 //
 // The child runs in its own process group. A limit kill is reported only
@@ -319,8 +319,17 @@ func refusal(stderr []byte) error {
 
 // childPage is one page of the child's output.
 type childPage struct {
-	Title string `json:"title"`
-	Text  string `json:"text"`
+	Title    string         `json:"title"`
+	Text     string         `json:"text"`
+	Headings []childHeading `json:"headings"`
+}
+
+// childHeading is one heading of a page of the child's output (ADR 0010
+// §1).
+type childHeading struct {
+	Offset int    `json:"offset"`
+	Level  int    `json:"level"`
+	Title  string `json:"title"`
 }
 
 // childOutput is the one JSON object the child writes on success.
@@ -331,7 +340,9 @@ type childOutput struct {
 // decode checks raw stdout of a child that exited 0 and returns its pages.
 // raw must be valid UTF-8 without NUL, hold exactly one JSON object with
 // only a "pages" array, and stay within knowledge.MaxPages and maxText once
-// decoded.
+// decoded. Each page's headings must pass checkHeadings, with at most
+// knowledge.MaxHeadings in all; heading titles do not count in maxText
+// (ADR 0010 §1).
 func decode(raw []byte, maxText int64) ([]knowledge.Page, error) {
 	if !utf8.Valid(raw) {
 		return nil, fmt.Errorf("childproc: output is not valid UTF-8: %w", knowledge.ErrBadOutput)
@@ -357,6 +368,7 @@ func decode(raw []byte, maxText int64) ([]knowledge.Page, error) {
 	}
 	pages := make([]knowledge.Page, 0, len(in))
 	var size int64
+	var headings int
 	for i, p := range in {
 		// JSON can carry a NUL escaped.
 		if strings.Contains(p.Title, "\x00") || strings.Contains(p.Text, "\x00") {
@@ -366,9 +378,47 @@ func decode(raw []byte, maxText int64) ([]knowledge.Page, error) {
 		if size > maxText {
 			return nil, fmt.Errorf("childproc: text over %d bytes: %w", maxText, knowledge.ErrTextTooLarge)
 		}
-		pages = append(pages, knowledge.Page{Number: i + 1, Title: p.Title, Text: p.Text})
+		headings += len(p.Headings)
+		if headings > knowledge.MaxHeadings {
+			return nil, fmt.Errorf("childproc: over %d headings: %w", knowledge.MaxHeadings, knowledge.ErrBadOutput)
+		}
+		hs, err := checkHeadings(p.Text, p.Headings)
+		if err != nil {
+			return nil, fmt.Errorf("childproc: page %d: %w", i+1, err)
+		}
+		pages = append(pages, knowledge.Page{Number: i + 1, Title: p.Title, Text: p.Text, Headings: hs})
 	}
 	return pages, nil
+}
+
+// checkHeadings checks the headings of a page whose text is text and
+// returns them, nil when there are none (ADR 0010 §1): offsets strictly
+// increase and each is between 0 and len(text), on a UTF-8 boundary; each
+// level is 1 to 6; each title is non-empty, at most
+// knowledge.MaxHeadingTitle bytes, valid UTF-8 and without NUL. Any other
+// heading is knowledge.ErrBadOutput. text is valid UTF-8, as every string
+// decoded from JSON is.
+func checkHeadings(text string, in []childHeading) ([]knowledge.Heading, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make([]knowledge.Heading, 0, len(in))
+	prev := -1
+	for i, h := range in {
+		switch {
+		case h.Offset <= prev, h.Offset > len(text),
+			h.Offset < len(text) && !utf8.RuneStart(text[h.Offset]):
+			return nil, fmt.Errorf("heading %d: bad offset: %w", i+1, knowledge.ErrBadOutput)
+		case h.Level < 1 || h.Level > knowledge.MaxHeadingLevel:
+			return nil, fmt.Errorf("heading %d: level %d: %w", i+1, h.Level, knowledge.ErrBadOutput)
+		case h.Title == "", len(h.Title) > knowledge.MaxHeadingTitle,
+			!utf8.ValidString(h.Title), strings.Contains(h.Title, "\x00"):
+			return nil, fmt.Errorf("heading %d: bad title: %w", i+1, knowledge.ErrBadOutput)
+		}
+		prev = h.Offset
+		out = append(out, knowledge.Heading{Offset: h.Offset, Level: h.Level, Title: h.Title})
+	}
+	return out, nil
 }
 
 // inputReader hides the caller's reader from exec, so that exec always

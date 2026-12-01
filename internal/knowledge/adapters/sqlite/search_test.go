@@ -1,0 +1,529 @@
+package sqlite
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
+	platformsqlite "github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
+)
+
+// textChunk returns chunk seq of page with its text folded as the indexer
+// folds it (ADR 0010 §3), in section 0 titled title.
+func textChunk(seq, page int, title, text string) knowledge.Chunk {
+	start := seq * 10
+	return knowledge.Chunk{
+		Seq: seq, Page: page, Start: start, End: start + len(text),
+		SectionTitle: title, FoldedTitle: knowledge.Fold(title),
+		Body: knowledge.FoldChunk(text),
+	}
+}
+
+// searchDoc stores a live document of hash h named name, with pages and
+// chunks, and leaves it in state, StateExtracted or StateIndexed. It returns
+// the document's id.
+func searchDoc(t *testing.T, db *platformsqlite.DB, r *Documents, h, name string, typ knowledge.Type,
+	pages []knowledge.Page, chunks []knowledge.Chunk, state knowledge.State,
+) int64 {
+	t.Helper()
+	d := newDoc(h, docNow)
+	d.Name, d.Type = name, typ
+	id := mustInsert(t, db, r, d)
+	mustSetJob(t, db, r, id, 7)
+	var textBytes int64
+	for _, p := range pages {
+		textBytes += int64(len(p.Text) + len(p.Title))
+	}
+	if ok, err := markExtracted(t, db, r, id, 7, h, pages, knowledge.StateExtracted, textBytes); err != nil || !ok {
+		t.Fatalf("MarkExtracted = %v, %v", ok, err)
+	}
+	for start := 0; start < len(chunks); start += knowledge.ChunkBatch {
+		if err := insertChunks(t, db, r, h, chunks[start:min(start+knowledge.ChunkBatch, len(chunks))]); err != nil {
+			t.Fatalf("InsertChunks: %v", err)
+		}
+	}
+	if state == knowledge.StateIndexed {
+		if ok, err := markIndexed(t, db, r, id, 7, h, int64(len(chunks))); err != nil || !ok {
+			t.Fatalf("MarkIndexed = %v, %v", ok, err)
+		}
+	}
+	return id
+}
+
+// indexedDoc stores a live indexed markdown document of hash h named name
+// with chunks and one page, and returns its id.
+func indexedDoc(t *testing.T, db *platformsqlite.DB, r *Documents, h, name string, chunks ...knowledge.Chunk) int64 {
+	t.Helper()
+	return searchDoc(t, db, r, h, name, knowledge.TypeMarkdown, []knowledge.Page{{Number: 1, Text: "text"}},
+		chunks, knowledge.StateIndexed)
+}
+
+// search runs Search for the member input q with limit.
+func search(t *testing.T, r *Documents, q string, limit int) []knowledge.Hit {
+	t.Helper()
+	hits, err := r.Search(t.Context(), knowledge.MatchExpr(knowledge.QueryPhrases(q)), limit)
+	if err != nil {
+		t.Fatalf("Search(%q): %v", q, err)
+	}
+	return hits
+}
+
+// hitDocs returns the document ids of hits, in order.
+func hitDocs(hits []knowledge.Hit) []int64 {
+	out := make([]int64, len(hits))
+	for i, h := range hits {
+		out[i] = h.DocumentID
+	}
+	return out
+}
+
+func TestSearchRanksAndSnippets(t *testing.T) {
+	t.Parallel()
+	db, r := openDocs(t)
+	most := textChunk(1, 1, "Ingress", "gateway gateway timeout")
+	most.Page, most.Start, most.End = 3, 120, 143
+	a := indexedDoc(t, db, r, hashOf(1), "a.md", most)
+	b := indexedDoc(t, db, r, hashOf(2), "b.md",
+		textChunk(1, 1, "", "the gateway was slow today and many other words were written here"))
+	indexedDoc(t, db, r, hashOf(3), "c.md",
+		textChunk(1, 1, "", "database backup runs nightly"),
+		textChunk(2, 1, "", "the scheduler queues jobs"),
+		textChunk(3, 1, "", "alerts go to the chat room"),
+		textChunk(4, 1, "", "retention removes old rows"))
+
+	hits := search(t, r, "Gateway", 20)
+	if got := hitDocs(hits); !slices.Equal(got, []int64{a, b}) {
+		t.Fatalf("hits = %v, want %v", got, []int64{a, b})
+	}
+	first := hits[0]
+	if first.Name != "a.md" || first.Type != knowledge.TypeMarkdown || first.Page != 3 || first.Section != "Ingress" ||
+		first.Start != 120 || first.End != 143 {
+		t.Errorf("first hit = %+v", first)
+	}
+	if hits[1].Section != "" {
+		t.Errorf("section of a chunk without one = %q, want empty", hits[1].Section)
+	}
+	if !(first.Score > hits[1].Score && hits[1].Score > 0) {
+		t.Errorf("scores = %v, %v; want positive and the first higher", first.Score, hits[1].Score)
+	}
+	wantSnippet := []knowledge.Segment{
+		{Text: "gateway", Mark: true}, {Text: " "}, {Text: "gateway", Mark: true}, {Text: " timeout"},
+	}
+	if !slices.Equal(first.Snippet, wantSnippet) {
+		t.Errorf("snippet = %+v, want %+v", first.Snippet, wantSnippet)
+	}
+	if !slices.Contains(hits[1].Snippet, knowledge.Segment{Text: "gateway", Mark: true}) {
+		t.Errorf("snippet = %+v, want gateway marked", hits[1].Snippet)
+	}
+
+	// The score is exactly the negated bm25().
+	var bm25 float64
+	err := db.Reader().QueryRowContext(t.Context(), `SELECT bm25(document_chunks_fts) FROM document_chunks_fts
+		WHERE document_chunks_fts MATCH '"gateway"' AND rowid = ?`, chunkIDs(t, db, hashOf(1))[0]).Scan(&bm25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Score != -bm25 {
+		t.Errorf("score = %v, want -bm25() = %v", first.Score, -bm25)
+	}
+}
+
+func TestSearchLimit(t *testing.T) {
+	t.Parallel()
+	db, r := openDocs(t)
+	chunks := make([]knowledge.Chunk, 25)
+	for i := range chunks {
+		chunks[i] = textChunk(i+1, 1, "", fmt.Sprintf("gateway number %d", i))
+	}
+	indexedDoc(t, db, r, hashOf(1), "a.md", chunks...)
+	if hits := search(t, r, "gateway", 20); len(hits) != 20 {
+		t.Errorf("Search with limit 20 = %d hits, want 20", len(hits))
+	}
+	if hits := search(t, r, "gateway", 5); len(hits) != 5 {
+		t.Errorf("Search with limit 5 = %d hits, want 5", len(hits))
+	}
+	// A limit above MaxHits, or below 1, is read as MaxHits (ADR 0010 §4).
+	for _, limit := range []int{30, 0, -1} {
+		if hits := search(t, r, "gateway", limit); len(hits) != knowledge.MaxHits {
+			t.Errorf("Search with limit %d = %d hits, want %d", limit, len(hits), knowledge.MaxHits)
+		}
+	}
+	if hits := search(t, r, "nothing", 20); hits == nil || len(hits) != 0 {
+		t.Errorf("Search without a match = %#v, want an empty slice", hits)
+	}
+}
+
+// TestKangxiTextUnchanged checks #70 AC 3: the stored page keeps the Kangxi
+// radical while the chunk holds its unified form (ADR 0010 §3).
+func TestKangxiTextUnchanged(t *testing.T) {
+	t.Parallel()
+	db, r := openDocs(t)
+	const text = "⽂ here"
+	searchDoc(t, db, r, hashOf(1), "a.pdf", knowledge.TypePDF, []knowledge.Page{{Number: 1, Text: text}},
+		[]knowledge.Chunk{textChunk(1, 1, "", text)}, knowledge.StateIndexed)
+
+	parts, next, err := r.ReadText(t.Context(), hashOf(1), knowledge.TextCursor{}, 1024)
+	if err != nil || next != nil || len(parts) != 1 || parts[0].Text != text {
+		t.Fatalf("ReadText = %+v, %v, %v; want the page unchanged", parts, next, err)
+	}
+	var body string
+	if err := db.Reader().QueryRowContext(t.Context(), "SELECT body FROM document_chunks").Scan(&body); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(body, "文") || strings.Contains(body, "⽂") {
+		t.Errorf("chunk body = %q, want 文 and no U+2F42", body)
+	}
+	if hits := search(t, r, "文", 20); len(hits) != 1 {
+		t.Errorf("Search 文 = %d hits, want 1", len(hits))
+	}
+}
+
+func TestSearchVietnameseDiacritics(t *testing.T) {
+	t.Parallel()
+	db, r := openDocs(t)
+	id := indexedDoc(t, db, r, hashOf(1), "a.md", textChunk(1, 1, "", "một đường"))
+	for _, q := range []string{"mot", "một", "duong", "đường", "Một Đường", "MOT DUONG"} {
+		if got := hitDocs(search(t, r, q, 20)); !slices.Equal(got, []int64{id}) {
+			t.Errorf("Search(%q) = %v, want %v", q, got, []int64{id})
+		}
+	}
+}
+
+func TestSearchKangxi(t *testing.T) {
+	t.Parallel()
+	db, r := openDocs(t)
+	radical := indexedDoc(t, db, r, hashOf(1), "a.pdf", textChunk(1, 1, "", "⽂字"))
+	run := indexedDoc(t, db, r, hashOf(2), "b.md", textChunk(1, 1, "", "中文文档"))
+	if got := hitDocs(search(t, r, "文", 20)); !slices.Equal(slices.Sorted(slices.Values(got)), []int64{radical, run}) {
+		t.Errorf("Search 文 = %v, want %v and %v", got, radical, run)
+	}
+	if got := hitDocs(search(t, r, "文档", 20)); !slices.Equal(got, []int64{run}) {
+		t.Errorf("Search 文档 = %v, want %v", got, []int64{run})
+	}
+	if got := hitDocs(search(t, r, "文字", 20)); !slices.Equal(got, []int64{radical}) {
+		t.Errorf("Search 文字 = %v, want %v", got, []int64{radical})
+	}
+}
+
+func TestSearchSmallCaps(t *testing.T) {
+	t.Parallel()
+	db, r := openDocs(t)
+	id := indexedDoc(t, db, r, hashOf(1), "a.pdf", textChunk(1, 1, "", " limits"))
+	for _, q := range []string{"api", "API"} {
+		if got := hitDocs(search(t, r, q, 20)); !slices.Equal(got, []int64{id}) {
+			t.Errorf("Search(%q) = %v, want %v", q, got, []int64{id})
+		}
+	}
+}
+
+// TestSearchOnlyIndexedLive checks that hits come only from live indexed
+// documents, and that the filter applies before the limit (ADR 0010 §4).
+func TestSearchOnlyIndexedLive(t *testing.T) {
+	t.Parallel()
+	db, r := openDocs(t)
+	better := make([]knowledge.Chunk, 25)
+	for i := range better {
+		better[i] = textChunk(i+1, 1, "", "gateway gateway gateway")
+	}
+	searchDoc(t, db, r, hashOf(1), "extracted.md", knowledge.TypeMarkdown, []knowledge.Page{{Number: 1, Text: "x"}},
+		better, knowledge.StateExtracted)
+	deleted := indexedDoc(t, db, r, hashOf(2), "deleted.md", textChunk(1, 1, "", "gateway gateway"))
+	mustDelete(t, db, r, deleted)
+	live := indexedDoc(t, db, r, hashOf(3), "live.md",
+		textChunk(1, 1, "", "the gateway of the live document among many more words"))
+
+	if got := hitDocs(search(t, r, "gateway", 20)); !slices.Equal(got, []int64{live}) {
+		t.Errorf("hits = %v, want only %v", got, []int64{live})
+	}
+
+	// A deleted and a live document may share a hash; its chunks are hits
+	// of the live one, once.
+	deletedShared := indexedDoc(t, db, r, hashOf(4), "old.md", textChunk(1, 1, "", "router"))
+	mustDelete(t, db, r, deletedShared)
+	searchDoc(t, db, r, hashOf(4), "new.md", knowledge.TypeMarkdown, []knowledge.Page{{Number: 1, Text: "x"}},
+		nil, knowledge.StateIndexed)
+	hits := search(t, r, "router", 20)
+	if len(hits) != 1 || hits[0].Name != "new.md" {
+		t.Errorf("hits on a shared hash = %+v, want one of new.md", hits)
+	}
+}
+
+// searchHostile are the hostile inputs of the query tests (fold_test.go):
+// each is safe through QueryPhrases and MatchExpr.
+var searchHostile = []string{
+	`a"b`, `NEAR(a b)`, `col:x`, `x*`, `^x`, "＂x＂", "a\x00b", "\"\xff\"", "\"ʹx\"", `"" OR "`,
+	`a AND b NOT c`, "\"＂\"", "a\u0002b\u0003c", "", " ", `"`, `*`, `NEAR`, `OR`, `-x`, `+x`, `(`, `)`, `{a b}:x`,
+}
+
+func TestSearchHostileInput(t *testing.T) {
+	t.Parallel()
+	db, r := openDocs(t)
+	indexedDoc(t, db, r, hashOf(1), "a.md", textChunk(1, 1, "Col", "a b c x NEAR OR AND NOT gateway"))
+	for _, in := range searchHostile {
+		match := knowledge.MatchExpr(knowledge.QueryPhrases(in))
+		if _, err := r.Search(t.Context(), match, 20); err != nil {
+			t.Errorf("Search(%q) from %q: %v", match, in, err)
+		}
+	}
+
+	// U+19B0 is a letter to Go but not to unicode61, so its phrase holds no
+	// token. Alone it finds nothing; beside another phrase it is ignored.
+	const tokenless = "ᦰ"
+	if got := knowledge.QueryPhrases(tokenless); len(got) != 1 {
+		t.Fatalf("QueryPhrases(U+19B0) = %q, want one phrase", got)
+	}
+	if hits := search(t, r, tokenless, 20); len(hits) != 0 {
+		t.Errorf("token-less phrase alone = %d hits, want none", len(hits))
+	}
+	if hits := search(t, r, tokenless+" gateway", 20); len(hits) != 1 {
+		t.Errorf("token-less phrase and gateway = %d hits, want 1", len(hits))
+	}
+
+	// No phrase: no hits and no error; an empty match never reaches FTS5,
+	// which refuses it.
+	hits, err := r.Search(t.Context(), "", 20)
+	if err != nil || hits == nil || len(hits) != 0 {
+		t.Errorf("Search(\"\") = %#v, %v; want an empty slice", hits, err)
+	}
+}
+
+func TestSearchTitleColumn(t *testing.T) {
+	t.Parallel()
+	db, r := openDocs(t)
+	id := searchDoc(t, db, r, hashOf(1), "net.drawio", knowledge.TypeDrawio,
+		[]knowledge.Page{{Number: 2, Title: "Network Topology", Text: "router switch"}},
+		[]knowledge.Chunk{textChunk(1, 2, "Network Topology", "router switch")}, knowledge.StateIndexed)
+	hits := search(t, r, "topology", 20)
+	if len(hits) != 1 || hits[0].DocumentID != id || hits[0].Section != "Network Topology" ||
+		hits[0].Type != knowledge.TypeDrawio || hits[0].Page != 2 {
+		t.Errorf("hits = %+v, want the drawio page", hits)
+	}
+}
+
+// readText runs ReadText and fails the test on an error.
+func readText(t *testing.T, r *Documents, h string, from knowledge.TextCursor, maxBytes int,
+) ([]knowledge.TextPart, *knowledge.TextCursor) {
+	t.Helper()
+	parts, next, err := r.ReadText(t.Context(), h, from, maxBytes)
+	if err != nil {
+		t.Fatalf("ReadText(%+v, %d): %v", from, maxBytes, err)
+	}
+	return parts, next
+}
+
+// cursorString renders c, or nil.
+func cursorString(c *knowledge.TextCursor) string {
+	if c == nil {
+		return "nil"
+	}
+	return fmt.Sprintf("%+v", *c)
+}
+
+// checkRead compares parts and next with want and wantNext.
+func checkRead(t *testing.T, what string, parts []knowledge.TextPart, next *knowledge.TextCursor,
+	want []knowledge.TextPart, wantNext *knowledge.TextCursor,
+) {
+	t.Helper()
+	if !slices.Equal(parts, want) || cursorString(next) != cursorString(wantNext) {
+		t.Errorf("%s = %+v, next %s; want %+v, next %s", what, parts, cursorString(next), want, cursorString(wantNext))
+	}
+}
+
+// pagesDoc stores pages of hashOf(1) for a document left extracted.
+func pagesDoc(t *testing.T, pages ...knowledge.Page) *Documents {
+	t.Helper()
+	db, r := openDocs(t)
+	searchDoc(t, db, r, hashOf(1), "a.md", knowledge.TypeMarkdown, pages, nil, knowledge.StateExtracted)
+	return r
+}
+
+func TestReadText(t *testing.T) {
+	t.Parallel()
+	r := pagesDoc(t, knowledge.Page{Number: 1, Text: "abc"}, knowledge.Page{Number: 2, Title: "Two", Text: "defgh"})
+
+	parts, next := readText(t, r, hashOf(1), knowledge.TextCursor{}, 4)
+	checkRead(t, "first part", parts, next,
+		[]knowledge.TextPart{{Page: 1, Offset: 0, Text: "abc"}, {Page: 2, Title: "Two", Offset: 0, Text: "d"}},
+		&knowledge.TextCursor{Page: 2, Offset: 1})
+
+	parts, next = readText(t, r, hashOf(1), *next, 1024)
+	checkRead(t, "rest", parts, next, []knowledge.TextPart{{Page: 2, Title: "Two", Offset: 1, Text: "efgh"}}, nil)
+
+	// An explicit start on page 1 reads the same as the default.
+	parts, next = readText(t, r, hashOf(1), knowledge.TextCursor{Page: 1}, 1024)
+	checkRead(t, "all", parts, next, []knowledge.TextPart{
+		{Page: 1, Offset: 0, Text: "abc"}, {Page: 2, Title: "Two", Offset: 0, Text: "defgh"},
+	}, nil)
+
+	// A hash with no pages has no text.
+	parts, next = readText(t, r, hashOf(9), knowledge.TextCursor{}, 1024)
+	if parts == nil || len(parts) != 0 || next != nil {
+		t.Errorf("ReadText of no pages = %#v, %s; want an empty slice and nil", parts, cursorString(next))
+	}
+}
+
+// TestTextPartsCutAtBudget reads a 3 MiB page of multi-byte runes in parts
+// of the 1 MiB cap: each part is valid UTF-8 and within the budget, and the
+// parts give back the page.
+func TestTextPartsCutAtBudget(t *testing.T) {
+	t.Parallel()
+	text := strings.Repeat("aé文😀", 3<<20/10+1)
+	r := pagesDoc(t, knowledge.Page{Number: 1, Text: text})
+	var (
+		got   strings.Builder
+		from  knowledge.TextCursor
+		reads int
+	)
+	for {
+		reads++
+		parts, next := readText(t, r, hashOf(1), from, knowledge.MaxTextPart)
+		size := 0
+		for _, p := range parts {
+			size += len(p.Text)
+			if !utf8.ValidString(p.Text) {
+				t.Fatalf("part at %+v is not valid UTF-8", p.Offset)
+			}
+			got.WriteString(p.Text)
+		}
+		if size > knowledge.MaxTextPart || size == 0 {
+			t.Fatalf("read %d gave %d bytes, want 1 to %d", reads, size, knowledge.MaxTextPart)
+		}
+		if next == nil {
+			break
+		}
+		from = *next
+	}
+	if got.String() != text || reads != 4 {
+		t.Errorf("parts gave %d bytes in %d reads, want the page's %d bytes in 4", got.Len(), reads, len(text))
+	}
+
+	// A larger budget is capped at MaxTextPart (ADR 0010 §7).
+	parts, _ := readText(t, r, hashOf(1), knowledge.TextCursor{}, 8<<20)
+	if len(parts) != 1 || len(parts[0].Text) > knowledge.MaxTextPart {
+		t.Errorf("ReadText with 8 MiB = %d parts, want one within %d bytes", len(parts), knowledge.MaxTextPart)
+	}
+}
+
+func TestReadTextBadCursor(t *testing.T) {
+	t.Parallel()
+	r := pagesDoc(t, knowledge.Page{Number: 1, Text: "aé"}, knowledge.Page{Number: 3, Text: "z"})
+	cases := []struct {
+		name     string
+		from     knowledge.TextCursor
+		maxBytes int
+	}{
+		{"offset inside a rune", knowledge.TextCursor{Page: 1, Offset: 2}, 1024},
+		{"offset past the end", knowledge.TextCursor{Page: 1, Offset: 4}, 1024},
+		{"negative offset", knowledge.TextCursor{Page: 1, Offset: -1}, 1024},
+		{"offset without a page", knowledge.TextCursor{Page: 0, Offset: 5}, 1024},
+		{"negative page", knowledge.TextCursor{Page: -1, Offset: 0}, 1024},
+		{"page without a row", knowledge.TextCursor{Page: 2, Offset: 0}, 1024},
+		{"page past the last", knowledge.TextCursor{Page: 4, Offset: 0}, 1024},
+		{"budget of no rune", knowledge.TextCursor{}, utf8.UTFMax - 1},
+		{"no budget", knowledge.TextCursor{}, 0},
+	}
+	for _, tt := range cases {
+		parts, next, err := r.ReadText(t.Context(), hashOf(1), tt.from, tt.maxBytes)
+		if !errors.Is(err, knowledge.ErrBadRequest) || parts != nil || next != nil {
+			t.Errorf("%s: ReadText(%+v, %d) = %v, %s, %v; want ErrBadRequest", tt.name, tt.from, tt.maxBytes,
+				parts, cursorString(next), err)
+		}
+	}
+	// A page with no stored row is refused also for a hash with no pages.
+	if _, _, err := r.ReadText(t.Context(), hashOf(9), knowledge.TextCursor{Page: 1}, 1024); !errors.Is(err,
+		knowledge.ErrBadRequest) {
+		t.Errorf("ReadText of page 1 of no pages: %v, want ErrBadRequest", err)
+	}
+}
+
+// TestReadTextDefaultStart checks that {0, 0} starts at the first stored
+// page, and that a budget ending at the end of a page points at the next
+// stored one (ADR 0010 §7).
+func TestReadTextDefaultStart(t *testing.T) {
+	t.Parallel()
+	r := pagesDoc(t, knowledge.Page{Number: 2, Text: "abc"}, knowledge.Page{Number: 4, Text: "de"})
+
+	parts, next := readText(t, r, hashOf(1), knowledge.TextCursor{}, 4)
+	checkRead(t, "budget past page 2", parts, next,
+		[]knowledge.TextPart{{Page: 2, Text: "abc"}, {Page: 4, Text: "d"}}, &knowledge.TextCursor{Page: 4, Offset: 1})
+
+	parts, next = readText(t, r, hashOf(1), knowledge.TextCursor{}, 5)
+	checkRead(t, "budget to the end of the last page", parts, next,
+		[]knowledge.TextPart{{Page: 2, Text: "abc"}, {Page: 4, Text: "de"}}, nil)
+
+	r = pagesDoc(t, knowledge.Page{Number: 2, Text: "abcd"}, knowledge.Page{Number: 4, Text: "e"})
+	parts, next = readText(t, r, hashOf(1), knowledge.TextCursor{}, 4)
+	checkRead(t, "budget at the end of page 2", parts, next,
+		[]knowledge.TextPart{{Page: 2, Text: "abcd"}}, &knowledge.TextCursor{Page: 4, Offset: 0})
+
+	parts, next = readText(t, r, hashOf(1), *next, 4)
+	checkRead(t, "page 4", parts, next, []knowledge.TextPart{{Page: 4, Text: "e"}}, nil)
+
+	r = pagesDoc(t, knowledge.Page{Number: 2, Text: "abcd"})
+	parts, next = readText(t, r, hashOf(1), knowledge.TextCursor{}, 4)
+	checkRead(t, "budget at the end of the last page", parts, next, []knowledge.TextPart{{Page: 2, Text: "abcd"}}, nil)
+}
+
+// TestReadTextOffsetAtEnd checks that an offset equal to the page's length
+// is valid and continues with the next stored page (ADR 0010 §7).
+func TestReadTextOffsetAtEnd(t *testing.T) {
+	t.Parallel()
+	r := pagesDoc(t, knowledge.Page{Number: 2, Text: "abc"}, knowledge.Page{Number: 4, Title: "Four", Text: "de"})
+
+	parts, next := readText(t, r, hashOf(1), knowledge.TextCursor{Page: 2, Offset: 3}, 1024)
+	checkRead(t, "from the end of page 2", parts, next, []knowledge.TextPart{{Page: 4, Title: "Four", Text: "de"}}, nil)
+
+	parts, next = readText(t, r, hashOf(1), knowledge.TextCursor{Page: 4, Offset: 2}, 1024)
+	checkRead(t, "from the end of the last page", parts, next, []knowledge.TextPart{}, nil)
+}
+
+// TestReadTextCutAtPageStart checks a budget that ends a few bytes into a
+// later page whose first character is longer: the part stops before that
+// character, never inside it, and every next cursor reads on.
+func TestReadTextCutAtPageStart(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name          string
+		first, second string
+		want          []knowledge.TextPart
+	}{
+		{"2-byte rune", "abc", "\u00e9def", []knowledge.TextPart{{Page: 1, Text: "abc"}}},
+		{"3-byte rune", "ab", "\u6587\u6863x", []knowledge.TextPart{{Page: 1, Text: "ab"}}},
+		{"4-byte rune", "a", "\U0001F600yz", []knowledge.TextPart{{Page: 1, Text: "a"}}},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			r := pagesDoc(t, knowledge.Page{Number: 1, Text: tt.first}, knowledge.Page{Number: 2, Text: tt.second})
+			parts, next := readText(t, r, hashOf(1), knowledge.TextCursor{}, 4)
+			checkRead(t, "first read", parts, next, tt.want, &knowledge.TextCursor{Page: 2, Offset: 0})
+
+			// Reading on with the same budget gives back the pages.
+			var got strings.Builder
+			from := knowledge.TextCursor{}
+			for reads := 0; ; reads++ {
+				if reads > 10 {
+					t.Fatalf("no end after %d reads", reads)
+				}
+				parts, next := readText(t, r, hashOf(1), from, 4)
+				for _, p := range parts {
+					if !utf8.ValidString(p.Text) {
+						t.Fatalf("part %+v is not valid UTF-8", p)
+					}
+					got.WriteString(p.Text)
+				}
+				if next == nil {
+					break
+				}
+				from = *next
+			}
+			if got.String() != tt.first+tt.second {
+				t.Errorf("reads gave %q, want %q", got.String(), tt.first+tt.second)
+			}
+		})
+	}
+}

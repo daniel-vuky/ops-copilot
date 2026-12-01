@@ -102,3 +102,22 @@ body { margin: 0; }
 .oc-doc-name { overflow-wrap: anywhere; }
 .oc-doc-reason { margin-top: 4px; }
 .oc-doc-actions { white-space: nowrap; }
+.oc-kn-search { width: 420px; }
+.oc-kn-search-msg { margin: 0; padding: 16px 20px; }
+.oc-hits { list-style: none; margin: 0; padding: 0; }
+.oc-hit { align-items: flex-start; }
+.oc-hit-cite { margin-top: 2px; }
+.oc-hit-link, .oc-hit-snippet { overflow-wrap: anywhere; }
+.oc-hit-score { white-space: nowrap; }
+
+/* ---------- Document page (design/ui/Knowledge.dc.html cards) ---------- */
+.oc-doc-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
+.oc-doc-msg { margin: 0; padding: 16px 20px; }
+/* Long documents: the browser skips laying out pages off screen. */
+.oc-doc-page { content-visibility: auto; contain-intrinsic-size: auto 600px; }
+.oc-doc-page + .oc-doc-page { border-top: 1px solid var(--oc-hair); }
+.oc-doc-cont { margin: 0 0 8px; }
+/* Focused by script (From the start, Show more, Retry); they are not controls. */
+.oc-doc-focus:focus { outline: none; }
+.oc-doc-page-t { margin: 0 0 8px; font-size: var(--text-sm, 13px); font-weight: 600; overflow-wrap: anywhere; }
+.oc-doc-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-sans), system-ui, sans-serif; font-size: var(--text-sm, 13px); line-height: 1.6; }

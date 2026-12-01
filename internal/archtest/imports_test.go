@@ -18,8 +18,11 @@ import (
 )
 
 // allowedThirdParty lists third-party import paths a domain package may use.
-// It is empty: adding one needs an ADR (ADR 0001 §1).
-var allowedThirdParty = map[string]bool{}
+// Adding one needs an ADR (ADR 0001 §1).
+var allowedThirdParty = map[string]bool{
+	// The NFKC step of the search fold (ADR 0010 §3).
+	"golang.org/x/text/unicode/norm": true,
+}
 
 // Reasons reported in a violation.
 const (
@@ -205,6 +208,9 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 			"fmt",
 			module+"/internal/platform/clock",
 		),
+		// Allowed by ADR 0010 §3; the rest of golang.org/x/text is not.
+		"internal/billing/fold.go":  goFile("billing", "golang.org/x/text/unicode/norm"),
+		"internal/billing/title.go": goFile("billing", "golang.org/x/text/cases"),
 		// Ignored like the go tool does: none of these may report.
 		"internal/billing/_gen.go":          goFile("billing", "github.com/vendor/sdk"),
 		"internal/billing/.hidden.go":       goFile("billing", "github.com/vendor/sdk"),
@@ -239,6 +245,7 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		{"adapter subpackage", "internal/billing/domain.go", module + "/internal/billing/adapters/sql", reasonAdapter},
 		{"adapters segment at end", "internal/billing/domain.go", module + "/internal/billing/adapters", reasonAdapter},
 		{"vendor sdk", "internal/billing/domain.go", "github.com/vendor/sdk", reasonThirdParty},
+		{"x/text outside norm", "internal/billing/title.go", "golang.org/x/text/cases", reasonThirdParty},
 		{"web adapter not exempt", "web/adapters/x/x.go", "github.com/vendor/sdk", reasonWebNotStdlib},
 		{"web module package", "web/embed.go", module + "/internal/platform/clock", reasonWebNotStdlib},
 		{"web vendor sdk", "web/embed.go", "github.com/vendor/sdk", reasonWebNotStdlib},

@@ -6,13 +6,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +23,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/daniel-vuky/ops-copilot/internal/auth"
 	authhttp "github.com/daniel-vuky/ops-copilot/internal/auth/adapters/httpapi"
@@ -352,6 +356,7 @@ type docJSON struct {
 	UploadedAt     string  `json:"uploaded_at"`
 	UploadedBy     string  `json:"uploaded_by"`
 	UploadedByName string  `json:"uploaded_by_name"`
+	ChunkCount     int64   `json:"chunk_count"`
 }
 
 // decodeDoc decodes a Document JSON, refusing unknown fields.
@@ -842,6 +847,9 @@ func TestGuard(t *testing.T) {
 		{http.MethodPost, "/api/documents"},
 		{http.MethodPut, "/api/documents/1/file"},
 		{http.MethodDelete, "/api/documents/1"},
+		{http.MethodGet, "/api/documents/search?q=a"},
+		{http.MethodGet, "/api/documents/1"},
+		{http.MethodGet, "/api/documents/1/text"},
 	}
 	for _, r := range routes {
 		body, ct := multipartBody(t, part{field: "file", filename: "b.md", content: []byte("b")})
@@ -1116,5 +1124,447 @@ func TestStalledUpload(t *testing.T) {
 	}
 	if logs := e.logs.String(); strings.Contains(logs, "document request failed") {
 		t.Errorf("a stalled upload was logged as a fault: %s", logs)
+	}
+}
+
+// positionMessage is the message of a text read whose start is not in the
+// document.
+const positionMessage = "That position is not in this document."
+
+// extracted records pages as the extracted text of document id, as the
+// doc.extract job does, and leaves it extracted.
+func (e *env) extracted(id int64, pages ...knowledge.Page) {
+	e.t.Helper()
+	ctx := e.t.Context()
+	d, err := e.repo.Get(ctx, id)
+	if err != nil {
+		e.t.Fatalf("Get: %v", err)
+	}
+	var size int64
+	for _, p := range pages {
+		size += int64(len(p.Title) + len(p.Text))
+	}
+	if err := e.db.Write(ctx, func(ctx context.Context) error {
+		ok, err := e.repo.MarkExtracted(ctx, d.ID, d.JobID, d.Hash, pages, knowledge.StateExtracted, size)
+		if err == nil && !ok {
+			err = errors.New("not marked extracted")
+		}
+		return err
+	}); err != nil {
+		e.t.Fatalf("MarkExtracted: %v", err)
+	}
+}
+
+// indexed records pages as the text of document id and indexes them with
+// the doc.extract handler, which goes on from the extracted state (ADR
+// 0010 §5). It returns the document's chunk count.
+func (e *env) indexed(id int64, pages ...knowledge.Page) int64 {
+	e.t.Helper()
+	e.extracted(id, pages...)
+	ctx := e.t.Context()
+	d, err := e.repo.Get(ctx, id)
+	if err != nil {
+		e.t.Fatalf("Get: %v", err)
+	}
+	payload, err := json.Marshal(map[string]any{"document_id": d.ID, "hash": d.Hash})
+	if err != nil {
+		e.t.Fatalf("payload: %v", err)
+	}
+	job := jobs.Job{ID: d.JobID, Kind: knowledge.KindExtract, Payload: payload, Attempt: 1, MaxAttempts: 3}
+	if err := e.svc.ExtractKind().Handler(ctx, job); err != nil {
+		e.t.Fatalf("doc.extract: %v", err)
+	}
+	if d, err = e.repo.Get(ctx, id); err != nil || d.State != knowledge.StateIndexed || d.ChunkCount < 1 {
+		e.t.Fatalf("after doc.extract: %+v, %v; want indexed with chunks", d, err)
+	}
+	return d.ChunkCount
+}
+
+// get sends GET target as c and returns the answer.
+func (c *client) get(target string) result {
+	c.e.t.Helper()
+	return c.e.serve(c.request(http.MethodGet, target, nil, ""))
+}
+
+// decodeStrict decodes body into v, refusing unknown fields.
+func decodeStrict(t *testing.T, what string, body []byte, v any) {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		t.Fatalf("%s: body %s: %v", what, body, err)
+	}
+}
+
+// hitsBody is the JSON of GET /api/documents/search.
+type hitsBody struct {
+	Hits []struct {
+		DocumentID int64  `json:"document_id"`
+		Name       string `json:"name"`
+		Type       string `json:"type"`
+		Page       int    `json:"page"`
+		Section    string `json:"section"`
+		Start      int    `json:"start"`
+		End        int    `json:"end"`
+		Snippet    []struct {
+			Text string `json:"text"`
+			Mark bool   `json:"mark"`
+		} `json:"snippet"`
+		Score float64 `json:"score"`
+	} `json:"hits"`
+}
+
+func TestSearchRoute(t *testing.T) {
+	e := newEnv(t, 2*mib, 10*mib)
+	ana := e.signedIn(anaEmail, anaName)
+	for _, name := range []string{"gateway.md", "other.md"} {
+		if res := ana.upload(name, []byte(name)); res.status != http.StatusCreated {
+			t.Fatalf("POST %s: status %d, body %s", name, res.status, res.body)
+		}
+	}
+	text := "# Gateway\n\nThe gateway timeout is 30 s.\n"
+	e.indexed(1, knowledge.Page{
+		Number: 1, Text: text,
+		Headings: []knowledge.Heading{{Offset: 0, Level: 1, Title: "Gateway"}},
+	})
+	e.indexed(2, knowledge.Page{Number: 1, Text: "Nothing to see here.\n"})
+
+	res := ana.get("/api/documents/search?q=GATEWAY")
+	if res.status != http.StatusOK {
+		t.Fatalf("status %d, body %s; want 200", res.status, res.body)
+	}
+	if got := res.header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control %q, want no-store", got)
+	}
+	if ct := res.header.Get("Content-Type"); ct != "application/json; charset=utf-8" {
+		t.Errorf("Content-Type %q", ct)
+	}
+	var body hitsBody
+	decodeStrict(t, "search", res.body, &body)
+	if len(body.Hits) != 1 {
+		t.Fatalf("hits %+v, want one", body.Hits)
+	}
+	h := body.Hits[0]
+	if h.DocumentID != 1 || h.Name != "gateway.md" || h.Type != "markdown" || h.Page != 1 ||
+		h.Section != "Gateway" || h.Start != 0 || h.End != len(text) {
+		t.Errorf("hit %+v", h)
+	}
+	if h.Score <= 0 {
+		t.Errorf("score %v, want above 0 (higher is better)", h.Score)
+	}
+	var joined strings.Builder
+	marks := 0
+	for _, s := range h.Snippet {
+		joined.WriteString(s.Text)
+		if s.Mark {
+			marks++
+			if !strings.EqualFold(s.Text, "gateway") {
+				t.Errorf("marked segment %q, want gateway", s.Text)
+			}
+		}
+	}
+	if marks != 2 || !strings.Contains(joined.String(), "timeout is 30 s") {
+		t.Errorf("snippet %+v: %d marked segments, want 2, and the chunk's text", h.Snippet, marks)
+	}
+	for _, key := range []string{`"document_id":1,`, `"snippet":[{"text":`, `"mark":true}`, `"section":"Gateway"`} {
+		if !strings.Contains(string(res.body), key) {
+			t.Errorf("body %s lacks %s", res.body, key)
+		}
+	}
+
+	// Every term must match; a term in no chunk gives no hit.
+	res = ana.get("/api/documents/search?q=gateway+absent")
+	if res.status != http.StatusOK || string(res.body) != `{"hits":[]}` {
+		t.Errorf("two terms: status %d, body %s; want 200 {\"hits\":[]}", res.status, res.body)
+	}
+}
+
+func TestSearchRouteBlank(t *testing.T) {
+	e := newEnv(t, 2*mib, 10*mib)
+	ana := e.signedIn(anaEmail, anaName)
+	if res := ana.upload("a.md", []byte("a")); res.status != http.StatusCreated {
+		t.Fatalf("POST: status %d, body %s", res.status, res.body)
+	}
+	e.indexed(1, knowledge.Page{Number: 1, Text: "search text\n"})
+
+	// "search" is never read as a document number.
+	for _, target := range []string{
+		"/api/documents/search", "/api/documents/search?q=", "/api/documents/search?q=%20%20",
+		`/api/documents/search?q=%22%22+--+*`, "/api/documents/search?x=search",
+	} {
+		res := ana.get(target)
+		if res.status != http.StatusOK || string(res.body) != `{"hits":[]}` {
+			t.Errorf("GET %s: status %d, body %s; want 200 {\"hits\":[]}", target, res.status, res.body)
+		}
+	}
+	// Search syntax in the input cannot cause an error (ADR 0010 §4).
+	for _, q := range []string{`search"`, "search AND NOT", "search*", "NEAR(search", "col:search"} {
+		res := ana.get("/api/documents/search?q=" + url.QueryEscape(q))
+		if res.status != http.StatusOK {
+			t.Errorf("q=%q: status %d, body %s; want 200", q, res.status, res.body)
+		}
+	}
+	res := ana.get("/api/documents/search/text")
+	wantError(t, "GET /api/documents/search/text", res, http.StatusNotFound, "not_found")
+}
+
+// detailBody is the JSON of GET /api/documents/{id}.
+type detailBody struct {
+	Document struct {
+		docJSON
+		DeletedAt *string `json:"deleted_at"`
+	} `json:"document"`
+	DisplayTZ string `json:"display_tz"`
+}
+
+func TestDocumentRoute(t *testing.T) {
+	e := newEnv(t, 2*mib, 10*mib)
+	ana := e.signedIn(anaEmail, anaName)
+	for _, name := range []string{"live.md", "gone.md"} {
+		if res := ana.upload(name, []byte(name)); res.status != http.StatusCreated {
+			t.Fatalf("POST %s: status %d, body %s", name, res.status, res.body)
+		}
+	}
+	chunks := e.indexed(1, knowledge.Page{Number: 1, Text: "Live text.\n"})
+	if res := e.serve(ana.request(http.MethodDelete, "/api/documents/2", nil, "")); res.status != http.StatusNoContent {
+		t.Fatalf("DELETE: status %d, body %s", res.status, res.body)
+	}
+
+	res := ana.get("/api/documents/1")
+	if res.status != http.StatusOK {
+		t.Fatalf("live: status %d, body %s; want 200", res.status, res.body)
+	}
+	if got := res.header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control %q, want no-store", got)
+	}
+	var live detailBody
+	decodeStrict(t, "live", res.body, &live)
+	want := docJSON{
+		ID: 1, Name: "live.md", Type: "markdown", SizeBytes: int64(len("live.md")), State: "indexed",
+		UploadedAt: "2026-11-30T09:00:00Z", UploadedBy: anaEmail, UploadedByName: anaName, ChunkCount: chunks,
+	}
+	if live.Document.docJSON != want || live.DisplayTZ != displayTZ {
+		t.Errorf("live: %+v, display_tz %q; want %+v, %q", live.Document.docJSON, live.DisplayTZ, want, displayTZ)
+	}
+	if strings.Contains(string(res.body), "deleted_at") {
+		t.Errorf("live: body %s carries deleted_at", res.body)
+	}
+
+	res = ana.get("/api/documents/2")
+	if res.status != http.StatusOK {
+		t.Fatalf("deleted: status %d, body %s; want 200", res.status, res.body)
+	}
+	var gone detailBody
+	decodeStrict(t, "deleted", res.body, &gone)
+	if gone.Document.ID != 2 || gone.Document.Name != "gone.md" || gone.Document.DeletedAt == nil ||
+		*gone.Document.DeletedAt != "2026-11-30T09:00:00Z" {
+		t.Errorf("deleted: %+v, deleted_at %v; want doc 2 deleted at 2026-11-30T09:00:00Z",
+			gone.Document.docJSON, gone.Document.DeletedAt)
+	}
+
+	// A deleted document that was indexed has no chunks left (ADR 0010 §5).
+	if res := ana.upload("indexed.md", []byte("indexed.md")); res.status != http.StatusCreated {
+		t.Fatalf("POST indexed.md: status %d, body %s", res.status, res.body)
+	}
+	if n := e.indexed(3, knowledge.Page{Number: 1, Text: "Indexed text.\n"}); n < 1 {
+		t.Fatalf("chunk count %d, want at least 1", n)
+	}
+	if res := e.serve(ana.request(http.MethodDelete, "/api/documents/3", nil, "")); res.status != http.StatusNoContent {
+		t.Fatalf("DELETE 3: status %d, body %s", res.status, res.body)
+	}
+	res = ana.get("/api/documents/3")
+	var was detailBody
+	decodeStrict(t, "deleted indexed", res.body, &was)
+	if res.status != http.StatusOK || was.Document.DeletedAt == nil || was.Document.ChunkCount != 0 {
+		t.Errorf("deleted indexed: status %d, body %s; want deleted_at set and chunk_count 0", res.status, res.body)
+	}
+
+	for _, id := range []string{"4", "abc", "0", "-1", "01", "99999999999999999999"} {
+		res := ana.get("/api/documents/" + id)
+		wantError(t, "GET /api/documents/"+id, res, http.StatusNotFound, "not_found")
+	}
+}
+
+// textBody is the JSON of GET /api/documents/{id}/text.
+type textBody struct {
+	Parts []struct {
+		Page   int    `json:"page"`
+		Title  string `json:"title"`
+		Offset int    `json:"offset"`
+		Text   string `json:"text"`
+	} `json:"parts"`
+	Next *struct {
+		Page   int `json:"page"`
+		Offset int `json:"offset"`
+	} `json:"next"`
+}
+
+func TestTextRoute(t *testing.T) {
+	e := newEnv(t, 2*mib, 10*mib)
+	ana := e.signedIn(anaEmail, anaName)
+	for _, name := range []string{"map.drawio", "gone.md", "waiting.md"} {
+		if res := ana.upload(name, []byte(name)); res.status != http.StatusCreated {
+			t.Fatalf("POST %s: status %d, body %s", name, res.status, res.body)
+		}
+	}
+	// Page 2 had no text, so it is not stored.
+	e.indexed(1,
+		knowledge.Page{Number: 1, Title: "Overview", Text: "abc"},
+		knowledge.Page{Number: 3, Title: "Network", Text: "déf"},
+	)
+	e.extracted(2, knowledge.Page{Number: 1, Text: "gone"})
+	if res := e.serve(ana.request(http.MethodDelete, "/api/documents/2", nil, "")); res.status != http.StatusNoContent {
+		t.Fatalf("DELETE: status %d, body %s", res.status, res.body)
+	}
+
+	for _, tc := range []struct{ target, want string }{
+		{"/api/documents/1/text",
+			`{"parts":[{"page":1,"title":"Overview","offset":0,"text":"abc"},` +
+				`{"page":3,"title":"Network","offset":0,"text":"déf"}],"next":null}`},
+		{"/api/documents/1/text?offset=0",
+			`{"parts":[{"page":1,"title":"Overview","offset":0,"text":"abc"},` +
+				`{"page":3,"title":"Network","offset":0,"text":"déf"}],"next":null}`},
+		{"/api/documents/1/text?page=1&offset=3",
+			`{"parts":[{"page":3,"title":"Network","offset":0,"text":"déf"}],"next":null}`},
+		{"/api/documents/1/text?page=3",
+			`{"parts":[{"page":3,"title":"Network","offset":0,"text":"déf"}],"next":null}`},
+		{"/api/documents/1/text?page=3&offset=1",
+			`{"parts":[{"page":3,"title":"Network","offset":1,"text":"éf"}],"next":null}`},
+		{"/api/documents/1/text?page=3&offset=4", `{"parts":[],"next":null}`},
+		// A deleted document, and one not yet extracted, hold no text.
+		{"/api/documents/2/text", `{"parts":[],"next":null}`},
+		{"/api/documents/2/text?page=1", `{"parts":[],"next":null}`},
+		{"/api/documents/3/text", `{"parts":[],"next":null}`},
+	} {
+		res := ana.get(tc.target)
+		if res.status != http.StatusOK || string(res.body) != tc.want {
+			t.Errorf("GET %s: status %d, body %s; want 200 %s", tc.target, res.status, res.body, tc.want)
+		}
+	}
+	res := ana.get("/api/documents/1/text")
+	if got := res.header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control %q, want no-store", got)
+	}
+
+	for _, q := range []string{
+		"page=2",                    // not stored
+		"page=4",                    // past the last page
+		"page=3&offset=2",           // inside é
+		"page=3&offset=5",           // past the end
+		"page=1&offset=-1",          // negative
+		"page=0",                    // an explicit page below 1
+		"page=-1",                   // likewise
+		"page=0&offset=0",           // likewise, even at offset 0
+		"offset=1",                  // an offset without a page
+		"page=x",                    // not a number
+		"page=1&offset=x",           // likewise
+		"page=",                     // empty
+		"page=1&offset=",            // likewise
+		"page=1.5",                  // not an integer
+		"page=99999999999999999999", // out of range
+		"page=01",                   // not canonical
+		"page=%2B1",                 // likewise
+		"page=1&offset=-0",          // likewise
+		"page=1&offset=00",          // likewise
+		"offset=00",                 // likewise, without a page
+	} {
+		res := ana.get("/api/documents/1/text?" + q)
+		if msg := wantError(t, "text?"+q, res, http.StatusBadRequest, "bad_request"); msg != positionMessage {
+			t.Errorf("text?%s: message %q, want %q", q, msg, positionMessage)
+		}
+	}
+	// An explicit page below 1 is refused even for a document without text.
+	res = ana.get("/api/documents/3/text?page=0")
+	wantError(t, "waiting text?page=0", res, http.StatusBadRequest, "bad_request")
+
+	for _, id := range []string{"4", "abc", "0", "01"} {
+		res := ana.get("/api/documents/" + id + "/text")
+		wantError(t, "GET /api/documents/"+id+"/text", res, http.StatusNotFound, "not_found")
+	}
+	if logs := e.logs.String(); strings.Contains(logs, "document request failed") {
+		t.Errorf("a refused read was logged as a fault: %s", logs)
+	}
+}
+
+// The server caps a read at 1 MiB (ADR 0010 §7): a 3 MiB page comes in
+// parts of at most 1,048,576 bytes, each cut at a UTF-8 boundary.
+func TestTextRouteCapsAt1MiB(t *testing.T) {
+	e := newEnv(t, 2*mib, 10*mib)
+	ana := e.signedIn(anaEmail, anaName)
+	if res := ana.upload("big.md", []byte("big")); res.status != http.StatusCreated {
+		t.Fatalf("POST: status %d, body %s", res.status, res.body)
+	}
+	// "é" is 2 bytes and 1 MiB is even, so an odd lead puts the cap
+	// inside a character.
+	text := "x" + strings.Repeat("é", 3*mib/2)
+	e.extracted(1, knowledge.Page{Number: 1, Text: text})
+
+	var got strings.Builder
+	target := "/api/documents/1/text"
+	for reads := 0; ; reads++ {
+		if reads > 4 {
+			t.Fatalf("more than 4 reads of a 3 MiB page")
+		}
+		res := ana.get(target)
+		if res.status != http.StatusOK {
+			t.Fatalf("GET %s: status %d", target, res.status)
+		}
+		var body textBody
+		decodeStrict(t, target, res.body, &body)
+		if len(body.Parts) != 1 {
+			t.Fatalf("GET %s: %d parts, want 1", target, len(body.Parts))
+		}
+		p := body.Parts[0]
+		if len(p.Text) > knowledge.MaxTextPart {
+			t.Errorf("GET %s: part of %d bytes, want at most %d", target, len(p.Text), knowledge.MaxTextPart)
+		}
+		if body.Next != nil && len(p.Text) < knowledge.MaxTextPart-1 {
+			t.Errorf("GET %s: part of %d bytes before the end, want at least %d",
+				target, len(p.Text), knowledge.MaxTextPart-1)
+		}
+		if !utf8.ValidString(p.Text) {
+			t.Errorf("GET %s: part cut inside a character", target)
+		}
+		if p.Offset != got.Len() {
+			t.Errorf("GET %s: offset %d, want %d", target, p.Offset, got.Len())
+		}
+		got.WriteString(p.Text)
+		if body.Next == nil {
+			break
+		}
+		if body.Next.Page != 1 || body.Next.Offset != got.Len() {
+			t.Errorf("next %+v, want page 1 offset %d", *body.Next, got.Len())
+		}
+		target = fmt.Sprintf("/api/documents/1/text?page=%d&offset=%d", body.Next.Page, body.Next.Offset)
+	}
+	if got.String() != text {
+		t.Errorf("the parts joined are %d bytes, not the page's %d", got.Len(), len(text))
+	}
+}
+
+func TestListHasChunkCount(t *testing.T) {
+	e := newEnv(t, 2*mib, 10*mib)
+	ana := e.signedIn(anaEmail, anaName)
+	for _, name := range []string{"a.md", "b.md"} {
+		if res := ana.upload(name, []byte(name)); res.status != http.StatusCreated {
+			t.Fatalf("POST %s: status %d, body %s", name, res.status, res.body)
+		}
+	}
+	chunks := e.indexed(1, knowledge.Page{Number: 1, Text: strings.Repeat("word ", 2000)})
+	if chunks < 2 {
+		t.Fatalf("chunk count %d, want a page of 10,000 bytes in several chunks", chunks)
+	}
+
+	counts := map[int64]int64{}
+	for _, d := range ana.list().Documents {
+		counts[d.ID] = d.ChunkCount
+	}
+	if want := map[int64]int64{1: chunks, 2: 0}; !maps.Equal(counts, want) {
+		t.Errorf("chunk counts %v, want %v", counts, want)
+	}
+	res := ana.get("/api/documents")
+	if !strings.Contains(string(res.body), fmt.Sprintf(`"chunk_count":%d`, chunks)) ||
+		!strings.Contains(string(res.body), `"chunk_count":0`) {
+		t.Errorf("body %s lacks chunk_count", res.body)
 	}
 }

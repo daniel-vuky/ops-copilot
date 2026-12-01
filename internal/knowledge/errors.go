@@ -8,8 +8,9 @@ import (
 // Errors of an upload, a replacement or a delete. The HTTP adapter maps
 // them to the codes of ADR 0007 §6 and ADR 0008.
 var (
-	// ErrBadRequest reports a request without a file, or a name that is not
-	// valid UTF-8 or is empty once cleaned (400 bad_request).
+	// ErrBadRequest reports a request without a file, a name that is not
+	// valid UTF-8 or is empty once cleaned, or a bad start or size of a
+	// text read (ADR 0010 §7) (400 bad_request).
 	ErrBadRequest = errors.New("knowledge: bad request")
 	// ErrUnsupportedType reports a name whose extension is not one of the
 	// four types (415 unsupported_type).

@@ -783,3 +783,111 @@ func TestParseVMRSS(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeHeadings(t *testing.T) {
+	t.Run("valid headings are copied", func(t *testing.T) {
+		raw := `{"pages":[{"title":"","text":"# A\nb\n## é","headings":[{"offset":0,"level":1,"title":"A"},{"offset":6,"level":2,"title":"é"}]},` +
+			`{"title":"p","text":"x"},{"title":"","text":"ab","headings":[{"offset":2,"level":6,"title":"end"}]}]}`
+		pages, err := decode([]byte(raw), 100)
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		want := [][]knowledge.Heading{
+			{{Offset: 0, Level: 1, Title: "A"}, {Offset: 6, Level: 2, Title: "é"}},
+			nil,
+			{{Offset: 2, Level: 6, Title: "end"}},
+		}
+		if len(pages) != len(want) {
+			t.Fatalf("got %d pages, want %d", len(pages), len(want))
+		}
+		for i, p := range pages {
+			if !reflect.DeepEqual(p.Headings, want[i]) {
+				t.Errorf("page %d headings = %+v, want %+v", i+1, p.Headings, want[i])
+			}
+		}
+	})
+	t.Run("titles do not count in the text limit", func(t *testing.T) {
+		raw := `{"pages":[{"title":"","text":"ab","headings":[{"offset":0,"level":1,"title":"a long title"}]}]}`
+		if _, err := decode([]byte(raw), 2); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+	})
+	t.Run("MaxHeadings across pages pass", func(t *testing.T) {
+		raw := headingsOutput(t, knowledge.MaxHeadings)
+		pages, err := decode(raw, 1<<20)
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if n := len(pages[0].Headings) + len(pages[1].Headings); n != knowledge.MaxHeadings {
+			t.Errorf("got %d headings, want %d", n, knowledge.MaxHeadings)
+		}
+	})
+
+	page := func(text, headings string) string {
+		return `{"pages":[{"title":"","text":"` + text + `","headings":[` + headings + `]}]}`
+	}
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{"offsets not increasing", page("abc", `{"offset":1,"level":1,"title":"a"},{"offset":1,"level":1,"title":"b"}`)},
+		{"offsets decreasing", page("abc", `{"offset":2,"level":1,"title":"a"},{"offset":1,"level":1,"title":"b"}`)},
+		{"negative offset", page("abc", `{"offset":-1,"level":1,"title":"a"}`)},
+		{"offset past the text", page("abc", `{"offset":4,"level":1,"title":"a"}`)},
+		{"offset inside a character", page("é", `{"offset":1,"level":1,"title":"a"}`)},
+		{"fractional offset", page("abc", `{"offset":1.5,"level":1,"title":"a"}`)},
+		{"level 0", page("abc", `{"offset":0,"level":0,"title":"a"}`)},
+		{"level 7", page("abc", `{"offset":0,"level":7,"title":"a"}`)},
+		{"empty title", page("abc", `{"offset":0,"level":1,"title":""}`)},
+		{"title of 1,001 bytes", page("abc", `{"offset":0,"level":1,"title":"`+strings.Repeat("t", knowledge.MaxHeadingTitle+1)+`"}`)},
+		{"title with NUL", page("abc", `{"offset":0,"level":1,"title":"a\u0000b"}`)},
+		{"unknown heading field", page("abc", `{"offset":0,"level":1,"title":"a","x":1}`)},
+		{"headings not a list", `{"pages":[{"title":"","text":"abc","headings":{}}]}`},
+		{"too many headings", string(headingsOutput(t, knowledge.MaxHeadings+1))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pages, err := decode([]byte(tt.raw), 1<<20)
+			if !errors.Is(err, knowledge.ErrBadOutput) {
+				t.Fatalf("decode() error = %v, want ErrBadOutput", err)
+			}
+			if pages != nil {
+				t.Errorf("pages = %+v, want nil", pages)
+			}
+		})
+	}
+	t.Run("title of 1,000 bytes passes", func(t *testing.T) {
+		raw := page("abc", `{"offset":0,"level":1,"title":"`+strings.Repeat("t", knowledge.MaxHeadingTitle)+`"}`)
+		if _, err := decode([]byte(raw), 100); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+	})
+}
+
+// headingsOutput returns child output of two pages holding n headings in
+// all, one per byte of text.
+func headingsOutput(t *testing.T, n int) []byte {
+	t.Helper()
+	type heading struct {
+		Offset int    `json:"offset"`
+		Level  int    `json:"level"`
+		Title  string `json:"title"`
+	}
+	type page struct {
+		Title    string    `json:"title"`
+		Text     string    `json:"text"`
+		Headings []heading `json:"headings"`
+	}
+	first := n / 2
+	pages := []page{{Text: strings.Repeat("x", first)}, {Text: strings.Repeat("x", n-first)}}
+	for i := range pages {
+		for off := range len(pages[i].Text) {
+			pages[i].Headings = append(pages[i].Headings, heading{Offset: off, Level: 1, Title: "h"})
+		}
+	}
+	raw, err := json.Marshal(map[string]any{"pages": pages})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return raw
+}
