@@ -4,12 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/daniel-vuky/ops-copilot/internal/platform/logging"
 )
@@ -152,7 +156,9 @@ func TestBareNamesRedirect(t *testing.T) {
 	t.Parallel()
 
 	r, _ := newTestRouter(t, true, nil)
-	for _, name := range []string{"/api", "/hooks", "/oauth"} {
+	// /hooks is not redirected: it gets the hook 404 (ADR 0012 §7), see
+	// TestHookFallbackIdentical404.
+	for _, name := range []string{"/api", "/oauth"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
@@ -477,6 +483,233 @@ func TestSecurityHeadersOnEveryResponse(t *testing.T) {
 			}
 			if got := h.Get("Referrer-Policy"); got != "same-origin" {
 				t.Errorf("Referrer-Policy = %q, want same-origin", got)
+			}
+		})
+	}
+}
+
+func TestHooksGateLetsCleanRoutesThrough(t *testing.T) {
+	t.Parallel()
+
+	r, _ := newTestRouter(t, true, nil)
+	served := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) })
+	r.Handle(HookPatternNewRelic, served)
+	r.Handle(HookPatternAzure, served)
+	for _, target := range []string{"/hooks/azure/T-_k", "/hooks/newrelic/" + hookToken, "/hooks/azure/" + hookToken + "?a=b"} {
+		if rec := serve(r, http.MethodPost, target, nil); rec.Code != http.StatusAccepted {
+			t.Errorf("POST %s = %d, want 202 from the route", target, rec.Code)
+		}
+	}
+}
+
+func TestHookPatternsAcceptedByGate(t *testing.T) {
+	t.Parallel()
+
+	// Every hook route's own path, with a token, passes isCleanHookPath, and
+	// isHookRoute knows every pattern.
+	for _, pattern := range []string{HookPatternNewRelic, HookPatternAzure} {
+		p := strings.Replace(strings.TrimPrefix(pattern, "POST "), "{token}", hookToken, 1)
+		if !isCleanHookPath(p) {
+			t.Errorf("isCleanHookPath(%q) = false for route %q", p, pattern)
+		}
+		if !isHookRoute(pattern) {
+			t.Errorf("isHookRoute(%q) = false", pattern)
+		}
+	}
+	if len(hookSources) != 2 {
+		t.Errorf("hookSources has %d entries, want 2 (one per HookPattern)", len(hookSources))
+	}
+}
+
+func TestWriteHookNotFound(t *testing.T) {
+	t.Parallel()
+
+	rec := httptest.NewRecorder()
+	rec.Header().Set("Content-Length", "99")
+	WriteHookNotFound(rec)
+
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want 404", rec.Code)
+	}
+	if got := body(t, rec); got != notFoundBody {
+		t.Errorf("body = %q, want %q", got, notFoundBody)
+	}
+	want := map[string]string{
+		"Content-Type":   jsonType,
+		"Connection":     "close",
+		"Cache-Control":  "no-store",
+		"Content-Length": "",
+	}
+	for k, v := range want {
+		if got := rec.Header().Get(k); got != v {
+			t.Errorf("%s = %q, want %q", k, got, v)
+		}
+	}
+}
+
+// readFlag is a request body that records whether it was read.
+type readFlag struct{ read bool }
+
+func (f *readFlag) Read([]byte) (int, error) {
+	f.read = true
+	return 0, io.EOF
+}
+
+// hookResponse is the part of a response that must not differ between the
+// ways a hook request is refused (ADR 0012 §7).
+type hookResponse struct {
+	status                                      int
+	body, contentType, connection, cacheControl string
+}
+
+func TestHookFallbackIdentical404(t *testing.T) {
+	t.Parallel()
+
+	// The monitoring adapter refuses an unknown token on its own route with
+	// WriteHookNotFound; every other way must answer exactly the same.
+	r, _ := newTestRouter(t, true, nil)
+	refuse := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { WriteHookNotFound(w) })
+	r.Handle(HookPatternNewRelic, refuse)
+	r.Handle(HookPatternAzure, refuse)
+	bare, _ := newTestRouter(t, true, nil)
+
+	want := hookResponse{
+		status:       http.StatusNotFound,
+		body:         notFoundBody,
+		contentType:  jsonType,
+		connection:   "close",
+		cacheControl: "no-store",
+	}
+	tests := []struct {
+		name, method, target string
+		router               *Router
+	}{
+		{"refused by the route", http.MethodPost, "/hooks/azure/" + hookToken, r},
+		{"GET newrelic", http.MethodGet, "/hooks/newrelic/" + hookToken, r},
+		{"HEAD newrelic", http.MethodHead, "/hooks/newrelic/" + hookToken, r},
+		{"GET azure", http.MethodGet, "/hooks/azure/" + hookToken, r},
+		{"HEAD azure", http.MethodHead, "/hooks/azure/" + hookToken, r},
+		{"PUT azure", http.MethodPut, "/hooks/azure/" + hookToken, r},
+		{"unknown source", http.MethodPost, "/hooks/foo/x", r},
+		{"extra segment", http.MethodPost, "/hooks/azure/x/y", r},
+		{"no token", http.MethodPost, "/hooks/azure/", r},
+		{"hooks root", http.MethodPost, "/hooks/", r},
+		{"bare hooks", http.MethodGet, "/hooks", r},
+		{"bare hooks POST", http.MethodPost, "/hooks", r},
+		{"double slash", http.MethodPost, "/hooks/azure//" + hookToken, r},
+		{"dot segment", http.MethodPost, "/hooks/azure/./" + hookToken, r},
+		{"dot-dot segment", http.MethodPost, "/hooks/x/../azure/" + hookToken, r},
+		{"leading double slash", http.MethodPost, "//hooks/azure/" + hookToken, r},
+		{"trailing slash", http.MethodPost, "/hooks/azure/" + hookToken + "/", r},
+		{"escaped slash in token", http.MethodPost, "/hooks/azure/a%2Fb", r},
+		{"escaped dot-dot token", http.MethodPost, "/hooks/azure/%2E%2E", r},
+		{"escaped hooks segment", http.MethodPost, "/hooks%2Fazure%2F" + hookToken, r},
+		// The mux cleans the escaped path, so these reach /hooks only in its
+		// view, not in the decoded path's.
+		{"escaped slash then dot-dot POST", http.MethodPost, "/a%2Fb/../hooks/azure/" + hookToken, r},
+		{"escaped slash then dot-dot GET", http.MethodGet, "/a%2Fb/../hooks/azure/" + hookToken, r},
+		{"escaped slash then bare hooks", http.MethodGet, "/a%2Fb/../hooks", r},
+		{"escaped slash then escaped hooks", http.MethodPost, "/a%2Fb/../%68ooks/azure/T", r},
+		{"no hook routes", http.MethodPost, "/hooks/azure/" + hookToken, bare},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			flag := &readFlag{}
+			req := httptest.NewRequest(tt.method, tt.target, flag)
+			rec := httptest.NewRecorder()
+			tt.router.ServeHTTP(rec, req)
+
+			h := rec.Header()
+			got := hookResponse{
+				status:       rec.Code,
+				body:         body(t, rec),
+				contentType:  h.Get("Content-Type"),
+				connection:   h.Get("Connection"),
+				cacheControl: h.Get("Cache-Control"),
+			}
+			if got != want {
+				t.Errorf("response = %+v, want %+v", got, want)
+			}
+			if flag.read {
+				t.Error("the request body was read")
+			}
+		})
+	}
+}
+
+func TestHookFallbackClosesConnection(t *testing.T) {
+	t.Parallel()
+
+	r, _ := newTestRouter(t, true, nil)
+	srv := httptest.NewServer(r)
+	t.Cleanup(srv.Close)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/hooks/foo/x", strings.NewReader(`{"a":1}`))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("status = %d, want 404", resp.StatusCode)
+	}
+	if !resp.Close {
+		t.Error("response does not close the connection")
+	}
+}
+
+func TestHookNotFoundStalledBodyClosesConnection(t *testing.T) {
+	t.Parallel()
+
+	// net/http drains up to 256 KiB of an unread body after the handler,
+	// whatever Connection header the response has, so a client that
+	// declares a body and never sends it must not hold the connection (ADR
+	// 0012 §7).
+	r, _ := newTestRouter(t, true, nil)
+	srv := httptest.NewServer(r)
+	t.Cleanup(srv.Close)
+
+	tests := []struct{ name, method, target string }{
+		{"gate, GET", http.MethodGet, "/hooks/azure/x"},
+		{"gate, dot segment", http.MethodPost, "/hooks/azure/./x"},
+		{"fallback, no hook routes", http.MethodPost, "/hooks/azure/" + hookToken},
+		{"fallback, unknown source", http.MethodPost, "/hooks/foo/x"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer func() { _ = conn.Close() }()
+			if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatalf("set deadline: %v", err)
+			}
+			if _, err := fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: ops.example.test\r\n"+
+				"Content-Length: 1000\r\n\r\n", tt.method, tt.target); err != nil {
+				t.Fatalf("write request: %v", err)
+			}
+			br := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("read response: %v", err)
+			}
+			if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+				t.Fatalf("read response body: %v", err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				t.Errorf("status = %d, want 404", resp.StatusCode)
+			}
+			if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
+				t.Errorf("the server did not close the connection after the 404: %v", err)
 			}
 		})
 	}

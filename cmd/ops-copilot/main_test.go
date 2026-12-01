@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,7 +24,10 @@ import (
 
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/extractor"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/clock"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/jobs"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/logging"
+	"github.com/daniel-vuky/ops-copilot/internal/secretfilter"
 )
 
 // waitTimeout bounds every wait in these tests.
@@ -859,5 +863,131 @@ func TestServeSignallingServeReturnsFirst(t *testing.T) {
 	case <-stopping:
 		t.Error("stopping closed after serve returned")
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// exampleGitHubToken is a synthetic value in the GitHub token format, for
+// the job error scrub tests.
+const exampleGitHubToken = "ghp_EXAMPLE0example1EXAMPLE2example3" //nolint:gosec // G101: a synthetic value, not a credential
+
+// TestScrubJobError checks the scheduler's scrub of ADR 0012 §13: URL user
+// info, paths and queries go first (jobs.ScrubURLs), then the secret
+// filter with no exemption, and a filter failure stores the fixed text.
+func TestScrubJobError(t *testing.T) {
+	const ghToken = exampleGitHubToken
+	tests := []struct {
+		name     string
+		in       string
+		want     []string
+		mustOmit []string
+	}{
+		{
+			name:     "url then secret",
+			in:       "fetch https://bot:example-pass@git.example.test/acme/pay?ref=main failed: " + ghToken,
+			want:     []string{"fetch https://git.example.test failed: ", "[REDACTED:github_token]"},
+			mustOmit: []string{"example-pass", "acme/pay", "ref=main", ghToken},
+		},
+		{
+			name:     "secret-named value",
+			in:       "upstream said password=example-secret-value; retrying",
+			want:     []string{"upstream said password=", "; retrying"},
+			mustOmit: []string{"example-secret-value"},
+		},
+		{
+			name: "plain text unchanged",
+			in:   "database is locked",
+			want: []string{"database is locked"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := scrubJobError(tt.in)
+			for _, w := range tt.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("scrubJobError(%q) = %q, want it to hold %q", tt.in, got, w)
+				}
+			}
+			for _, o := range tt.mustOmit {
+				if strings.Contains(got, o) {
+					t.Errorf("scrubJobError(%q) = %q, still holds %q", tt.in, got, o)
+				}
+			}
+		})
+	}
+	if got := scrubJobError(strings.Repeat("x", secretfilter.MaxInput+1)); got != errorTextWithheld {
+		t.Errorf("scrubJobError(input the filter refuses) = %.40q..., want %q", got, errorTextWithheld)
+	}
+}
+
+// TestSchedulerScrubsJobErrors checks that the scheduler run builds
+// (newScheduler) stores and logs a failed job's error through
+// scrubJobError (ADR 0006 §7, ADR 0012 §13).
+func TestSchedulerScrubsJobErrors(t *testing.T) {
+	const (
+		kind    = "test.scrub"
+		ghToken = exampleGitHubToken
+	)
+	logs := &lockedBuffer{}
+	db := openE2EDB(t)
+	sched := newScheduler(db, clock.System{}, logging.New(logs, slog.LevelDebug))
+	err := sched.Register(jobs.Kind{
+		Name:    kind,
+		NoRetry: true,
+		Handler: func(context.Context, jobs.Job) error {
+			return errors.New("push https://bot:example-pass@git.example.test/acme/pay failed: " + ghToken)
+		},
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	ctx := context.Background()
+	if err := sched.Recover(ctx); err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	runCtx, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- sched.Run(runCtx) }()
+	halt := sync.OnceFunc(func() {
+		stop()
+		if err := <-done; err != nil {
+			t.Errorf("scheduler: %v", err)
+		}
+	})
+	defer halt()
+	var id int64
+	err = db.Write(ctx, func(ctx context.Context) error {
+		var err error
+		id, err = sched.Enqueue(ctx, kind, nil)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	// Allowed poll: the job runs on the scheduler.
+	deadline := time.Now().Add(extractWait)
+	var row jobs.Row
+	for {
+		var found bool
+		row, found, err = sched.Get(ctx, kind, id)
+		if err != nil || !found {
+			t.Fatalf("get job %d: found %v, %v", id, found, err)
+		}
+		if row.State == jobs.StateFailed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("job %d still %s after %s", id, row.State, extractWait)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(row.LastError, "https://git.example.test failed: [REDACTED:github_token]") {
+		t.Errorf("stored error %q, want the URL scrubbed and the token redacted", row.LastError)
+	}
+	halt() // every log line is written
+	for _, secret := range []string{ghToken, "example-pass", "acme/pay"} {
+		if strings.Contains(row.LastError, secret) || strings.Contains(logs.String(), secret) {
+			t.Errorf("the stored error or the logs hold %q", secret)
+		}
 	}
 }

@@ -1,10 +1,14 @@
 package httpserver
 
 import (
+	"bufio"
+	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"strings"
 	"testing"
@@ -205,27 +209,372 @@ func TestAccessLogPathCleanedAndCut(t *testing.T) {
 func TestLogPath(t *testing.T) {
 	t.Parallel()
 
-	long := "/" + strings.Repeat("é", 1000) // 2001 bytes
+	// long is one percent-encoded run in the target, so it is masked (the
+	// accepted cost of ADR 0013 §8); dotted has no run, so it is cut.
+	long := "/" + strings.Repeat("é", 1000)      // 2001 bytes
+	dotted := "/ab" + strings.Repeat("é.", 1000) // 3003 bytes
+	// cutPrefix puts the token across maxLoggedPath: a cut before the mask
+	// would log its first 23 characters.
+	cutPrefix := "/" + strings.Repeat("a/", 500) // 1001 bytes
 	tests := []struct {
-		raw  string
-		want string
+		raw, pattern string
+		want         string
 	}{
-		{"/hooks/abc", redactedHooksPath},
-		{"/hooks", redactedHooksPath},
-		{"//hooks/abc", redactedHooksPath},
-		{"/hooks/abc/../../x", redactedHooksPath},
-		{"/api/hooks/x", redactedHooksPath},
-		{"/hooksx/abc", "/hooksx/abc"},
-		{"", "/"},
-		{"/a//b/", "/a/b"},
-		{long, long[:1023]}, // cut on a rune boundary: 1 + 511*2 bytes
+		{"/hooks/abc", "/hooks/", redactedHooksPath},
+		{"/hooks", "", redactedHooksPath},
+		{"//hooks/abc", "", redactedHooksPath},
+		{"/hooks/abc/../../x", "", redactedHooksPath},
+		{"/api/hooks/x", "/api/", redactedHooksPath},
+		{"/hooksx/abc", "/", "/hooksx/abc"},
+		{"/api/webhooks", "GET /api/webhooks", "/api/webhooks"},
+		{"/docs/git-hooks", "/", "/docs/git-hooks"},
+		// ADR 0012 §9: raw is decoded once by net/http, so a whitespace,
+		// quote, '?' or '#' in it would end the process logger's redaction
+		// before the token; a hooks word in any case or encoding is enough.
+		{"/HOOKS/azure/ tok", "/", redactedHooksPath},
+		{"/Hooks/azure/\ttok", "/", redactedHooksPath},
+		{"/%68ooks/azure/ tok", "/", redactedHooksPath},
+		{"/%2568ooks/azure/#tok", "/", redactedHooksPath},
+		{"/hooks /azure/tok", "/", redactedHooksPath},
+		{"/hooks?/azure/tok", "/", redactedHooksPath},
+		{"/x\"hooks\"/azure/tok", "/", redactedHooksPath},
+		{"/x/%" + strings.Repeat("25", 9) + "68ooks/azure/tok", "/", redactedHooksPath},
+		// ADR 0012 §9: the source is kept only when the route pattern is one
+		// of the two hook routes.
+		{"/hooks/newrelic/abc", HookPatternNewRelic, "/hooks/newrelic/[redacted]"},
+		{"/hooks/azure/abc", HookPatternAzure, "/hooks/azure/[redacted]"},
+		{"/hooks/azure/abc", "/hooks/", redactedHooksPath},
+		{"/hooks/newrelic/abc", "", redactedHooksPath},
+		{"/hooks/azure/abc", "POST /hooks/azure/{x}", redactedHooksPath},
+		{"/hooks/azure/abc", "GET /hooks/azure/{token}", redactedHooksPath},
+		// ADR 0013 §8: in every other path, every run of 43 or more
+		// base64url characters (a token's length), anywhere in the path
+		// after the same decoding, is written as "[redacted]".
+		{"/hooks./azure/" + hookToken, "/", "/hooks./azure/[redacted]"},
+		{"/hook/azure/" + hookToken, "/", "/hook/azure/[redacted]"},
+		{"/webhooks/azure/" + hookToken, "/", "/webhooks/azure/[redacted]"},
+		{"/api/webhooks/azure/" + hookToken, "/api/", "/api/webhooks/azure/[redacted]"},
+		{"/hook/azure/" + hookToken + "/", "/", "/hook/azure/[redacted]"},
+		{"/hook/azure/" + hookToken + ".", "/", "/hook/azure/[redacted]."},
+		// Sent as %22<token>%22: the run is caught in the target, where '%'
+		// is a run character, so the escapes go with the token.
+		{"/hook/azure/\"" + hookToken + "\"", "/", "/hook/azure/[redacted]"},
+		{"/hook/azure" + hookToken, "/", "/hook/[redacted]"},
+		{"/hook/azure/" + hookToken + "x", "/", "/hook/azure/[redacted]"},
+		{"/hook/azure/%5A" + hookToken[1:], "/", "/hook/azure/[redacted]"},
+		// Sent as /hook%252Fazure%252F<token>: one run in the target.
+		{"/hook%2Fazure%2F" + hookToken, "/", "/[redacted]"},
+		// A stray '%' before a token that starts with hex digits: the run
+		// is masked before decoding could eat part of it.
+		{"/hook/azure/%" + hexHookToken, "/", "/hook/azure/[redacted]"},
+		{"/hook/azure/%2" + hexHookToken, "/", "/hook/azure/[redacted]"},
+		{"/webhooks/azure/%25" + hexHookToken, "/", "/webhooks/azure/[redacted]"},
+		{"/hook/azure/" + hookToken[:42], "/", "/hook/azure/" + hookToken[:42]},
+		{"/hook/azure/" + hookToken[:42] + ".", "/", "/hook/azure/" + hookToken[:42] + "."},
+		// The mask runs before the cut, so the cut never leaves a shorter
+		// run of a token.
+		{cutPrefix + hookToken, "/", cutPrefix + "[redacted]"},
+		{"", "/", "/"},
+		{"/a//b/", "/", "/a/b"},
+		{long, "/", "/[redacted]"},
+		{dotted, "/", dotted[:1023]}, // cut on a rune boundary: 3 + 340*3 bytes
 	}
 	for _, tt := range tests {
-		t.Run(tt.raw, func(t *testing.T) {
+		t.Run(tt.raw+" "+tt.pattern, func(t *testing.T) {
 			t.Parallel()
 
-			if got := logPath(tt.raw); got != tt.want {
-				t.Errorf("logPath(%q) = %q, want %q", tt.raw, got, tt.want)
+			// The target a client would send for this path.
+			target := (&url.URL{Path: tt.raw}).EscapedPath()
+			if got := logPath(target, tt.raw, tt.pattern); got != tt.want {
+				t.Errorf("logPath(%q, %q, %q) = %q, want %q", target, tt.raw, tt.pattern, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestLogPathRawTarget checks stage 0 of ADR 0013 §8: runs of 43 or more
+// base64url characters are looked for in the request target as received,
+// before net/http's own decode. A bare '%' before a token whose first
+// characters are hex digits is decoded by net/http into one byte, leaving
+// only 41 or 42 of its characters in the path; the raw target still holds the
+// whole run.
+func TestLogPathRawTarget(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, target, raw, want string
+	}{
+		{"bare percent", "/hook/azure/%" + hexHookToken, "/hook/azure/\xab" + hexHookToken[2:], "/hook/azure/[redacted]"},
+		{"bare percent 2", "/hook/azure/%2" + hexHookToken, "/hook/azure/*" + hexHookToken[1:], "/hook/azure/[redacted]"},
+		{"bare percent under webhooks", "/webhooks/azure/%" + hexHookToken + "/x",
+			"/webhooks/azure/\xab" + hexHookToken[2:] + "/x", "/webhooks/azure/[redacted]/x"},
+		{"run in the target, more escapes after", "/hook//azure/%" + hexHookToken + "/%2541",
+			"/hook//azure/\xab" + hexHookToken[2:] + "/%41", "/hook/azure/[redacted]/A"},
+		{"no run in the target", "/a/%41b", "/a/Ab", "/a/Ab"},
+		{"run with an escape in the target", "/x/" + hookToken[:21] + "%41" + hookToken[22:],
+			"/x/" + hookToken[:21] + "A" + hookToken[22:], "/x/[redacted]"},
+		// '%' counts as a run character in the target (ADR 0013 §8): a stray
+		// '%' that net/http decodes with the token's own hex digits shortens
+		// every decoded run below 43, and the decoded byte that is logged
+		// would give the eaten digits back.
+		{"stray percent, escaped token character", "/x/%" + hexHookToken[:2] + escByte(hexHookToken[2]) + hexHookToken[3:], "", "/x/[redacted]"},
+		{"stray percent 2, escaped token character", "/x/%2" + hexHookToken[:2] + escByte(hexHookToken[2]) + hexHookToken[3:], "", "/x/[redacted]"},
+		{"stray percent inside the token", "/x/" + hexHookToken[:20] + "%" + hexHookToken[20:], "", "/x/[redacted]"},
+		{"stray percent, decoded byte joins the run", "/x/" + hexHookToken[:6] + "%" + hexHookToken[6:8] + escByte(hexHookToken[8]) + hexHookToken[9:], "", "/x/[redacted]"},
+		{"stray percent, decoded byte joins the run unescaped", "/x/" + hexHookToken[:6] + "%" + hexHookToken[6:], "", "/x/[redacted]"},
+		// The accepted cost: a long percent-encoded name is masked.
+		{"percent-encoded Vietnamese slug", "/docs/" + url.PathEscape(viSlug), "", "/docs/[redacted]"},
+		// Paths with no run of 43 log as before.
+		{"42 characters", "/x/" + hookToken[:42], "", "/x/" + hookToken[:42]},
+		{"root", "/", "", "/"},
+		{"projects", "/projects", "", "/projects"},
+		{"api webhooks", "/api/webhooks/azure", "", "/api/webhooks/azure"},
+		{"short escapes", "/a%20b/c%2Fd", "", "/a b/c/d"},
+		{"encoded e acute", "/caf%C3%A9", "", "/caf\u00e9"},
+		{"dots and slashes", "/x/../y//z/", "", "/y/z"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw := tt.raw
+			if raw == "" {
+				// The path net/http decodes from the target.
+				u, err := url.ParseRequestURI(tt.target)
+				if err != nil {
+					t.Fatalf("parse %q: %v", tt.target, err)
+				}
+				raw = u.Path
+			}
+			got := logPath(tt.target, raw, "/")
+			if got != tt.want {
+				t.Errorf("logPath(%q, %q) = %q, want %q", tt.target, raw, got, tt.want)
+			}
+			if strings.Contains(tt.want, redactedMark) {
+				for i := 0; i+12 <= len(hexHookToken); i++ {
+					if strings.Contains(got, hexHookToken[i:i+12]) || strings.Contains(got, hookToken[i:i+12]) {
+						t.Errorf("logPath(%q) = %q keeps a piece of the token at offset %d", tt.target, got, i)
+						break
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestRequestTargetPath checks where stage 0 of ADR 0013 §8 is read from:
+// the path part of the request target as received, the path after the
+// authority for an absolute-form target, and the escaped path when the target
+// is empty or has no path to read.
+func TestRequestTargetPath(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, requestURI, want string
+	}{
+		{"origin form", "/hook/azure/%" + hexHookToken + "?q=1", "/hook/azure/%" + hexHookToken},
+		{"no query", "/a/b", "/a/b"},
+		{"absolute form", "http://example.test/hook/azure/%" + hexHookToken + "?q=" + hexHookToken,
+			"/hook/azure/%" + hexHookToken},
+		{"absolute form without a path", "http://example.test?q=1", ""},
+		{"empty falls back", "", "/a/%25b"},
+		{"asterisk falls back", "*", "/a/%25b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			r := httptest.NewRequest(http.MethodGet, "/a/%25b", nil)
+			r.RequestURI = tt.requestURI
+			if got := requestTargetPath(r); got != tt.want {
+				t.Errorf("requestTargetPath(RequestURI %q) = %q, want %q", tt.requestURI, got, tt.want)
+			}
+		})
+	}
+
+	// Targets that are neither origin-form nor "scheme://" form, read by
+	// net/http itself. Their path holds a byte that is not a valid path
+	// encoding, so r.URL.EscapedPath() would re-encode the decoded path and
+	// lose the escapes as sent: stage 0 must still see them.
+	parsed := []struct {
+		name, method, target, want string
+		// noRequestURI clears RequestURI after parsing.
+		noRequestURI bool
+	}{
+		{"scheme without slashes", http.MethodGet, "foo:/{/a%41", "/{/a%41", false},
+		{"connect authority with a path", http.MethodConnect, "h:1/{/a%41", "/{/a%41", false},
+		{"scheme slashes inside the path", http.MethodGet, "foo:/a://b/{/c%41", "/a://b/{/c%41", false},
+		{"stray percent before a token", http.MethodGet, "foo:/{/x/" + hexHookToken[:6] + "%" + hexHookToken[6:],
+			"/{/x/" + hexHookToken[:6] + "%" + hexHookToken[6:], false},
+		{"empty request URI", http.MethodGet, "foo:/{/a%41", "/{/a%41", true},
+	}
+	for _, tt := range parsed {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw := tt.method + " " + tt.target + " HTTP/1.1\r\nHost: example.test\r\n\r\n"
+			r, err := http.ReadRequest(bufio.NewReader(strings.NewReader(raw)))
+			if err != nil {
+				t.Fatalf("read %s %s: %v", tt.method, tt.target, err)
+			}
+			if tt.noRequestURI {
+				r.RequestURI = ""
+			}
+			if got := requestTargetPath(r); got != tt.want {
+				t.Errorf("requestTargetPath(%s %s) = %q, want %q", tt.method, tt.target, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestAccessLogMasksRawTargetRun sends a bare '%' before a hex-leading
+// token through the access log: the line must not hold the token's tail
+// (ADR 0013 §8).
+func TestAccessLogMasksRawTargetRun(t *testing.T) {
+	t.Parallel()
+
+	r, buf := newTestRouter(t, true, nil)
+	serve(r, http.MethodGet, "/hook/azure/%"+hexHookToken, nil)
+	lines := accessLines(logLines(t, buf))
+	if len(lines) != 1 {
+		t.Fatalf("got %d access-log lines, want 1", len(lines))
+	}
+	if got, _ := lines[0]["path"].(string); got != "/hook/azure/[redacted]" {
+		t.Errorf("path = %q, want %q", got, "/hook/azure/[redacted]")
+	}
+	if strings.Contains(buf.String(), hexHookToken[2:18]) {
+		t.Errorf("the log holds part of the token: %s", buf.String())
+	}
+}
+
+// TestAccessLogRedactsHooksBeforeTerminators sends hook paths in another case
+// or encoding with an escaped whitespace, quote, '?' or '#' before the token,
+// which net/http decodes into the path: the access log must write
+// "/hooks/[redacted]", never the token after the terminator (ADR 0012 §9).
+func TestAccessLogRedactsHooksBeforeTerminators(t *testing.T) {
+	t.Parallel()
+
+	prefixes := []string{
+		"/HOOKS/azure/", "/Hooks/newrelic/", "/%2568ooks/azure/", "/%252568ooks/azure/",
+		"/hooks%20/azure/", "/hooks%3F/azure/", "/x%23hooks%22/azure/", "/hooks/azure/",
+	}
+	for _, prefix := range prefixes {
+		for _, esc := range []string{"%20", "%09", "%22", "%3F", "%23"} {
+			for _, method := range []string{http.MethodPost, http.MethodGet} {
+				target := prefix + esc + hookToken
+				t.Run(method+" "+target, func(t *testing.T) {
+					t.Parallel()
+
+					r, buf := newHookRouter(t)
+					serve(r, method, target, nil)
+
+					if strings.Contains(buf.String(), hookToken[:16]) || strings.Contains(buf.String(), hookToken[27:]) {
+						t.Errorf("log contains the hook token: %s", buf.String())
+					}
+					lines := accessLines(logLines(t, buf))
+					if len(lines) != 1 {
+						t.Fatalf("got %d access-log lines, want 1", len(lines))
+					}
+					// A POST whose escaped path is clean reaches the hook
+					// route, which refuses the token; the source is then kept.
+					want := redactedHooksPath
+					if lines[0]["route"] == HookPatternAzure {
+						want = "/hooks/azure/" + redactedMark
+					}
+					if lines[0]["path"] != want {
+						t.Errorf("path = %v (route %v), want %s", lines[0]["path"], lines[0]["route"], want)
+					}
+				})
+			}
+		}
+	}
+}
+
+// hookToken is a synthetic webhook token: 43 base64url characters.
+const hookToken = "Zm9vYmFyLXN5bnRoZXRpYy10b2tlbi1mb3ItdGVzdHM" //nolint:gosec // G101: synthetic test value, not a credential
+
+// hexHookToken is a synthetic webhook token whose first characters are hex
+// digits, so a stray '%' before it decodes as an escape.
+const hexHookToken = "ab12cd34EXAMPLEhexLEADINGwebhookTOKEN000000" //nolint:gosec // G101: synthetic test value, not a credential
+
+// viSlug is a 15-character Vietnamese name: percent-encoded it is one run of
+// 54 characters.
+const viSlug = "\u0111\u01b0\u1eddng-ph\u1ed1-c\u1ed5-h\u00e0"
+
+// escByte returns the percent-escape of c, such as "%31" for '1'.
+func escByte(c byte) string {
+	return fmt.Sprintf("%%%02X", c)
+}
+
+// newHookRouter returns a test router with both hook routes registered, as
+// the monitoring adapter does, answering 503 like an accepted request.
+func newHookRouter(t *testing.T) (*Router, *bytes.Buffer) {
+	t.Helper()
+	r, buf := newTestRouter(t, true, nil)
+	accepted := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "60")
+		w.Header().Set("Connection", "close")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	r.Handle(HookPatternNewRelic, accepted)
+	r.Handle(HookPatternAzure, accepted)
+	return r, buf
+}
+
+func TestAccessLogHookRoutes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		method, target string
+		wantRoute      string
+		wantPath       string
+	}{
+		{http.MethodPost, "/hooks/newrelic/" + hookToken, HookPatternNewRelic, "/hooks/newrelic/[redacted]"},
+		{http.MethodPost, "/hooks/azure/" + hookToken, HookPatternAzure, "/hooks/azure/[redacted]"},
+		{http.MethodPost, "/hooks/azure/" + hookToken + "?x=1", HookPatternAzure, "/hooks/azure/[redacted]"},
+		// Everything else is refused by the hooks gate before the mux, so no
+		// route is set (ADR 0012 §7, §9).
+		{http.MethodPost, "/hooks/azure/" + url.PathEscape(hookToken+"/x"), "", redactedHooksPath},
+		{http.MethodGet, "/hooks/azure/" + hookToken, "", redactedHooksPath},
+		{http.MethodHead, "/hooks/newrelic/" + hookToken, "", redactedHooksPath},
+		{http.MethodPost, "/hooks/foo/" + hookToken, "", redactedHooksPath},
+		{http.MethodPost, "/hooks/AZURE/" + hookToken, "", redactedHooksPath},
+		{http.MethodPost, "/hooks/azure/" + hookToken + "/y", "", redactedHooksPath},
+		{http.MethodPost, "/hooks/azure/" + hookToken + "/", "", redactedHooksPath},
+		{http.MethodPost, "/hooks/azure//" + hookToken, "", redactedHooksPath},
+		{http.MethodPost, "/hooks/azure/./" + hookToken, "", redactedHooksPath},
+		{http.MethodPost, "/hooks/x/../azure/" + hookToken, "", redactedHooksPath},
+		{http.MethodPost, "//hooks/azure/" + hookToken, "", redactedHooksPath},
+		{http.MethodPost, "/hooks%2Fazure%2F" + hookToken, "", redactedHooksPath},
+		{http.MethodPost, "/a%2Fb/../hooks/azure/" + hookToken, "", redactedHooksPath},
+		{http.MethodGet, "/a%2Fb/../hooks/azure/" + hookToken, "", redactedHooksPath},
+		{http.MethodGet, "/a%2Fb/../hooks", "", redactedHooksPath},
+		{http.MethodPost, "/a%2Fb/../%68ooks/azure/" + hookToken, "", redactedHooksPath},
+		{http.MethodPost, "/hooks/azure/T-_k", HookPatternAzure, "/hooks/azure/[redacted]"},
+		{http.MethodPost, "/hooks/azure/", "", redactedHooksPath},
+		{http.MethodPost, "/hooks/" + hookToken, "", redactedHooksPath},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+" "+tt.target, func(t *testing.T) {
+			t.Parallel()
+
+			// The router logs through logging.New, so this checks the access
+			// log and the redactor of ADR 0012 §9 together.
+			r, buf := newHookRouter(t)
+			serve(r, tt.method, tt.target, nil)
+
+			if strings.Contains(buf.String(), hookToken) {
+				t.Errorf("log contains the hook token: %s", buf.String())
+			}
+			lines := accessLines(logLines(t, buf))
+			if len(lines) != 1 {
+				t.Fatalf("got %d access-log lines, want 1", len(lines))
+			}
+			if lines[0]["route"] != tt.wantRoute {
+				t.Errorf("route = %v, want %s", lines[0]["route"], tt.wantRoute)
+			}
+			if lines[0]["path"] != tt.wantPath {
+				t.Errorf("path = %v, want %s", lines[0]["path"], tt.wantPath)
 			}
 		})
 	}

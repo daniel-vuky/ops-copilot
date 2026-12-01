@@ -8,11 +8,11 @@ import {
 } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UserProvider } from "../auth/UserContext";
-import { mockFetch, never, testMe } from "../test/fetch";
+import { json, mockFetch, never, testMe } from "../test/fetch";
 import { queryClient } from "./queryClient";
 import { routes } from "./router";
 
-// Screens that load data (Knowledge) stay loading: no request is answered.
+// Screens that load data (Knowledge, Projects) stay loading: no request is answered.
 beforeEach(() => {
   mockFetch(() => never());
 });
@@ -44,8 +44,6 @@ describe("routes", () => {
     ["/investigations/42", "Operate", "Investigation", "42"],
     ["/cve", "Operate", "CVE"],
     ["/cve/findings/7", "Operate", "CVE finding", "7"],
-    ["/projects", "Configure", "Projects"],
-    ["/settings", "Configure", "Settings"],
   ];
 
   it.each(table)("%s renders %s / %s in the shell", (path, section, title, id) => {
@@ -70,6 +68,71 @@ describe("routes", () => {
     expect(document.title).toBe("Knowledge · Ops Copilot");
     expect(screen.getByRole("heading", { level: 2, name: "Add documents" })).toBeInTheDocument();
     expect(screen.queryByText("This screen is not built yet.")).toBeNull();
+  });
+
+  it("/projects renders the Projects screen in the shell", async () => {
+    const calls = mockFetch((url) =>
+      url === "/api/projects"
+        ? json(200, {
+            projects: [
+              {
+                id: 1,
+                name: "Unassigned",
+                builtin: true,
+                newrelic_app_count: 0,
+                resource_group_count: 0,
+                repository_count: 0,
+                recipient_count: 0,
+              },
+            ],
+          })
+        : never(),
+    );
+    const { container } = renderAt("/projects");
+
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Projects");
+    expect(crumb(container)?.textContent).toBe("Configure");
+    expect(document.title).toBe("Projects · Ops Copilot");
+    expect(await screen.findByText("Unassigned")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "New project" })).toBeInTheDocument();
+    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
+    expect(calls.map((c) => c.url)).toEqual(["/api/projects"]);
+  });
+
+  it("/settings renders the Settings screen in the shell", async () => {
+    const calls = mockFetch((url) => {
+      if (url === "/api/webhooks") {
+        return json(200, {
+          webhooks: [
+            { source: "newrelic", state: "not_set", path_hint: null, last_accepted_at: null },
+            { source: "azure", state: "not_set", path_hint: null, last_accepted_at: null },
+          ],
+          display_tz: "UTC",
+        });
+      }
+      return url === "/api/projects/1"
+        ? json(200, {
+            id: 1,
+            name: "Unassigned",
+            builtin: true,
+            newrelic_apps: [],
+            resource_groups: [],
+            repositories: [],
+            recipients: [],
+            created_at: "1970-01-01T00:00:00Z",
+            updated_at: "1970-01-01T00:00:00Z",
+          })
+        : never();
+    });
+    const { container } = renderAt("/settings");
+
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Settings");
+    expect(crumb(container)?.textContent).toBe("Configure");
+    expect(document.title).toBe("Settings · Ops Copilot");
+    expect(await screen.findByText("New Relic")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "Webhooks" })).toBeInTheDocument();
+    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
+    expect(calls.map((c) => c.url).sort()).toEqual(["/api/projects/1", "/api/webhooks"]);
   });
 
   it("/knowledge/documents/:documentId renders the document page in the shell", () => {
@@ -171,7 +234,7 @@ describe("error boundary", () => {
     expect(title).toHaveFocus();
     expect(nav()).toBe(navBefore);
     expect(screen.queryByText("Something went wrong")).toBeNull();
-    expect(screen.getByText("This screen is not built yet.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "New project" })).toBeInTheDocument();
   });
 
   it("falls back to a static message when the shell itself fails", () => {

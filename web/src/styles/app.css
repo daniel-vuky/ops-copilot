@@ -121,3 +121,49 @@ body { margin: 0; }
 .oc-doc-focus:focus { outline: none; }
 .oc-doc-page-t { margin: 0 0 8px; font-size: var(--text-sm, 13px); font-weight: 600; overflow-wrap: anywhere; }
 .oc-doc-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-sans), system-ui, sans-serif; font-size: var(--text-sm, 13px); line-height: 1.6; }
+
+/* An empty role="status" region stays in the accessibility tree, so what is
+   later put in it is announced; it is taken out of the layout (and a flex
+   gap) the way .sr is, never removed from that tree. */
+.oc-pj-status:empty, .oc-st-status:empty, .oc-st-copied:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+
+/* ---------- Projects (design/ui/Projects.dc.html) ---------- */
+.oc-pj-list { list-style: none; margin: 0; padding: 0; }
+.oc-pj-row { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.oc-pj-name { overflow-wrap: anywhere; }
+.oc-pj-skel { display: flex; flex-direction: column; gap: 10px; }
+/* Focused by script after a create; it is not a control. */
+.oc-pj-title { overflow-wrap: anywhere; }
+.oc-pj-title:focus { outline: none; }
+.oc-pj-body { display: flex; flex-direction: column; gap: 12px; }
+.oc-pj-status p, .oc-pj-form-err, .oc-pj-note { margin: 0; overflow-wrap: anywhere; }
+.oc-pj-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 14px; }
+.oc-pj-wide { grid-column: 1 / -1; }
+.oc-pj-tag { margin-left: 4px; }
+.oc-pj-lines { resize: vertical; }
+/* The error is a span in .field, so it needs .field > .oc-pj-err (0,2,0) to
+   beat .field > span (0,1,1) of oc-glass.css and keep the danger colour. */
+.field > .oc-pj-err { color: var(--danger-fg, #B91C1C); font-weight: 500; overflow-wrap: anywhere; }
+
+/* ---------- Settings (design/ui/Settings.dc.html) ---------- */
+.oc-st-list { list-style: none; margin: 0; padding: 0; }
+.oc-st-hint { display: block; overflow-wrap: anywhere; }
+.oc-st-skel { display: flex; flex-direction: column; gap: 10px; }
+.oc-st-problem { margin: 0; padding: 12px 20px 0; overflow-wrap: anywhere; }
+.oc-st-form { display: flex; flex-direction: column; gap: 12px; }
+.oc-st-form .oc-st-problem { padding: 0; }
+.oc-st-status p { margin: 0; }
+.oc-st-lines { resize: vertical; }
+/* The error is a span in .field, so it needs .field > .oc-st-err (0,2,0) to
+   beat .field > span (0,1,1) and .hint, whatever the source order. */
+.field > .oc-st-err { color: var(--danger-fg, #B91C1C); font-weight: 500; overflow-wrap: anywhere; }
+.oc-st-actions { justify-content: flex-end; }
+/* The one-time URL dialog sits at the end of <body>, outside .oc-main's
+   containment, so its fixed overlay covers the viewport; the host keeps the
+   .oc-root type and focus rules without the ground's height or background. */
+.oc-root.oc-dialog-host { min-height: 0; background: none; }
+.oc-st-dialog-text { margin: 0; }
+.oc-st-url { white-space: pre-wrap; overflow-wrap: anywhere; }
+.oc-st-copied p { margin: 0; }
+/* Focused by script when a click inside it lands on no control; it is not one. */
+.oc-st-dialog:focus { outline: none; }

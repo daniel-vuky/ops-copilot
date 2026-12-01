@@ -1,9 +1,10 @@
 // Command ops-copilot is the single Ops Copilot binary. With no argument it
 // loads its configuration from the environment, opens the SQLite store in
 // DATA_DIR, requeues the jobs a previous run left running, sweeps the upload
-// folder of files no document uses, and serves the public HTTP port, with
-// the embedded OAuth server and the embedded SPA for every UI path, beside
-// the job scheduler until SIGINT or SIGTERM. "ops-copilot version" prints
+// folder of files no document uses, loads the webhook tokens, and serves
+// the public HTTP port, with the embedded OAuth server, the project and
+// webhook routes and the embedded SPA for every UI path, beside the job
+// scheduler until SIGINT or SIGTERM. "ops-copilot version" prints
 // its version. "ops-copilot extract <type> <max text bytes>" is the
 // document extraction child of ADR 0008 §5.
 package main
@@ -32,6 +33,9 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/extractor"
 	knowhttp "github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/httpapi"
 	knowsqlite "github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/monitoring"
+	monhttp "github.com/daniel-vuky/ops-copilot/internal/monitoring/adapters/httpapi"
+	monsqlite "github.com/daniel-vuky/ops-copilot/internal/monitoring/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/oauth"
 	oauthhttp "github.com/daniel-vuky/ops-copilot/internal/oauth/adapters/httpapi"
 	oauthsqlite "github.com/daniel-vuky/ops-copilot/internal/oauth/adapters/sqlite"
@@ -41,6 +45,10 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/platform/config"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/jobs"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/logging"
+	"github.com/daniel-vuky/ops-copilot/internal/projects"
+	projhttp "github.com/daniel-vuky/ops-copilot/internal/projects/adapters/httpapi"
+	projsqlite "github.com/daniel-vuky/ops-copilot/internal/projects/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/secretfilter"
 	"github.com/daniel-vuky/ops-copilot/web"
 )
 
@@ -87,9 +95,9 @@ func main() {
 // after a clean shutdown or "version", 1 for a configuration error, a store
 // that fails to open (including a schema newer than this binary), a job
 // kind registration or recovery failure, an upload folder that cannot be
-// set up or swept, an HTTP handler setup failure, a listen error, a server
-// or shutdown error, a scheduler error or a store close error, 2 for a
-// usage error.
+// set up or swept, webhook tokens that cannot be loaded, an HTTP handler
+// setup failure, a listen error, a server or shutdown error, a scheduler
+// error or a store close error, 2 for a usage error.
 //
 // "extract" is dispatched before the configuration is read: it raises the
 // process's oom_score_adj and returns extractor.Run's status for the file
@@ -151,7 +159,7 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 	}()
 	logger.LogAttrs(ctx, slog.LevelInfo, "store opened", slog.String("path", db.Path()))
 
-	sched := jobs.New(sqlite.NewJobStore(db), db, jobs.Options{Clock: clock.System{}, Logger: logger})
+	sched := newScheduler(db, clock.System{}, logger)
 	// The OAuth server's recurring cleanup kind is registered here, before
 	// knowledgeDeps runs sched.Recover (ADR 0006 §5, ADR 0011 §10).
 	oauthSvc := newOAuthService(cfg, db, clock.System{}, logger)
@@ -161,11 +169,14 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 	}
 	docs, err := knowledgeDeps(ctx, cfg, db, sched, logger)
 	if err != nil {
-		var se *startError
-		if !errors.As(err, &se) {
-			se = &startError{msg: "start failed", err: err}
-		}
-		logger.LogAttrs(ctx, slog.LevelError, se.msg, slog.Any("error", se.err))
+		logStartError(ctx, logger, err)
+		return exitError
+	}
+	// Loaded before the listener opens, so the hook routes never refuse a
+	// stored token (ADR 0012 §7).
+	hooks, err := monitoringDeps(ctx, cfg, db, clock.System{}, logger)
+	if err != nil {
+		logStartError(ctx, logger, err)
 		return exitError
 	}
 
@@ -193,10 +204,12 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 			Clock:        clock.System{},
 			Logger:       logger,
 		}),
-		UI:        ui,
-		Knowledge: docs,
-		OAuth:     oauthSvc,
-		Stopping:  stopping,
+		UI:         ui,
+		Knowledge:  docs,
+		OAuth:      oauthSvc,
+		Projects:   newProjectsService(cfg, db, clock.System{}),
+		Monitoring: hooks,
+		Stopping:   stopping,
 	})
 	if err != nil {
 		logger.LogAttrs(ctx, slog.LevelError, "http handler setup failed", slog.Any("error", err))
@@ -247,6 +260,14 @@ type httpDeps struct {
 	// OAuth is the embedded OAuth server (ADR 0011), built on the same
 	// Config.PublicURL by newOAuthService; nil mounts no OAuth route.
 	OAuth *oauth.Service
+	// Projects is served under /api/projects (ADR 0012 §4); nil mounts no
+	// project route.
+	Projects *projects.Service
+	// Monitoring is the webhook service (ADR 0012 §5–§8), already loaded:
+	// it serves the admin API under /api/webhooks and the two hook routes
+	// under /hooks/. nil mounts neither, and every /hooks/ path answers the
+	// router's hook 404.
+	Monitoring *monitoring.Service
 	// Stopping is closed when the server starts to shut down, so drains
 	// of refused /api bodies stop at once (ADR 0009 §3); nil means never.
 	Stopping <-chan struct{}
@@ -256,10 +277,13 @@ type httpDeps struct {
 // the SPA, /healthz, the /oauth/google/* sign-in routes, the OAuth server's
 // metadata, /oauth/* and consent routes when d.OAuth is set (ADR 0011 §2,
 // each POST behind the 16 KiB body policy of httpserver.OAuthBodyLimits),
-// and all of /api behind the single guard (ADR 0007 §6), itself behind the
-// body policy of ADR 0009. The policy's drain limit is the largest /api
+// the two webhook routes when d.Monitoring is set (ADR 0012 §7), and all of
+// /api behind the single guard (ADR 0007 §6), itself behind the body
+// policy of ADR 0009: documents, projects and the webhooks admin API, each
+// when its service is set. The policy's drain limit is the largest /api
 // body bound: d.Knowledge's MaxBodyBytes, or knowledge.BodySlack without a
-// library, so a later /api route with a larger bound must raise it here.
+// library, which is above the 64 KiB of the project and webhook routes, so
+// a later /api route with a larger bound must raise it here.
 // Sessions live in d.DB; the login cookie is sealed with a key made here,
 // so one handler is built per process (ADR 0007 §3). It fails only when
 // that key cannot be made.
@@ -286,6 +310,12 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 		knowhttp.Register(signIn, d.Knowledge, d.Config.DisplayTZ)
 		drainLimit = d.Knowledge.MaxBodyBytes()
 	}
+	if d.Projects != nil {
+		projhttp.Register(signIn, d.Projects)
+	}
+	if d.Monitoring != nil {
+		monhttp.Register(signIn, d.Monitoring, d.Config.DisplayTZ)
+	}
 	api := httpserver.BodyLimits{
 		DrainLimit: drainLimit,
 		Base:       httpserver.DefaultBodyBase,
@@ -295,6 +325,9 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 	}.Wrap(signIn.API())
 	router := httpserver.NewRouter(d.Logger, d.Ready, httpserver.SPAHandler(d.UI), api)
 	signIn.RegisterOAuth(router)
+	if d.Monitoring != nil {
+		monhttp.RegisterHooks(router, d.Monitoring)
+	}
 	// Register uses httpserver.OAuthBodyLimits with the ADR 0009 §2 base
 	// and rate when BodyBase and BodyMinRate are left 0.
 	oauthhttp.Register(router, d.OAuth, svc, signIn, oauthhttp.Options{
@@ -320,6 +353,61 @@ func newOAuthService(cfg config.Config, db *sqlite.DB, clk clock.Clock, logger *
 	})
 }
 
+// newProjectsService returns the projects domain (ADR 0012 §1–§4) on db.
+// Report recipients pass the mail-recipient check of cfg's allowlist
+// (ADR 0012 §3).
+func newProjectsService(cfg config.Config, db *sqlite.DB, clk clock.Clock) *projects.Service {
+	return projects.NewService(projects.ServiceDeps{
+		Repo:         projsqlite.NewStore(db),
+		Tx:           db,
+		Clock:        clk,
+		ReceivesMail: newAllowlist(cfg).ReceivesMail,
+	})
+}
+
+// monitoringDeps returns the webhook service of ADR 0012 §5–§8 on db, with
+// cfg.PublicURL as the origin of its URLs, after loading the current token
+// of every source into memory (§7). Call it before the HTTP listener opens.
+// A load failure is a *startError.
+func monitoringDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, clk clock.Clock,
+	logger *slog.Logger,
+) (*monitoring.Service, error) {
+	svc := monitoring.NewService(monitoring.ServiceDeps{
+		Repo:      monsqlite.NewStore(db),
+		Tx:        db,
+		Clock:     clk,
+		PublicURL: cfg.PublicURL,
+		Logger:    logger,
+	})
+	if err := svc.Load(ctx); err != nil {
+		return nil, &startError{msg: "webhook token load failed", err: err}
+	}
+	return svc, nil
+}
+
+// errorTextWithheld is the job error text stored and logged when the
+// secret filter fails on it (ADR 0012 §13).
+const errorTextWithheld = "error text withheld"
+
+// newScheduler returns the job scheduler on db, whose error texts go
+// through scrubJobError before they are stored or logged (ADR 0006 §7,
+// ADR 0012 §13).
+func newScheduler(db *sqlite.DB, clk clock.Clock, logger *slog.Logger) *jobs.Scheduler {
+	return jobs.New(sqlite.NewJobStore(db), db, jobs.Options{Clock: clk, Logger: logger, Scrub: scrubJobError})
+}
+
+// scrubJobError is the scheduler's Options.Scrub (ADR 0012 §13): it removes
+// URL user info, paths and queries with jobs.ScrubURLs, then passes the
+// text through secretfilter.Text with no exemption. When the filter fails,
+// it returns errorTextWithheld, never the text.
+func scrubJobError(s string) string {
+	out, err := secretfilter.Text(jobs.ScrubURLs(s), secretfilter.Options{})
+	if err != nil {
+		return errorTextWithheld
+	}
+	return out
+}
+
 // newAllowlist returns the allowlist of cfg (ADR 0002 §1–2, ADR 0007 §1),
 // which web sign-in and the OAuth server both check.
 func newAllowlist(cfg config.Config) auth.Allowlist {
@@ -336,6 +424,16 @@ type startError struct {
 func (e *startError) Error() string { return e.msg + ": " + e.err.Error() }
 
 func (e *startError) Unwrap() error { return e.err }
+
+// logStartError logs err, a failed start step, under its *startError
+// message, or "start failed" for any other error.
+func logStartError(ctx context.Context, logger *slog.Logger, err error) {
+	var se *startError
+	if !errors.As(err, &se) {
+		se = &startError{msg: "start failed", err: err}
+	}
+	logger.LogAttrs(ctx, slog.LevelError, se.msg, slog.Any("error", se.err))
+}
 
 // knowledgeDeps builds the document library of ADR 0008 on db and sched
 // and prepares it for start, in this order: it registers the doc.extract

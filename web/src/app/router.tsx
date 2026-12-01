@@ -3,6 +3,8 @@ import { DocumentPage } from "../pages/DocumentPage";
 import { Knowledge } from "../pages/Knowledge";
 import { NotFound } from "../pages/NotFound";
 import { DetailPlaceholder, Placeholder } from "../pages/Placeholder";
+import { Projects } from "../pages/Projects";
+import { Settings } from "../pages/Settings";
 import { ErrorPanel } from "../shell/ErrorPanel";
 import { Layout, type RouteHandle } from "../shell/Layout";
 import { RootError } from "../shell/RootError";
@@ -53,8 +55,8 @@ export const routes: RouteObject[] = [
             element: <DocumentPage />,
             handle: handle("Operate", "Document"),
           },
-          { path: "projects", element: <Placeholder />, handle: handle("Configure", "Projects") },
-          { path: "settings", element: <Placeholder />, handle: handle("Configure", "Settings") },
+          { path: "projects", element: <Projects />, handle: handle("Configure", "Projects") },
+          { path: "settings", element: <Settings />, handle: handle("Configure", "Settings") },
           { path: "*", element: <NotFound />, handle: handle(null, "Page not found") },
         ],
       },

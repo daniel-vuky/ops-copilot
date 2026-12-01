@@ -58,4 +58,17 @@ describe("styles", () => {
       /\.oc-topbar \.topbar-r\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/,
     );
   });
+
+  it("app.css never hides an empty status region with display: none", () => {
+    // A live region with display: none leaves the accessibility tree, so the
+    // first message put in it may not be announced.
+    const css = readFileSync(appCSS, "utf8");
+    for (const cls of ["oc-pj-status", "oc-st-status", "oc-st-copied"]) {
+      const rules = css.match(new RegExp(`[^}]*\\.${cls}[^{]*\\{[^}]*\\}`, "g")) ?? [];
+      expect(rules.length).toBeGreaterThan(0);
+      for (const rule of rules) {
+        expect(rule).not.toMatch(/display:\s*none/);
+      }
+    }
+  });
 });

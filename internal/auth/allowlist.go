@@ -31,7 +31,8 @@ func (r Role) String() string {
 }
 
 // Allowlist decides whether a credential may be used (ADR 0002 §2, ADR 0007
-// §1). The zero value admits no one.
+// §1) and, through ReceivesMail, who may receive mail (ADR 0012 §3). The
+// zero value admits no one.
 type Allowlist struct {
 	emails  map[string]struct{}
 	domains map[string]struct{}
@@ -59,8 +60,8 @@ func NewAllowlist(emails, domains, admins []string) Allowlist {
 // RoleAdmin for an email in ADMIN_EMAILS and RoleMember otherwise. A refusal
 // returns ErrNotAllowed.
 //
-// It is not the mail-recipient check of ADR 0007 §1, which ignores hd and
-// never admits a credential.
+// It is not the mail-recipient check of ADR 0007 §1 (ReceivesMail), which
+// ignores hd and never admits a credential.
 func (a Allowlist) Check(email, hostedDomain string) (Role, error) {
 	e, ok := NormalizeEmail(email)
 	if !ok {
@@ -73,6 +74,26 @@ func (a Allowlist) Check(email, hostedDomain string) (Role, error) {
 		return RoleAdmin, nil
 	}
 	return RoleMember, nil
+}
+
+// ReceivesMail is the mail-recipient check of ADR 0007 §1 and ADR 0012 §3.
+// It reports whether email may receive mail: it is listed in ALLOWED_EMAILS,
+// or its domain is listed in ALLOWED_DOMAINS (no hd, and a subdomain does
+// not match its parent). Emails are compared after NormalizeEmail, so case
+// does not matter and a malformed or non-ASCII email receives nothing.
+// ADMIN_EMAILS plays no part. It never admits a credential: use Check for
+// that.
+func (a Allowlist) ReceivesMail(email string) bool {
+	e, ok := NormalizeEmail(email)
+	if !ok {
+		return false
+	}
+	if _, ok := a.emails[e]; ok {
+		return true
+	}
+	// NormalizeEmail guarantees exactly one "@".
+	_, listed := a.domains[e[strings.IndexByte(e, '@')+1:]]
+	return listed
 }
 
 // admitted reports whether the normalised email e is admitted with

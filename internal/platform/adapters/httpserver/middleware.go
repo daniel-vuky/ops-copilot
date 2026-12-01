@@ -22,9 +22,13 @@ const (
 	accessLogMessage = "http request"
 	// maxLoggedPath is the most bytes of a request path the access log keeps.
 	maxLoggedPath = 1024
-	// redactedHooksPath replaces every webhook path in the access log, since
-	// the webhook token is part of the path (ADR 0002).
-	redactedHooksPath = "/hooks/[redacted]"
+	// redactedMark replaces the webhook token, and anything else after the
+	// hooks segment, in the access log (ADR 0013 §8).
+	redactedMark = "[redacted]"
+	// redactedHooksPath replaces a webhook path in the access log when the
+	// request matched no hook route, since the webhook token is part of the
+	// path (ADR 0002 §14, ADR 0013 §8).
+	redactedHooksPath = "/hooks/" + redactedMark
 	// contentSecurityPolicy is the Content-Security-Policy of ADR 0002 §6,
 	// sent on every response.
 	contentSecurityPolicy = "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
@@ -109,7 +113,7 @@ func accessLog(next http.Handler) http.Handler {
 			attrs := []slog.Attr{
 				slog.String("method", r.Method),
 				slog.String("route", r.Pattern),
-				slog.String("path", logPath(r.URL.Path)),
+				slog.String("path", logPath(requestTargetPath(r), r.URL.Path, r.Pattern)),
 				slog.Int("status", status),
 				slog.Int64("bytes", rw.bytes),
 				slog.Float64("duration_ms", float64(time.Since(start).Microseconds())/1000),
@@ -125,27 +129,83 @@ func accessLog(next http.Handler) http.Handler {
 	})
 }
 
-// logPath returns the form of a request path that may be logged. Any path
-// that is, or may be routed or redirected to, a webhook is replaced by
-// redactedHooksPath. The rule is broad on purpose: it also redacts paths such
-// as /api/hooks, which the route field still identifies; UC-12 narrows it.
-// Other paths are cleaned, made valid UTF-8 and cut to maxLoggedPath bytes.
-func logPath(raw string) string {
+// logPath returns the form of a request path that may be logged, given the
+// route pattern the request matched. Any path that is, or may be routed or
+// redirected to, a webhook, or that names one in any case or encoding, is
+// redacted: to "/hooks/<source>/[redacted]" when pattern is one of the two
+// hook routes, and to redactedHooksPath otherwise (ADR 0013 §8). A path
+// names one when "hooks", in any ASCII case and after percent-decoding up to
+// the process logger's bound, is a whole word of it (logging.HasHooksWord):
+// raw is already decoded once, so a whitespace, quote, '?' or '#' in it would
+// otherwise end the process logger's redaction before the token, which is why
+// no other log line may write a request path (ADR 0013 §9). The rule is
+// broad on purpose: it also redacts paths such as /api/hooks, which the route
+// field still identifies. Other paths have every run of 43 or more
+// base64url characters (a webhook token's length) replaced with "[redacted]"
+// (ADR 0013 §8), looked for in target, the path part of the request target
+// as received (requestTargetPath), where '%' also counts as a run character
+// (logging.RedactTargetTokenRuns), and again after each round of decoding
+// (logging.RedactTokenRuns), so a token sent to a near miss such as
+// /hook/azure<token>, /hook/azure/%<token> or /x/%ab%31<rest> is not
+// logged. They are cleaned and only then made valid UTF-8 and cut to
+// maxLoggedPath bytes, so the cut never leaves a shorter run of a token.
+func logPath(target, raw, pattern string) string {
 	clean := cleanPath(raw)
-	if clean == "/hooks" || strings.HasPrefix(clean, "/hooks/") || hasSegment(raw, "hooks") {
-		return redactedHooksPath
-	}
-	return truncateUTF8(strings.ToValidUTF8(clean, "�"), maxLoggedPath)
-}
-
-// hasSegment reports whether one of the slash-separated segments of p is seg.
-func hasSegment(p, seg string) bool {
-	for s := range strings.SplitSeq(p, "/") {
-		if s == seg {
-			return true
+	if clean == "/hooks" || strings.HasPrefix(clean, "/hooks/") || logging.HasHooksWord(raw) {
+		switch pattern {
+		case HookPatternNewRelic:
+			return "/hooks/newrelic/" + redactedMark
+		case HookPatternAzure:
+			return "/hooks/azure/" + redactedMark
+		default:
+			return redactedHooksPath
 		}
 	}
-	return false
+	// Stage 0 of the token-run mask is the target as received, where '%'
+	// also counts as a run character (ADR 0013 §8): net/http's decode may
+	// already have eaten a token's hex digits into one byte behind a stray
+	// '%'. When the target holds a run, the target itself goes through the
+	// mask's stages; otherwise r.URL.Path does, which is the target decoded
+	// once. A run at any decoded stage is a run at least as long in the
+	// target, so only one of the two is needed.
+	var logged string
+	if logging.HasTargetTokenRun(target) {
+		logged = cleanPath(logging.RedactTargetTokenRuns(target))
+	} else {
+		logged = logging.RedactTokenRuns(clean)
+	}
+	return truncateUTF8(strings.ToValidUTF8(logged, "�"), maxLoggedPath)
+}
+
+// requestTargetPath returns the path part of the request target as the
+// client sent it, before net/http decodes it: stage 0 of the token-run mask of
+// ADR 0013 §8. It is r.RequestURI cut at '?'; for an absolute-form target
+// ("http://host/path") it is the part after the authority, or "" when there
+// is none. When RequestURI is empty, or is neither form (such as "*",
+// "foo:/path" or a CONNECT "host:port/path"), it falls back to the path
+// net/http parsed: r.URL.RawPath when set, else r.URL.EscapedPath().
+func requestTargetPath(r *http.Request) string {
+	target, _, _ := strings.Cut(r.RequestURI, "?")
+	switch {
+	case strings.HasPrefix(target, "/"):
+		return target
+	case target == "":
+	default:
+		if scheme, rest, ok := strings.Cut(target, "://"); ok && scheme != "" && !strings.Contains(scheme, "/") {
+			if i := strings.IndexByte(rest, '/'); i >= 0 {
+				return rest[i:]
+			}
+			return ""
+		}
+	}
+	// RawPath is the path exactly as received whenever that is not the
+	// default encoding of Path, valid encoding or not; EscapedPath would
+	// re-encode a path that is not a valid encoding (a '{', say) from the
+	// decoded Path and drop a stray '%' that stage 0 must count.
+	if r.URL.RawPath != "" {
+		return r.URL.RawPath
+	}
+	return r.URL.EscapedPath()
 }
 
 // truncateUTF8 cuts the valid UTF-8 string s to at most n bytes without

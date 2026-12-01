@@ -1,6 +1,7 @@
 // Hand-written types of the server's JSON (ADR 0001 §13: no generated API
-// types). They follow the UC-01 contract of ADR 0007 and the document
-// contracts of ADR 0008 and ADR 0010.
+// types). They follow the UC-01 contract of ADR 0007, the document
+// contracts of ADR 0008 and ADR 0010, and the projects and webhooks
+// contracts of ADR 0012.
 
 /** Role is the role ADMIN_EMAILS gives a person, computed on every request. */
 export type Role = "admin" | "member";
@@ -21,8 +22,14 @@ export type SigninResult = {
   email?: string;
 };
 
-/** ErrorEnvelope is the body of every /api error (ADR 0007 §6). */
-export type ErrorEnvelope = { error: { code: string; message: string } };
+/**
+ * ErrorEnvelope is the body of every /api error (ADR 0007 §6). The projects
+ * routes add field and entry, naming the request member and the refused value
+ * (ADR 0012 §4).
+ */
+export type ErrorEnvelope = {
+  error: { code: string; message: string; field?: string; entry?: string };
+};
 
 /** DocumentType is a document's file type, read from its name (ADR 0008 §6). */
 export type DocumentType = "markdown" | "pdf" | "docx" | "drawio";
@@ -121,3 +128,85 @@ export type TextPart = {
 
 /** TextResponse is the answer of GET /api/documents/{id}/text: next is null at the end. */
 export type TextResponse = { parts: TextPart[]; next: TextCursor | null };
+
+// ---------- Projects (ADR 0012 §1–4, §14) ----------
+
+/** ProjectField is a request member a project error can name in error.field (ADR 0012 §4). */
+export type ProjectField = "name" | "newrelic_apps" | "resource_groups" | "repositories" | "recipients";
+
+/** ProjectSummary is one row of GET /api/projects: a project and the length of each list. */
+export type ProjectSummary = {
+  id: number;
+  /** name is always shown as text. */
+  name: string;
+  /** builtin is true only for "Unassigned" (ADR 0012 §1). */
+  builtin: boolean;
+  newrelic_app_count: number;
+  resource_group_count: number;
+  repository_count: number;
+  recipient_count: number;
+};
+
+/** ProjectsResponse is the answer of GET /api/projects: "Unassigned" first, then by name. */
+export type ProjectsResponse = { projects: ProjectSummary[] };
+
+/**
+ * Project is the answer of GET /api/projects/{id}, POST /api/projects and
+ * each PUT: the project with all its lists, never null (a member reads
+ * repositories and recipients too).
+ */
+export type Project = {
+  id: number;
+  name: string;
+  builtin: boolean;
+  newrelic_apps: string[];
+  resource_groups: string[];
+  repositories: string[];
+  /** recipients are stored normalised (ADR 0012 §1). */
+  recipients: string[];
+  /** created_at and updated_at are RFC 3339 times in UTC. */
+  created_at: string;
+  updated_at: string;
+};
+
+/** ProjectCoreBody is the body of POST /api/projects and PUT /api/projects/{id}; every member is required. */
+export type ProjectCoreBody = {
+  name: string;
+  newrelic_apps: string[];
+  resource_groups: string[];
+};
+
+// ---------- Webhook URLs (ADR 0012 §5–8, §15) ----------
+
+/** WebhookSource is a source that posts alerts to /hooks/<source>/<token> (ADR 0012 §5). */
+export type WebhookSource = "newrelic" | "azure";
+
+/** WebhookState says whether a source has a current token. */
+export type WebhookState = "set" | "not_set";
+
+/** Webhook is one source of GET /api/webhooks (ADR 0012 §8). */
+export type Webhook = {
+  source: WebhookSource;
+  state: WebhookState;
+  /**
+   * path_hint is the masked path, as "/hooks/azure/•••••02fe": the token's
+   * last 4 characters only. null when state is "not_set".
+   */
+  path_hint: string | null;
+  /** last_accepted_at is an RFC 3339 time in UTC, or null when no request was accepted. */
+  last_accepted_at: string | null;
+};
+
+/** WebhooksResponse is the answer of GET /api/webhooks (admins only), New Relic first. */
+export type WebhooksResponse = {
+  webhooks: Webhook[];
+  /** display_tz is the IANA zone times are shown in (DISPLAY_TZ, ADR 0001 §2). */
+  display_tz: string;
+};
+
+/**
+ * WebhookURLResponse is the answer of POST /api/webhooks/{source}: the full
+ * URL with the new token, returned this once (ADR 0012 §6). It is kept only
+ * in the Webhooks panel's state while the dialog shows it.
+ */
+export type WebhookURLResponse = { url: string };

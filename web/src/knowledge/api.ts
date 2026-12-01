@@ -2,7 +2,7 @@
 // checks the client makes before sending a file. The server still decides
 // every upload.
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { ApiError, apiFetch } from "../api/client";
+import { apiFetch, retryUnlessRefused } from "../api/client";
 import type {
   DocumentJSON,
   DocumentResponse,
@@ -103,17 +103,6 @@ export function getDocumentText(
     path += `?${params.toString()}`;
   }
   return apiFetch<TextResponse>(path, { signal });
-}
-
-/**
- * retryUnlessRefused retries a failed read once, but never a 4xx: a missing
- * document or a refused position does not change on a second try.
- */
-function retryUnlessRefused(failures: number, err: unknown): boolean {
-  if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
-    return false;
-  }
-  return failures < 1;
 }
 
 /**

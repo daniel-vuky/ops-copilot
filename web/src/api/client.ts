@@ -3,16 +3,30 @@
 import { meQueryKey, queryClient } from "../app/queryClient";
 import type { ErrorEnvelope, Me } from "./types";
 
-/** ApiError is a failed /api call. status 0 means the request never got an answer. */
+/**
+ * ApiError is a failed /api call. status 0 means the request never got an
+ * answer. field and entry are the optional members of the envelope that name
+ * the request member and the refused value (ADR 0012 §4), when the server
+ * sent them as strings.
+ */
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly field?: string;
+  readonly entry?: string;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    detail: { field?: string; entry?: string } = {},
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.field = detail.field;
+    this.entry = detail.entry;
   }
 }
 
@@ -22,6 +36,18 @@ export class ApiError extends Error {
  */
 export function errorText(err: unknown): string {
   return err instanceof ApiError ? err.message : "something went wrong";
+}
+
+/**
+ * retryUnlessRefused is the retry rule of the SPA's reads: a failed read is
+ * retried once, but never a 4xx, since a missing or refused resource does
+ * not change on a second try.
+ */
+export function retryUnlessRefused(failures: number, err: unknown): boolean {
+  if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+    return false;
+  }
+  return failures < 1;
 }
 
 /** Methods that never change state, so they carry no CSRF token (ADR 0007 §5). */
@@ -73,8 +99,12 @@ async function toApiError(res: Response): Promise<ApiError> {
     body = undefined;
   }
   if (isErrorEnvelope(body)) {
-    const message = typeof body.error.message === "string" ? body.error.message : "";
-    return new ApiError(res.status, body.error.code, message || `HTTP ${res.status}`);
+    const { message, field, entry } = body.error;
+    const text = typeof message === "string" ? message : "";
+    return new ApiError(res.status, body.error.code, text || `HTTP ${res.status}`, {
+      field: typeof field === "string" ? field : undefined,
+      entry: typeof entry === "string" ? entry : undefined,
+    });
   }
   return new ApiError(res.status, "unknown", `HTTP ${res.status}`);
 }

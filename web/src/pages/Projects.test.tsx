@@ -1,0 +1,800 @@
+import { onlineManager, QueryClientProvider } from "@tanstack/react-query";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { createMemoryRouter, RouterProvider } from "react-router";
+import { describe, expect, it } from "vitest";
+import type { Me, Project, ProjectSummary } from "../api/types";
+import { meQueryKey, queryClient } from "../app/queryClient";
+import { UserProvider } from "../auth/UserContext";
+import { json, mockFetch, never, testMe } from "../test/fetch";
+import { Projects } from "./Projects";
+
+/** member is testMe with the member role. */
+const member: Me = { ...testMe, role: "member" };
+
+/** unassignedRow is the built-in project's list row. */
+const unassignedRow: ProjectSummary = {
+  id: 1,
+  name: "Unassigned",
+  builtin: true,
+  newrelic_app_count: 0,
+  resource_group_count: 0,
+  repository_count: 0,
+  recipient_count: 1,
+};
+
+/** row builds a list row with sensible defaults. */
+function row(over: Partial<ProjectSummary> = {}): ProjectSummary {
+  return {
+    id: 2,
+    name: "atlas-storefront",
+    builtin: false,
+    newrelic_app_count: 3,
+    resource_group_count: 1,
+    repository_count: 2,
+    recipient_count: 2,
+    ...over,
+  };
+}
+
+/** project builds a full project with sensible defaults. */
+function project(over: Partial<Project> = {}): Project {
+  return {
+    id: 2,
+    name: "atlas-storefront",
+    builtin: false,
+    newrelic_apps: ["checkout-api", "storefront-web"],
+    resource_groups: ["rg-atlas-prod"],
+    repositories: ["commerce/atlas-storefront"],
+    recipients: ["khoa@example.test"],
+    created_at: "2026-12-01T09:00:00Z",
+    updated_at: "2026-12-01T09:00:00Z",
+    ...over,
+  };
+}
+
+/** unassigned is the built-in project. */
+const unassigned = project({
+  id: 1,
+  name: "Unassigned",
+  builtin: true,
+  newrelic_apps: [],
+  resource_groups: [],
+  repositories: [],
+  recipients: ["ops@example.test"],
+  created_at: "1970-01-01T00:00:00Z",
+  updated_at: "1970-01-01T00:00:00Z",
+});
+
+/** A recorded request with its parsed body. */
+type Sent = { method: string; url: string; body: unknown };
+
+/** Handler answers one request from its parsed body. */
+type Handler = (body: unknown) => Response | Promise<Response>;
+
+/**
+ * serve stubs fetch: routes keyed "METHOD /path" answer; GET /api/projects
+ * defaults to Unassigned and one project; unknown requests answer 404.
+ */
+function serve(routes: Record<string, Handler> = {}) {
+  const sent: Sent[] = [];
+  mockFetch((url, init) => {
+    const method = (init.method ?? "GET").toUpperCase();
+    const body = typeof init.body === "string" ? (JSON.parse(init.body) as unknown) : undefined;
+    sent.push({ method, url, body });
+    const route = routes[`${method} ${url}`];
+    if (route) {
+      return route(body);
+    }
+    if (method === "GET" && url === "/api/projects") {
+      return json(200, { projects: [unassignedRow, row()] });
+    }
+    return json(404, { error: { code: "not_found", message: "not found" } });
+  });
+  return sent;
+}
+
+/** writes are the state-changing requests among sent. */
+function writes(sent: Sent[]) {
+  return sent.filter((s) => s.method !== "GET");
+}
+
+/** errorBody builds an /api error envelope with the optional field and entry. */
+function errorBody(status: number, code: string, message: string, field?: string, entry?: string) {
+  return json(status, { error: { code, message, field, entry } });
+}
+
+/** renderProjects renders the screen at path for user, in a memory router. */
+function renderProjects(path = "/projects", user: Me = testMe) {
+  queryClient.setQueryData(meQueryKey, user);
+  const router = createMemoryRouter([{ path: "/projects", element: <Projects /> }], {
+    initialEntries: [path],
+  });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <UserProvider value={{ user, signOut: async () => {} }}>
+        <RouterProvider router={router} />
+      </UserProvider>
+    </QueryClientProvider>,
+  );
+  return router;
+}
+
+/** The project list card. */
+function listCard() {
+  return screen.getByRole("region", { name: /^Projects/ });
+}
+
+/** The editor form. */
+async function editor() {
+  return screen.findByRole("form");
+}
+
+/** field finds an editor control by its label. */
+function field(form: HTMLElement, label: RegExp) {
+  return within(form).getByLabelText(label) as HTMLInputElement | HTMLTextAreaElement;
+}
+
+describe("Projects list", () => {
+  it("lists Unassigned first, then each project with its counts, and New project", async () => {
+    serve({
+      "GET /api/projects": () =>
+        json(200, {
+          projects: [
+            unassignedRow,
+            row(),
+            row({ id: 3, name: "nova-payments", newrelic_app_count: 1, resource_group_count: 2 }),
+          ],
+        }),
+    });
+    renderProjects();
+
+    const card = listCard();
+    const items = await within(card).findAllByRole("listitem");
+    expect(items).toHaveLength(3);
+    expect(items[0]).toHaveTextContent("Unassigned");
+    expect(items[0]).toHaveTextContent("Alerts that match no project · no repositories");
+    expect(items[1]).toHaveTextContent("atlas-storefront");
+    expect(items[1]).toHaveTextContent("3 New Relic apps · 1 resource group");
+    expect(items[2]).toHaveTextContent("1 New Relic app · 2 resource groups");
+    expect(within(card).getByRole("heading", { level: 2 })).toHaveTextContent("Projects · 2");
+    expect(within(card).getByRole("button", { name: "New project" })).toBeInTheDocument();
+    expect(within(items[1]).getByRole("link")).toHaveAttribute("href", "/projects?project=2");
+  });
+
+  it("asks to choose a project when none is chosen", async () => {
+    serve();
+    renderProjects();
+    expect(await screen.findByText(/Choose a project to edit it/)).toBeInTheDocument();
+    expect(screen.queryByRole("form")).toBeNull();
+  });
+
+  it("shows names as text, never as markup", async () => {
+    serve({
+      "GET /api/projects": () => json(200, { projects: [unassignedRow, row({ name: "<b>bold</b>" })] }),
+    });
+    renderProjects();
+    expect(await within(listCard()).findByText("<b>bold</b>")).toBeInTheDocument();
+    expect(listCard().querySelector("b")).toBeNull();
+  });
+
+  it("shows a load error with Retry", async () => {
+    let fail = true;
+    serve({
+      "GET /api/projects": () =>
+        fail
+          ? errorBody(500, "internal", "the server failed")
+          : json(200, { projects: [unassignedRow] }),
+    });
+    renderProjects();
+    const alert = await within(listCard()).findByRole("alert", {}, { timeout: 3000 });
+    expect(alert).toHaveTextContent("Could not load the projects");
+    expect(alert).toHaveTextContent("the server failed");
+    fail = false;
+    await userEvent.setup().click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await within(listCard()).findByText("Unassigned")).toBeInTheDocument();
+  });
+
+  it("marks the chosen project as the current one", async () => {
+    serve({ "GET /api/projects/2": () => json(200, project()) });
+    renderProjects("/projects?project=2");
+    const link = await within(listCard()).findByRole("link", { name: /atlas-storefront/ });
+    expect(link).toHaveAttribute("aria-current", "page");
+    expect(within(listCard()).getByRole("link", { name: /Unassigned/ })).not.toHaveAttribute(
+      "aria-current",
+    );
+  });
+});
+
+describe("Projects editor", () => {
+  it("loads the chosen project into the fields, one entry per line", async () => {
+    const sent = serve({ "GET /api/projects/2": () => json(200, project()) });
+    renderProjects("/projects?project=2");
+
+    const form = await editor();
+    expect(form).toHaveAccessibleName("atlas-storefront · where to look");
+    expect(field(form, /^Name/)).toHaveValue("atlas-storefront");
+    expect(field(form, /^New Relic apps/)).toHaveValue("checkout-api\nstorefront-web");
+    expect(field(form, /^Azure resource groups/)).toHaveValue("rg-atlas-prod");
+    expect(field(form, /^Repositories/)).toHaveValue("commerce/atlas-storefront");
+    expect(field(form, /^Report recipients/)).toHaveValue("khoa@example.test");
+    expect(within(form).queryByText(/Declared stack/)).toBeNull();
+    expect(sent.some((s) => s.url === "/api/projects/2")).toBe(true);
+  });
+
+  it("makes repositories and recipients read-only and Admin only for a member", async () => {
+    serve({ "GET /api/projects/2": () => json(200, project()) });
+    renderProjects("/projects?project=2", member);
+
+    const form = await editor();
+    expect(field(form, /^Name/)).not.toHaveAttribute("readonly");
+    expect(field(form, /^New Relic apps/)).not.toHaveAttribute("readonly");
+    expect(field(form, /^Azure resource groups/)).not.toHaveAttribute("readonly");
+    const repos = field(form, /^Repositories/);
+    const recipients = field(form, /^Report recipients/);
+    expect(repos).toHaveAttribute("readonly");
+    expect(recipients).toHaveAttribute("readonly");
+    expect(repos).toHaveAccessibleDescription(/Admin only/);
+    expect(recipients).toHaveAccessibleDescription(/Admin only/);
+    expect(recipients).toHaveAccessibleDescription(/Allowlisted emails only/);
+  });
+
+  it("lets an admin edit repositories and recipients, still marked Admin only", async () => {
+    serve({ "GET /api/projects/2": () => json(200, project()) });
+    renderProjects("/projects?project=2");
+
+    const form = await editor();
+    expect(field(form, /^Repositories/)).not.toHaveAttribute("readonly");
+    const recipients = field(form, /^Report recipients/);
+    expect(recipients).not.toHaveAttribute("readonly");
+    expect(recipients).toHaveAccessibleDescription(/Admin only/);
+    expect(recipients).toHaveAccessibleDescription(/Allowlisted emails only/);
+  });
+
+  it("member save sends only the core section", async () => {
+    const sent = serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "PUT /api/projects/2": () => json(200, project({ newrelic_apps: ["checkout-api"] })),
+    });
+    renderProjects("/projects?project=2", member);
+    const user = userEvent.setup();
+
+    const form = await editor();
+    const apps = field(form, /^New Relic apps/);
+    await user.clear(apps);
+    await user.type(apps, "  checkout-api {Enter}{Enter}");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+
+    expect(await within(form).findByText("Saved.")).toBeInTheDocument();
+    expect(writes(sent)).toEqual([
+      {
+        method: "PUT",
+        url: "/api/projects/2",
+        body: { name: "atlas-storefront", newrelic_apps: ["checkout-api"], resource_groups: ["rg-atlas-prod"] },
+      },
+    ]);
+    expect(apps).toHaveValue("checkout-api");
+  });
+
+  it("admin save sends each changed section in order, and nothing unchanged", async () => {
+    const sent = serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "PUT /api/projects/2": () => json(200, project({ name: "atlas" })),
+      "PUT /api/projects/2/recipients": () =>
+        json(200, project({ name: "atlas", recipients: ["khoa@example.test", "linh@example.test"] })),
+    });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.clear(field(form, /^Name/));
+    await user.type(field(form, /^Name/), "atlas");
+    await user.type(field(form, /^Report recipients/), "{Enter}Linh@Example.test");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+
+    expect(await within(form).findByText("Saved.")).toBeInTheDocument();
+    expect(writes(sent).map((s) => `${s.method} ${s.url}`)).toEqual([
+      "PUT /api/projects/2",
+      "PUT /api/projects/2/recipients",
+    ]);
+    expect(writes(sent)[1].body).toEqual({
+      recipients: ["khoa@example.test", "Linh@Example.test"],
+    });
+    // The fields show what the server stored.
+    expect(field(form, /^Report recipients/)).toHaveValue("khoa@example.test\nlinh@example.test");
+    expect(form).toHaveAccessibleName("atlas · where to look");
+  });
+
+  it("says there is nothing to save when nothing changed", async () => {
+    const sent = serve({ "GET /api/projects/2": () => json(200, project()) });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+
+    expect(await within(form).findByText("No changes to save.")).toBeInTheDocument();
+    expect(writes(sent)).toEqual([]);
+  });
+
+  it("shows a duplicate next to the field the server names, and stops there", async () => {
+    const sent = serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "PUT /api/projects/2": () =>
+        errorBody(
+          409,
+          "duplicate",
+          'New Relic app "PAY-API" already belongs to project "nova-payments"',
+          "newrelic_apps",
+          "PAY-API",
+        ),
+    });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    const apps = field(form, /^New Relic apps/);
+    await user.type(apps, "{Enter}PAY-API");
+    await user.type(field(form, /^Repositories/), "{Enter}commerce/other");
+    // What the field says when it takes focus is what a screen reader reads.
+    const atFocus: (string | null)[] = [];
+    apps.addEventListener("focus", () => atFocus.push(apps.getAttribute("aria-invalid")));
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(apps).toHaveAttribute("aria-invalid", "true"));
+    expect(apps).toHaveAccessibleDescription(/already belongs to project "nova-payments"/);
+    expect(apps).toHaveFocus();
+    expect(atFocus).toEqual(["true"]);
+    expect(field(form, /^Azure resource groups/)).not.toHaveAttribute("aria-invalid");
+    expect(writes(sent).map((s) => s.url)).toEqual(["/api/projects/2"]);
+    expect(within(form).queryByText("Saved.")).toBeNull();
+    expect(
+      within(form).getByText("Not saved: name, New Relic apps and resource groups; repositories."),
+    ).toBeInTheDocument();
+  });
+
+  it("says nothing more than the field error when the only section is refused", async () => {
+    serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "PUT /api/projects/2": () =>
+        errorBody(409, "duplicate", "taken by project nova (test)", "resource_groups", "rg-x"),
+    });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    const groups = field(form, /^Azure resource groups/);
+    await user.type(groups, "{Enter}rg-x");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(groups).toHaveAttribute("aria-invalid", "true"));
+    expect(within(form).getByRole("status")).toBeEmptyDOMElement();
+  });
+
+  it("shows a refused recipient next to the recipients field", async () => {
+    serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "PUT /api/projects/2/recipients": () =>
+        errorBody(
+          400,
+          "bad_request",
+          'report recipient "x@other.test": not an allowlisted email',
+          "recipients",
+          "x@other.test",
+        ),
+    });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    const recipients = field(form, /^Report recipients/);
+    await user.type(recipients, "{Enter}x@other.test");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(recipients).toHaveAttribute("aria-invalid", "true"));
+    expect(recipients).toHaveAccessibleDescription(/"x@other.test": not an allowlisted email/);
+  });
+
+  it("shows an error that names no field above the fields", async () => {
+    serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "PUT /api/projects/2": () => errorBody(500, "internal", "the server failed"),
+    });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^Name/), "-2");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+
+    expect(await within(form).findByRole("alert")).toHaveTextContent(
+      "Could not save: the server failed",
+    );
+  });
+
+  it("disables Save while a save is in flight", async () => {
+    serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "PUT /api/projects/2": () => never(),
+    });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^Name/), "-2");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+
+    expect(within(form).getByRole("button", { name: "Saving…" })).toBeDisabled();
+  });
+
+  it("makes every field read-only while a save is in flight, so nothing typed is replaced", async () => {
+    let answer: (res: Response) => void = () => {};
+    serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "PUT /api/projects/2": () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve;
+        }),
+    });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^Name/), "-2");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+
+    const labels = [/^Name/, /^New Relic apps/, /^Azure resource groups/, /^Repositories/, /^Report recipients/];
+    for (const label of labels) {
+      expect(field(form, label)).toHaveAttribute("readonly");
+    }
+    const groups = field(form, /^Azure resource groups/);
+    await user.type(groups, "{Enter}rg-typed");
+    expect(groups).toHaveValue("rg-atlas-prod");
+
+    answer(json(200, project({ name: "atlas-storefront-2" })));
+    expect(await within(form).findByText("Saved.")).toBeInTheDocument();
+    for (const label of labels) {
+      expect(field(form, label)).not.toHaveAttribute("readonly");
+    }
+  });
+
+  it("sends one save for two submits in the same tick", async () => {
+    const sent = serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "PUT /api/projects/2": () => never(),
+    });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^Name/), "-2");
+    act(() => {
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+    });
+
+    await waitFor(() => expect(writes(sent)).toHaveLength(1));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    expect(writes(sent)).toHaveLength(1);
+  });
+
+  it("never sends a member's repositories or recipients, even if their text changes", async () => {
+    const sent = serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "PUT /api/projects/2": (body) => json(200, project({ ...(body as object) })),
+    });
+    renderProjects("/projects?project=2", member);
+    const user = userEvent.setup();
+
+    const form = await editor();
+    // The fields are read-only; a change event still reaches the form.
+    fireEvent.change(field(form, /^Repositories/), { target: { value: "commerce/other" } });
+    fireEvent.change(field(form, /^Report recipients/), { target: { value: "x@example.test" } });
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+    expect(await within(form).findByText("No changes to save.")).toBeInTheDocument();
+    expect(writes(sent)).toEqual([]);
+
+    await user.type(field(form, /^Name/), "-2");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+    expect(await within(form).findByText("Saved.")).toBeInTheDocument();
+    expect(writes(sent).map((s) => `${s.method} ${s.url}`)).toEqual(["PUT /api/projects/2"]);
+  });
+
+  it("does not send back a section someone else changed that this editor did not write", async () => {
+    const sent = serve({
+      "GET /api/projects/2": () => json(200, project()),
+      // Someone else replaced the recipients meanwhile; the core answer shows it.
+      "PUT /api/projects/2": (body) =>
+        json(200, project({ ...(body as object), recipients: ["other@example.test"] })),
+    });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    const name = field(form, /^Name/);
+    await user.type(name, "-2");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+    expect(await within(form).findByText("Saved.")).toBeInTheDocument();
+    await user.type(name, "-3");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(sent)).toHaveLength(2));
+    expect(await within(form).findByText("Saved.")).toBeInTheDocument();
+
+    expect(writes(sent).map((s) => s.url)).toEqual(["/api/projects/2", "/api/projects/2"]);
+    expect(field(form, /^Report recipients/)).toHaveValue("khoa@example.test");
+  });
+
+  it("says which sections were stored when a later one is refused", async () => {
+    const sent = serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "PUT /api/projects/2": () => json(200, project({ name: "atlas" })),
+      "PUT /api/projects/2/recipients": () =>
+        errorBody(
+          400,
+          "bad_request",
+          'report recipient "x@other.test": not an allowlisted email',
+          "recipients",
+          "x@other.test",
+        ),
+    });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.clear(field(form, /^Name/));
+    await user.type(field(form, /^Name/), "atlas");
+    const recipients = field(form, /^Report recipients/);
+    await user.type(recipients, "{Enter}x@other.test");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+
+    expect(
+      await within(form).findByText(
+        "Saved: name, New Relic apps and resource groups. Not saved: report recipients.",
+      ),
+    ).toBeInTheDocument();
+    expect(recipients).toHaveAttribute("aria-invalid", "true");
+    expect(recipients).toHaveAccessibleDescription(/not an allowlisted email/);
+    expect(writes(sent).map((s) => s.url)).toEqual([
+      "/api/projects/2",
+      "/api/projects/2/recipients",
+    ]);
+    expect(form).toHaveAccessibleName("atlas · where to look");
+  });
+
+  it("clears a field's error and the status when that field is edited", async () => {
+    serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "PUT /api/projects/2": () =>
+        errorBody(409, "duplicate", "taken by project nova", "resource_groups", "rg-x"),
+    });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+    expect(await within(form).findByText("No changes to save.")).toBeInTheDocument();
+    await user.type(field(form, /^Name/), "-2");
+    expect(within(form).queryByText("No changes to save.")).toBeNull();
+
+    const groups = field(form, /^Azure resource groups/);
+    await user.type(groups, "{Enter}rg-x");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(groups).toHaveAttribute("aria-invalid", "true"));
+    await user.type(groups, "y");
+    expect(groups).not.toHaveAttribute("aria-invalid");
+    expect(within(form).queryByText("taken by project nova")).toBeNull();
+  });
+
+  it("starts the form from a fresh answer, not from a cached one", async () => {
+    queryClient.setQueryData(["projects", "project", 2], project({ name: "stale-name" }));
+    let answer: (res: Response) => void = () => {};
+    serve({
+      "GET /api/projects/2": () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve;
+        }),
+    });
+    renderProjects("/projects?project=2");
+
+    expect(await screen.findByText("Loading the project…")).toBeInTheDocument();
+    expect(screen.queryByRole("form")).toBeNull();
+    answer(json(200, project({ name: "fresh-name" })));
+    const form = await editor();
+    expect(field(form, /^Name/)).toHaveValue("fresh-name");
+  });
+
+  it("shows a load error, not a cached project, when the fetch fails", async () => {
+    queryClient.setQueryData(["projects", "project", 2], project({ name: "stale-name" }));
+    serve({ "GET /api/projects/2": () => errorBody(500, "internal", "down (test)") });
+    renderProjects("/projects?project=2");
+
+    // A 5xx is retried once, a second later, before the error shows.
+    expect(await screen.findByText("down (test)", {}, { timeout: 4000 })).toBeInTheDocument();
+    expect(screen.getByText("Could not load the project", { selector: "p" })).toBeInTheDocument();
+    expect(screen.queryByRole("form")).toBeNull();
+  });
+
+  it("does not refetch the project when the network comes back", async () => {
+    const sent = serve({ "GET /api/projects/2": () => json(200, project()) });
+    renderProjects("/projects?project=2");
+
+    await editor();
+    act(() => {
+      onlineManager.setOnline(false);
+    });
+    act(() => {
+      onlineManager.setOnline(true);
+    });
+
+    // The list is refetched, so the reconnect was seen; the project is not.
+    await waitFor(() => expect(sent.filter((s) => s.url === "/api/projects")).toHaveLength(2));
+    expect(sent.filter((s) => s.url === "/api/projects/2")).toHaveLength(1);
+    expect(screen.getByRole("form")).toBeInTheDocument();
+  });
+
+  it("shows an error about a field the form does not show above the fields", async () => {
+    serve({
+      "POST /api/projects": () =>
+        errorBody(400, "bad_request", "recipients are not taken here", "recipients"),
+    });
+    renderProjects("/projects?project=new");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^Name/), "nova");
+    await user.click(within(form).getByRole("button", { name: "Create" }));
+
+    expect(await within(form).findByRole("alert")).toHaveTextContent(
+      "Could not create the project: recipients are not taken here",
+    );
+  });
+
+  it("says Project not found for an unknown id", async () => {
+    serve();
+    renderProjects("/projects?project=9");
+    expect(await screen.findByText("Project not found")).toBeInTheDocument();
+    expect(screen.queryByRole("form")).toBeNull();
+  });
+
+  it("says Project not found for a malformed id without asking the server", async () => {
+    const sent = serve();
+    renderProjects("/projects?project=abc");
+    expect(await screen.findByText("Project not found")).toBeInTheDocument();
+    expect(sent.map((s) => s.url)).toEqual(["/api/projects"]);
+  });
+});
+
+describe("Unassigned", () => {
+  it("keeps its name and lists fixed and lets an admin edit its recipients", async () => {
+    const sent = serve({
+      "GET /api/projects/1": () => json(200, unassigned),
+      "PUT /api/projects/1/recipients": () =>
+        json(200, { ...unassigned, recipients: ["ops@example.test", "sre@example.test"] }),
+    });
+    renderProjects("/projects?project=1");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    expect(field(form, /^Name/)).toHaveAttribute("readonly");
+    expect(within(form).queryByLabelText(/^New Relic apps/)).toBeNull();
+    expect(within(form).queryByLabelText(/^Azure resource groups/)).toBeNull();
+    expect(within(form).queryByLabelText(/^Repositories/)).toBeNull();
+    expect(within(form).getByText(/no New Relic apps, resource groups or repositories/)).toBeInTheDocument();
+
+    await user.type(field(form, /^Report recipients/), "{Enter}sre@example.test");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+
+    expect(await within(form).findByText("Saved.")).toBeInTheDocument();
+    expect(writes(sent)).toEqual([
+      {
+        method: "PUT",
+        url: "/api/projects/1/recipients",
+        body: { recipients: ["ops@example.test", "sre@example.test"] },
+      },
+    ]);
+  });
+
+  it("has nothing a member can save", async () => {
+    serve({ "GET /api/projects/1": () => json(200, unassigned) });
+    renderProjects("/projects?project=1", member);
+
+    const form = await editor();
+    expect(field(form, /^Report recipients/)).toHaveAttribute("readonly");
+    expect(within(form).queryByRole("button", { name: "Save" })).toBeNull();
+  });
+});
+
+describe("New project", () => {
+  it("opens an empty form from New project and creates the project", async () => {
+    const created = project({ id: 7, name: "nova-payments", newrelic_apps: ["pay-api"], repositories: [], recipients: [] });
+    const sent = serve({
+      "POST /api/projects": () => json(201, created),
+      "GET /api/projects/7": () => json(200, created),
+    });
+    const router = renderProjects();
+    const user = userEvent.setup();
+
+    await user.click(await within(listCard()).findByRole("button", { name: "New project" }));
+    expect(router.state.location.search).toBe("?project=new");
+
+    const form = await editor();
+    expect(form).toHaveAccessibleName("New project");
+    expect(within(form).queryByLabelText(/^Repositories/)).toBeNull();
+    expect(within(form).queryByLabelText(/^Report recipients/)).toBeNull();
+    await user.type(field(form, /^Name/), "nova-payments");
+    await user.type(field(form, /^New Relic apps/), "pay-api");
+    await user.click(within(form).getByRole("button", { name: "Create" }));
+
+    await waitFor(() => expect(router.state.location.search).toBe("?project=7"));
+    const next = await screen.findByRole("form", { name: "nova-payments · where to look" });
+    expect(within(next).getByText("Project created.")).toBeInTheDocument();
+    expect(writes(sent)).toEqual([
+      {
+        method: "POST",
+        url: "/api/projects",
+        body: { name: "nova-payments", newrelic_apps: ["pay-api"], resource_groups: [] },
+      },
+    ]);
+  });
+
+  it("drops the Project created notice once another project is chosen before it loads", async () => {
+    const created = project({ id: 7, name: "nova-payments", newrelic_apps: [], repositories: [], recipients: [] });
+    let gets7 = 0;
+    let land7: (res: Response) => void = () => {};
+    serve({
+      "POST /api/projects": () => json(201, created),
+      "GET /api/projects/7": () => {
+        gets7 += 1;
+        if (gets7 === 1) {
+          return new Promise<Response>((resolve) => {
+            land7 = resolve;
+          });
+        }
+        return json(200, created);
+      },
+      "GET /api/projects/2": () => json(200, project()),
+    });
+    const router = renderProjects("/projects?project=new");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^Name/), "nova-payments");
+    await user.click(within(form).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(router.state.location.search).toBe("?project=7"));
+    expect(await screen.findByRole("region", { name: "Loading the project" })).toBeInTheDocument();
+
+    // Project 7 has not loaded yet; choose project 2, then come back to 7.
+    await act(async () => {
+      await router.navigate("/projects?project=2");
+    });
+    expect(await screen.findByRole("form", { name: "atlas-storefront · where to look" })).toBeInTheDocument();
+    expect(screen.queryByText("Project created.")).toBeNull();
+    await act(async () => {
+      await router.navigate("/projects?project=7");
+    });
+    await act(async () => {
+      land7(json(200, created));
+    });
+
+    const back = await screen.findByRole("form", { name: "nova-payments · where to look" });
+    expect(within(back).queryByText("Project created.")).toBeNull();
+    expect(screen.queryByText("Project created.")).toBeNull();
+  });
+
+  it("shows a taken name next to the name field", async () => {
+    serve({
+      "POST /api/projects": () =>
+        errorBody(409, "duplicate", 'project name "Atlas" is taken by project "atlas"', "name", "Atlas"),
+    });
+    renderProjects("/projects?project=new", member);
+    const user = userEvent.setup();
+
+    const form = await editor();
+    const name = field(form, /^Name/);
+    await user.type(name, "Atlas");
+    await user.click(within(form).getByRole("button", { name: "Create" }));
+
+    await waitFor(() => expect(name).toHaveAttribute("aria-invalid", "true"));
+    expect(name).toHaveAccessibleDescription(/is taken by project "atlas"/);
+  });
+});
