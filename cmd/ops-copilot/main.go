@@ -295,9 +295,11 @@ func (e *startError) Unwrap() error { return e.err }
 // knowledgeDeps builds the document library of ADR 0008 on db and sched
 // and prepares it for start, in this order: it registers the doc.extract
 // kind, requeues the jobs a previous run left running (sched.Recover, which
-// needs every kind registered first), then sweeps the upload folder (ADR
-// 0008 §1). Call it before the scheduler runs and before the HTTP listener
-// opens, since the sweep removes the temporary files of uploads in flight.
+// needs every kind registered first), gives a new job to each document
+// still to extract or index whose job is not queued or running (ADR 0010
+// §5), then sweeps the upload folder (ADR 0008 §1). Call it before the
+// scheduler runs and before the HTTP listener opens, since the sweep
+// removes the temporary files of uploads in flight.
 // The text extraction runs in the "extract" child of this same binary. A
 // failure is a *startError naming the step.
 func knowledgeDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, sched *jobs.Scheduler,
@@ -323,6 +325,9 @@ func knowledgeDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, sched 
 	}
 	if err := sched.Recover(ctx); err != nil {
 		return nil, &startError{msg: "job recovery failed", err: err}
+	}
+	if err := svc.Requeue(ctx); err != nil {
+		return nil, &startError{msg: "document requeue failed", err: err}
 	}
 	if err := svc.Sweep(ctx); err != nil {
 		return nil, &startError{msg: "upload sweep failed", err: err}

@@ -10,8 +10,9 @@ import (
 	platformsqlite "github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
 )
 
-// The schema of migration 0003_documents.sql (ADR 0008 §3, §4 and §7),
-// checked on a real database with the embedded migrations.
+// The schema of migrations 0003_documents.sql (ADR 0008 §3, §4 and §7) and
+// 0004_document_search.sql (ADR 0010 §1, §2 and §5), checked on a real
+// database with the embedded migrations.
 
 const (
 	hashA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -53,9 +54,9 @@ func exec(t *testing.T, db *platformsqlite.DB, query string, args ...any) error 
 }
 
 const insertDoc = `INSERT INTO documents
-	(name, type, size_bytes, hash, state, failure_reason, text_bytes, uploaded_at, uploaded_by, uploaded_by_name,
-	 deleted_at, deleted_by)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	(name, type, size_bytes, hash, state, failure_reason, text_bytes, chunk_count, uploaded_at, uploaded_by,
+	 uploaded_by_name, deleted_at, deleted_by)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 // doc holds the columns insertDoc binds, with valid defaults.
 type doc struct {
@@ -66,6 +67,7 @@ type doc struct {
 	uploadedBy             string
 	uploadedByName         string
 	textBytes              int64
+	chunkCount             int64
 }
 
 func validDoc() doc {
@@ -77,7 +79,7 @@ func validDoc() doc {
 
 func insert(t *testing.T, db *platformsqlite.DB, d doc) error {
 	t.Helper()
-	return exec(t, db, insertDoc, d.name, d.typ, d.size, d.hash, d.state, d.reason, d.textBytes,
+	return exec(t, db, insertDoc, d.name, d.typ, d.size, d.hash, d.state, d.reason, d.textBytes, d.chunkCount,
 		schemaNow, d.uploadedBy, d.uploadedByName, d.deletedAt, d.deletedBy)
 }
 
@@ -90,6 +92,10 @@ func TestDocumentsMigrationApplies(t *testing.T) {
 		"document_pages":      "table",
 		"documents_live_hash": "index",
 		"documents_live":      "index",
+		"document_chunks":     "table",
+		"document_chunks_fts": "table",
+		"document_chunks_ai":  "trigger",
+		"document_chunks_ad":  "trigger",
 	}
 	for name, typ := range want {
 		var got string
@@ -99,7 +105,7 @@ func TestDocumentsMigrationApplies(t *testing.T) {
 			t.Errorf("sqlite_schema %s: type %q, err %v; want %q", name, got, err, typ)
 		}
 	}
-	for _, table := range []string{"documents", "document_pages"} {
+	for _, table := range []string{"documents", "document_pages", "document_chunks"} {
 		var strict int
 		err := db.Reader().QueryRowContext(t.Context(),
 			"SELECT strict FROM pragma_table_list WHERE name = ?", table).Scan(&strict)
@@ -166,7 +172,12 @@ func TestDocumentsChecks(t *testing.T) {
 		{"empty file", func(d *doc) { d.size = 0 }, true},
 		{"negative size", func(d *doc) { d.size = -1 }, false},
 		{"unknown type", func(d *doc) { d.typ = "txt" }, false},
-		{"unknown state", func(d *doc) { d.state = "indexed" }, false},
+		{"unknown state", func(d *doc) { d.state = "bogus" }, false},
+		{"indexed with chunks", func(d *doc) { d.state, d.chunkCount = "indexed", 3 }, true},
+		{"indexed with no chunks", func(d *doc) { d.state = "indexed" }, true},
+		{"chunks while extracting", func(d *doc) { d.chunkCount = 1 }, false},
+		{"chunks while extracted", func(d *doc) { d.state, d.chunkCount = "extracted", 1 }, false},
+		{"negative chunk count", func(d *doc) { d.state, d.chunkCount = "indexed", -1 }, false},
 		{"short hash", func(d *doc) { d.hash = hashA[:63] }, false},
 		{"upper-case hash", func(d *doc) { d.hash = strings.ToUpper(hashA) }, false},
 		{"failed with a reason", func(d *doc) { d.state, d.reason = "failed", "cannot be parsed" }, true},
@@ -230,5 +241,96 @@ func TestDocumentPagesSchema(t *testing.T) {
 	}
 	if err := exec(t, db, ins, hashA, 2, nil, nil); err == nil {
 		t.Error("insert page with NULL text: want an error, got nil")
+	}
+}
+
+func TestDocumentPagesHeadings(t *testing.T) {
+	t.Parallel()
+	db := openSchemaDB(t)
+	const ins = "INSERT INTO document_pages (hash, page, title, text, headings) VALUES (?, ?, NULL, 'text', ?)"
+	if err := exec(t, db, ins, hashA, 1, nil); err != nil {
+		t.Errorf("insert a page without headings: %v", err)
+	}
+	if err := exec(t, db, ins, hashA, 2, `[{"offset":0,"level":1,"title":"A"}]`); err != nil {
+		t.Errorf("insert a page with headings: %v", err)
+	}
+	if err := exec(t, db, ins, hashA, 3, `[{"offset":0,`); err == nil {
+		t.Error("insert headings that are not JSON: want a check error, got nil")
+	}
+}
+
+// TestSchemaChunkColumns checks the vector column kept for hybrid search
+// (ADR 0010 §2, ADR 0001 §9): it exists and is nullable.
+func TestSchemaChunkColumns(t *testing.T) {
+	t.Parallel()
+	db := openSchemaDB(t)
+	var (
+		typ     string
+		notNull int
+	)
+	err := db.Reader().QueryRowContext(t.Context(),
+		`SELECT type, "notnull" FROM pragma_table_info('document_chunks') WHERE name = 'embedding'`).
+		Scan(&typ, &notNull)
+	if err != nil {
+		t.Fatalf("document_chunks.embedding: %v", err)
+	}
+	if typ != "BLOB" || notNull != 0 {
+		t.Errorf("document_chunks.embedding = %s, notnull %d; want a nullable BLOB", typ, notNull)
+	}
+}
+
+func TestDocumentChunksChecks(t *testing.T) {
+	t.Parallel()
+	type row struct {
+		hash                                        string
+		seq, page, first, last, section, start, end int
+		title, body                                 string
+	}
+	valid := func() row {
+		return row{hash: hashA, seq: 1, page: 1, first: 0, last: 2, section: 1, start: 0, end: 10, body: "body"}
+	}
+	tests := []struct {
+		name   string
+		edit   func(r *row)
+		wantOK bool
+	}{
+		{"valid", func(*row) {}, true},
+		{"bad hash", func(r *row) { r.hash = "short" }, false},
+		{"seq 0", func(r *row) { r.seq = 0 }, false},
+		{"page 0", func(r *row) { r.page = 0 }, false},
+		{"page 5001", func(r *row) { r.page = 5001 }, false},
+		{"negative first section", func(r *row) { r.first = -1 }, false},
+		{"last before first", func(r *row) { r.first, r.last, r.section = 2, 1, 1 }, false},
+		{"section before first", func(r *row) { r.first, r.section = 1, 0 }, false},
+		{"section after last", func(r *row) { r.section = 3 }, false},
+		{"negative start", func(r *row) { r.start = -1 }, false},
+		{"empty range", func(r *row) { r.end = r.start }, false},
+		{"body marker", func(r *row) { r.body = "a\x02" }, false},
+		{"title marker", func(r *row) { r.title = "a\x03" }, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			db := openSchemaDB(t)
+			r := valid()
+			tt.edit(&r)
+			err := exec(t, db, `INSERT INTO document_chunks
+				(hash, seq, page, first_section, last_section, section, start_byte, end_byte, title, body)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				r.hash, r.seq, r.page, r.first, r.last, r.section, r.start, r.end, r.title, r.body)
+			if tt.wantOK && err != nil {
+				t.Errorf("insert: unexpected error: %v", err)
+			}
+			if !tt.wantOK && err == nil {
+				t.Error("insert: want a constraint error, got nil")
+			}
+			if tt.wantOK {
+				if err := exec(t, db, `INSERT INTO document_chunks
+					(hash, seq, page, first_section, last_section, section, start_byte, end_byte, body)
+					VALUES (?, 1, 1, 0, 0, 0, 0, 1, 'again')`, r.hash); err == nil {
+					t.Error("insert the same hash and seq twice: want a unique error, got nil")
+				}
+			}
+		})
 	}
 }

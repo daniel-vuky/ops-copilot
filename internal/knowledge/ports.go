@@ -8,11 +8,13 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/platform/jobs"
 )
 
-// Repository keeps document rows and their extracted pages. Insert,
-// UpdateFile, SetJob, MarkExtracted, MarkFailed, MarkDeleted and DeletePages
-// write and must run inside a store.Transactor Write, with that Write's ctx.
-// The reads run inside a Write too when given its ctx, and then see its
-// uncommitted rows.
+// Repository keeps document rows, their extracted pages and their search
+// chunks. Insert, UpdateFile, SetJob, MarkExtracted, MarkFailed, MarkDeleted,
+// DeletePages, DeleteChunks, InsertChunks, StillIndexing and MarkIndexed
+// must run inside a store.Transactor Write, with that Write's ctx;
+// StillIndexing only reads, but guards the writes of its Write (ADR 0010
+// §5). The other reads run inside a Write too when given its ctx, and then
+// see its uncommitted rows.
 type Repository interface {
 	// Insert stores d as a new document and returns its id, which is never
 	// reused. d.ID is ignored.
@@ -33,7 +35,7 @@ type Repository interface {
 	// UpdateFile replaces the file of document d.ID (ADR 0008 §2): it sets
 	// d's Name, Type, SizeBytes, Hash, UploadedAt, UploadedBy and
 	// UploadedByName, the state StateExtracting, TextBytes 0 and no
-	// FailureReason. It also clears the current job: the document has none
+	// FailureReason, and a ChunkCount of 0. It also clears the current job: the document has none
 	// until SetJob, which the caller runs in the same Write. The other
 	// fields of d are ignored. It applies to a live document only; it
 	// returns ErrNotFound when d.ID is unknown or deleted.
@@ -44,23 +46,74 @@ type Repository interface {
 	SetJob(ctx context.Context, id, jobID int64) error
 	// MarkExtracted stores the result of an extraction, but only while
 	// document id is live, holds hash, is StateExtracting and has jobID as
-	// its current job. It then deletes the pages of hash, inserts pages in
-	// batches of up to 100 rows, and sets state (StateExtracted or
-	// StateNoText) and textBytes. It returns false, and writes nothing,
+	// its current job. It then deletes the pages of hash, inserts pages with
+	// their headings in batches of up to 100 rows, and sets state
+	// (StateExtracted or StateNoText) and textBytes. It returns false, and writes nothing,
 	// when a condition does not hold. On an error it may have written part
 	// of this, so the caller must return the error from its Write fn and
 	// let the transaction roll back.
 	MarkExtracted(ctx context.Context, id, jobID int64, hash string, pages []Page, state State, textBytes int64) (bool, error)
 	// MarkFailed sets document id to StateFailed with reason, under the same
-	// conditions as MarkExtracted. It returns false, and writes nothing,
-	// when a condition does not hold.
+	// conditions as MarkExtracted except that the document may also be
+	// StateExtracted (ADR 0010 §5). It then deletes the pages and chunks of
+	// hash and sets TextBytes 0, so a failed document holds no text. It
+	// returns false, and writes nothing, when a condition does not hold.
 	MarkFailed(ctx context.Context, id, jobID int64, hash, reason string) (bool, error)
 	// MarkDeleted records that document id was deleted at at by the member
-	// whose email is by. The row and its hash stay. It applies to a live
-	// document only; it returns ErrNotFound when id is unknown or deleted.
+	// whose email is by. The row, its hash and its state stay; its chunk
+	// count becomes 0, as the caller deletes the chunks (ADR 0010 §5). It
+	// applies to a live document only; it returns ErrNotFound when id is
+	// unknown or deleted.
 	MarkDeleted(ctx context.Context, id int64, at time.Time, by string) error
-	// DeletePages deletes every page of hash.
+	// DeletePages deletes every page of hash, and every chunk of hash with
+	// its index rows (ADR 0010 §6).
 	DeletePages(ctx context.Context, hash string) error
+	// Pages returns the stored pages of hash with their headings, ordered
+	// by page number, so a document can be indexed without its file (ADR
+	// 0010 §1). With none it returns an empty slice.
+	Pages(ctx context.Context, hash string) ([]Page, error)
+	// DeleteChunks deletes every chunk of hash with its index rows: the
+	// first indexing transaction does so (ADR 0010 §5), as do delete and
+	// replace through DeletePages (ADR 0010 §6).
+	DeleteChunks(ctx context.Context, hash string) error
+	// StillIndexing reports whether document id is live, holds hash, is
+	// StateExtracted and has jobID as its current job: the check each
+	// indexing transaction makes before it writes (ADR 0010 §5).
+	StillIndexing(ctx context.Context, id, jobID int64, hash string) (bool, error)
+	// InsertChunks inserts chunks of hash and indexes them. It refuses more
+	// than ChunkBatch chunks, the most one indexing transaction writes (ADR
+	// 0010 §5), and a chunk whose Body or FoldedTitle holds U+0002 or
+	// U+0003, writing nothing. It does not check the document:
+	// the caller runs StillIndexing first in the same Write.
+	InsertChunks(ctx context.Context, hash string, chunks []Chunk) error
+	// MarkIndexed sets document id to StateIndexed with count chunks, under
+	// the conditions of StillIndexing; the last indexing transaction does so
+	// (ADR 0010 §5). It returns false, and writes nothing, when a condition
+	// does not hold. It refuses a negative count.
+	MarkIndexed(ctx context.Context, id, jobID int64, hash string, count int64) (bool, error)
+	// Search returns at most limit hits for match, an FTS5 query from
+	// MatchExpr bound as one parameter, ranked by BM25 (ADR 0010 §4). A
+	// limit below 1 or above MaxHits is read as MaxHits. Hits are chunks
+	// of live StateIndexed documents only. An empty match runs no query
+	// and gives no hits. With none it returns an empty slice.
+	Search(ctx context.Context, match string, limit int) ([]Hit, error)
+	// ReadText reads the stored text of hash from from, across pages in
+	// order, at most min(maxBytes, MaxTextPart) bytes in all, cut at a
+	// UTF-8 boundary (ADR 0010 §7). It reads the pages with one statement,
+	// so a read sees one snapshot. The zero cursor starts at the first
+	// stored page; an offset equal to its page's length continues with the
+	// next stored page. It returns the parts, each labelled with its page,
+	// title and offset, and the start of the next read, or nil at the end.
+	// A hash with no pages gives an empty slice and nil. A cursor whose
+	// page has no stored row, or whose offset is negative, past the end of
+	// its page or inside a character, any other cursor with a page below
+	// 1, and a maxBytes below utf8.UTFMax, so that a read could return
+	// nothing, give an error wrapping ErrBadRequest.
+	ReadText(ctx context.Context, hash string, from TextCursor, maxBytes int) ([]TextPart, *TextCursor, error)
+	// NeedsExtractJob returns the live documents in StateExtracting or
+	// StateExtracted, ordered by ID; the caller checks their current jobs
+	// at start (ADR 0010 §5). With none it returns an empty slice.
+	NeedsExtractJob(ctx context.Context) ([]Document, error)
 	// LiveHashes returns the hashes of the current files of live
 	// documents, for the start sweep.
 	LiveHashes(ctx context.Context) (map[string]struct{}, error)
@@ -115,6 +168,10 @@ type Jobs interface {
 	Cancel(ctx context.Context, kind string, id int64) error
 	// Stop asks a running job to stop. Call it after the Write commits.
 	Stop(kind string, id int64) bool
+	// Get returns job id of kind, read in the Write that ctx carries if
+	// any; ok is false when there is no such job. The start requeue reads
+	// its state (ADR 0010 §5).
+	Get(ctx context.Context, kind string, id int64) (jobs.Row, bool, error)
 }
 
 // The scheduler is the production Jobs.

@@ -1,8 +1,11 @@
 // Package httpapi is the HTTP adapter of the document library (ADR 0008):
 // GET and POST /api/documents, PUT /api/documents/{id}/file and DELETE
-// /api/documents/{id}. The routes are mounted behind the single /api guard
-// (ADR 0007 §6), which has already checked the session, the allowlist and
-// the CSRF token, and put the Principal in the request context.
+// /api/documents/{id}; and of document search and reading (ADR 0010 §4 and
+// §7): GET /api/documents/search, GET /api/documents/{id} and GET
+// /api/documents/{id}/text. The routes are mounted behind the single /api
+// guard (ADR 0007 §6), which has already checked the session, the
+// allowlist and the CSRF token, set Cache-Control: no-store and put the
+// Principal in the request context.
 package httpapi
 
 import (
@@ -30,7 +33,16 @@ const (
 	uploadPattern  = "POST /api/documents"
 	replacePattern = "PUT /api/documents/{id}/file"
 	deletePattern  = "DELETE /api/documents/{id}"
+	// searchPattern is a literal segment, so the mux prefers it to
+	// documentPattern and "search" is never read as a document number.
+	searchPattern   = "GET /api/documents/search"
+	documentPattern = "GET /api/documents/{id}"
+	textPattern     = "GET /api/documents/{id}/text"
 )
+
+// positionMessage answers a text read whose start is not in the document
+// or is not a number (ADR 0010 §7), instead of the upload message of fail.
+const positionMessage = "That position is not in this document."
 
 // fileField is the form name of the one multipart part that holds the file.
 const fileField = "file"
@@ -66,6 +78,9 @@ func Register(h APIMux, svc *knowledge.Service, displayTZ string) {
 	h.HandleAPI(uploadPattern, http.HandlerFunc(hs.upload))
 	h.HandleAPI(replacePattern, http.HandlerFunc(hs.replace))
 	h.HandleAPI(deletePattern, http.HandlerFunc(hs.remove))
+	h.HandleAPI(searchPattern, http.HandlerFunc(hs.search))
+	h.HandleAPI(documentPattern, http.HandlerFunc(hs.document))
+	h.HandleAPI(textPattern, http.HandlerFunc(hs.text))
 }
 
 // documentJSON is one document of the /api/documents answers. The web
@@ -80,6 +95,71 @@ type documentJSON struct {
 	UploadedAt     string `json:"uploaded_at"`
 	UploadedBy     string `json:"uploaded_by"`
 	UploadedByName string `json:"uploaded_by_name"`
+	// ChunkCount is the number of search chunks of an indexed document,
+	// 0 in every other state (ADR 0010 §5).
+	ChunkCount int64 `json:"chunk_count"`
+}
+
+// detailJSON is the document of GET /api/documents/{id}: its documentJSON
+// and, for a deleted one, when it was deleted, in UTC.
+type detailJSON struct {
+	documentJSON
+	DeletedAt string `json:"deleted_at,omitempty"`
+}
+
+// documentBody is the answer of GET /api/documents/{id}.
+type documentBody struct {
+	Document  detailJSON `json:"document"`
+	DisplayTZ string     `json:"display_tz"`
+}
+
+// segmentJSON is one run of a hit's snippet; mark is true for a run that
+// matched the query.
+type segmentJSON struct {
+	Text string `json:"text"`
+	Mark bool   `json:"mark"`
+}
+
+// hitJSON is one hit of GET /api/documents/search (ADR 0010 §4). Start and
+// end are the byte range of the chunk in its page's text, the start a
+// reader opens at.
+type hitJSON struct {
+	DocumentID int64         `json:"document_id"`
+	Name       string        `json:"name"`
+	Type       string        `json:"type"`
+	Page       int           `json:"page"`
+	Section    string        `json:"section"`
+	Start      int           `json:"start"`
+	End        int           `json:"end"`
+	Snippet    []segmentJSON `json:"snippet"`
+	Score      float64       `json:"score"`
+}
+
+// hitsBody is the answer of GET /api/documents/search.
+type hitsBody struct {
+	Hits []hitJSON `json:"hits"`
+}
+
+// cursorJSON is the start of a text read: a page and a byte offset in its
+// text (ADR 0010 §7).
+type cursorJSON struct {
+	Page   int `json:"page"`
+	Offset int `json:"offset"`
+}
+
+// partJSON is one part of a text read, a run of one page's text.
+type partJSON struct {
+	Page   int    `json:"page"`
+	Title  string `json:"title"`
+	Offset int    `json:"offset"`
+	Text   string `json:"text"`
+}
+
+// textBody is the answer of GET /api/documents/{id}/text: the parts and
+// the start of the next read, null at the end.
+type textBody struct {
+	Parts []partJSON  `json:"parts"`
+	Next  *cursorJSON `json:"next"`
 }
 
 // usageJSON is the library's size and its limits, in bytes.
@@ -108,6 +188,7 @@ func toJSON(d knowledge.Document) documentJSON {
 		UploadedAt:     d.UploadedAt.UTC().Format(time.RFC3339),
 		UploadedBy:     d.UploadedBy,
 		UploadedByName: d.UploadedByName,
+		ChunkCount:     d.ChunkCount,
 	}
 	if d.State == knowledge.StateFailed {
 		j.FailureReason = d.FailureReason
@@ -181,6 +262,130 @@ func (hs *handlers) remove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// search answers GET /api/documents/search?q= with at most 20 hits, best
+// first (ADR 0010 §4). A missing or blank q, or one that gives no phrase,
+// answers no hits.
+func (hs *handlers) search(w http.ResponseWriter, r *http.Request) {
+	hits, err := hs.svc.Search(r.Context(), r.URL.Query().Get("q"))
+	if err != nil {
+		hs.fail(w, r, "search", err)
+		return
+	}
+	out := hitsBody{Hits: make([]hitJSON, 0, len(hits))}
+	for _, h := range hits {
+		j := hitJSON{
+			DocumentID: h.DocumentID,
+			Name:       h.Name,
+			Type:       string(h.Type),
+			Page:       h.Page,
+			Section:    h.Section,
+			Start:      h.Start,
+			End:        h.End,
+			Snippet:    make([]segmentJSON, 0, len(h.Snippet)),
+			Score:      h.Score,
+		}
+		for _, s := range h.Snippet {
+			j.Snippet = append(j.Snippet, segmentJSON{Text: s.Text, Mark: s.Mark})
+		}
+		out.Hits = append(out.Hits, j)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// document answers GET /api/documents/{id} with the document, live or
+// deleted, and the display zone; 404 not_found for an unknown one.
+func (hs *handlers) document(w http.ResponseWriter, r *http.Request) {
+	id, ok := docID(w, r)
+	if !ok {
+		return
+	}
+	d, err := hs.svc.Document(r.Context(), id)
+	if err != nil {
+		hs.fail(w, r, "document", err)
+		return
+	}
+	j := detailJSON{documentJSON: toJSON(d)}
+	if d.DeletedAt != nil {
+		j.DeletedAt = d.DeletedAt.UTC().Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusOK, documentBody{Document: j, DisplayTZ: hs.displayTZ})
+}
+
+// text answers GET /api/documents/{id}/text?page=&offset= with up to
+// knowledge.MaxTextPart bytes of the document's text from that start (ADR
+// 0010 §7). No page starts at the first stored page. A deleted document,
+// or one without stored text, answers no parts. A start that is not a
+// number, an explicit page below 1, an offset without a page, and a start
+// that is not in the text are refused with 400 bad_request and
+// positionMessage; an unknown document is 404 not_found. A start that
+// cannot be read is refused before the document is looked up, so such a
+// request is 400 even for a document without text, and for an unknown one.
+func (hs *handlers) text(w http.ResponseWriter, r *http.Request) {
+	id, ok := docID(w, r)
+	if !ok {
+		return
+	}
+	from, ok := textCursor(r)
+	if !ok {
+		httpserver.WriteJSONError(w, http.StatusBadRequest, "bad_request", positionMessage)
+		return
+	}
+	parts, next, err := hs.svc.Text(r.Context(), id, from, knowledge.MaxTextPart)
+	if errors.Is(err, knowledge.ErrBadRequest) {
+		httpserver.WriteJSONError(w, http.StatusBadRequest, "bad_request", positionMessage)
+		return
+	}
+	if err != nil {
+		hs.fail(w, r, "text", err)
+		return
+	}
+	out := textBody{Parts: make([]partJSON, 0, len(parts))}
+	for _, p := range parts {
+		out.Parts = append(out.Parts, partJSON{Page: p.Page, Title: p.Title, Offset: p.Offset, Text: p.Text})
+	}
+	if next != nil {
+		out.Next = &cursorJSON{Page: next.Page, Offset: next.Offset}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// textCursor reads the start of a text read from the page and offset
+// parameters of r. Without page it is the zero cursor, the first stored
+// page, and an offset other than 0 is refused. A parameter that is not a
+// canonical decimal integer (no sign, no leading zero, as docID), a page
+// below 1 and a negative offset are refused; the service refuses a start
+// that is not in the text.
+func textCursor(r *http.Request) (knowledge.TextCursor, bool) {
+	q := r.URL.Query()
+	var from knowledge.TextCursor
+	if q.Has("offset") {
+		n, ok := canonicalInt(q.Get("offset"))
+		if !ok || n < 0 {
+			return knowledge.TextCursor{}, false
+		}
+		from.Offset = n
+	}
+	if !q.Has("page") {
+		return from, from.Offset == 0
+	}
+	n, ok := canonicalInt(q.Get("page"))
+	if !ok || n < 1 {
+		return knowledge.TextCursor{}, false
+	}
+	from.Page = n
+	return from, true
+}
+
+// canonicalInt parses raw as a decimal int written the one way
+// strconv.Itoa writes it.
+func canonicalInt(raw string) (int, bool) {
+	n, err := strconv.Atoi(raw)
+	if err != nil || strconv.Itoa(n) != raw {
+		return 0, false
+	}
+	return n, true
 }
 
 // withFile reads the multipart body of an upload or a replacement, streams

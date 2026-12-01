@@ -199,6 +199,10 @@ func (r *recordingJobs) Cancel(ctx context.Context, kind string, id int64) error
 	return r.inner.Cancel(ctx, kind, id)
 }
 
+func (r *recordingJobs) Get(ctx context.Context, kind string, id int64) (jobs.Row, bool, error) {
+	return r.inner.Get(ctx, kind, id)
+}
+
 func (r *recordingJobs) Stop(kind string, id int64) bool {
 	r.mu.Lock()
 	r.stops = append(r.stops, id)
@@ -1384,5 +1388,183 @@ func TestListReturnsUsage(t *testing.T) {
 	}
 	if usage != (knowledge.Usage{UsedBytes: 42, LimitBytes: 10000, MaxFileBytes: 1000}) {
 		t.Errorf("usage = %+v", usage)
+	}
+}
+
+// searchSpy is a Repository that records the Search calls it passes on.
+type searchSpy struct {
+	knowledge.Repository
+	mu    sync.Mutex
+	calls []string // match and limit of each call
+}
+
+func (s *searchSpy) Search(ctx context.Context, match string, limit int) ([]knowledge.Hit, error) {
+	s.mu.Lock()
+	s.calls = append(s.calls, match+" | "+strconv.Itoa(limit))
+	s.mu.Unlock()
+	return s.Repository.Search(ctx, match, limit)
+}
+
+func TestServiceSearchEmptyQuery(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, 1000, 10000)
+	spy := &searchSpy{Repository: e.repo}
+	deps := e.deps(1000, 10000, e.blobs, e.tx)
+	deps.Repo = spy
+	svc := knowledge.NewService(deps)
+
+	// None of these gives a phrase (ADR 0010 §4): no query runs.
+	for _, q := range []string{"", "   ", "\t\n", `"" -- ** ()`, "\x00"} {
+		hits, err := svc.Search(t.Context(), q)
+		if err != nil {
+			t.Fatalf("Search(%q): %v", q, err)
+		}
+		if hits == nil || len(hits) != 0 {
+			t.Errorf("Search(%q) = %#v, want an empty, non-nil slice", q, hits)
+		}
+	}
+	if len(spy.calls) != 0 {
+		t.Errorf("Repository.Search called %v, want no call", spy.calls)
+	}
+
+	// Input with phrases is bound as MatchExpr, with the limit MaxHits.
+	hits, err := svc.Search(t.Context(), `gateway "timeout"`)
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if hits == nil || len(hits) != 0 {
+		t.Errorf("Search on an empty library = %#v, want an empty, non-nil slice", hits)
+	}
+	want := []string{`"gateway" " timeout " | 20`}
+	if !slices.Equal(spy.calls, want) {
+		t.Errorf("Repository.Search calls %q, want %q", spy.calls, want)
+	}
+}
+
+func TestServiceDocument(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, 1000, 10000)
+	d := e.upload(t, ana, "a.md", []byte("a"))
+
+	got, err := e.svc.Document(t.Context(), d.ID)
+	if err != nil {
+		t.Fatalf("Document: %v", err)
+	}
+	if got.ID != d.ID || got.Name != "a.md" || got.DeletedAt != nil {
+		t.Errorf("Document = %+v", got)
+	}
+
+	if err := e.svc.Delete(t.Context(), bob, d.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	got, err = e.svc.Document(t.Context(), d.ID)
+	if err != nil {
+		t.Fatalf("Document of a deleted one: %v", err)
+	}
+	if got.DeletedAt == nil || !got.DeletedAt.Equal(svcNow) || got.DeletedBy != bob.Email {
+		t.Errorf("deleted Document = %+v, want DeletedAt %v by %s", got, svcNow, bob.Email)
+	}
+
+	if _, err := e.svc.Document(t.Context(), d.ID+1); !errors.Is(err, knowledge.ErrNotFound) {
+		t.Errorf("Document of an unknown id: err %v, want ErrNotFound", err)
+	}
+}
+
+func TestServiceText(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, 1000, 10000)
+	d := e.upload(t, ana, "a.md", []byte("a"))
+
+	// Extracting: no text yet, whatever the start.
+	for _, from := range []knowledge.TextCursor{{}, {Page: 9, Offset: 9}} {
+		parts, next, err := e.svc.Text(t.Context(), d.ID, from, knowledge.MaxTextPart)
+		if err != nil || parts == nil || len(parts) != 0 || next != nil {
+			t.Errorf("extracting, from %+v: %#v, %v, %v; want empty, nil, nil", from, parts, next, err)
+		}
+	}
+
+	e.addPages(t, d) // pages "one" and "two", extracted
+	parts, next, err := e.svc.Text(t.Context(), d.ID, knowledge.TextCursor{}, knowledge.MaxTextPart)
+	if err != nil {
+		t.Fatalf("Text: %v", err)
+	}
+	want := []knowledge.TextPart{{Page: 1, Offset: 0, Text: "one"}, {Page: 2, Offset: 0, Text: "two"}}
+	if !slices.Equal(parts, want) || next != nil {
+		t.Errorf("Text = %+v, %v; want %+v, nil", parts, next, want)
+	}
+
+	// A small budget stops inside page 1 and returns where to go on.
+	parts, next, err = e.svc.Text(t.Context(), d.ID, knowledge.TextCursor{Page: 1, Offset: 1}, 4)
+	if err != nil {
+		t.Fatalf("Text with a budget: %v", err)
+	}
+	want = []knowledge.TextPart{{Page: 1, Offset: 1, Text: "ne"}, {Page: 2, Offset: 0, Text: "tw"}}
+	if !slices.Equal(parts, want) || next == nil || *next != (knowledge.TextCursor{Page: 2, Offset: 2}) {
+		t.Errorf("Text = %+v, %v; want %+v, {2 2}", parts, next, want)
+	}
+
+	for _, from := range []knowledge.TextCursor{{Page: 3}, {Page: 1, Offset: 4}, {Page: 0, Offset: 1}, {Page: -1}} {
+		_, _, err := e.svc.Text(t.Context(), d.ID, from, knowledge.MaxTextPart)
+		if !errors.Is(err, knowledge.ErrBadRequest) {
+			t.Errorf("from %+v: err %v, want ErrBadRequest", from, err)
+		}
+	}
+	if _, _, err := e.svc.Text(t.Context(), d.ID+1, knowledge.TextCursor{}, knowledge.MaxTextPart); !errors.Is(err, knowledge.ErrNotFound) {
+		t.Errorf("unknown id: err %v, want ErrNotFound", err)
+	}
+}
+
+// A budget over MaxTextPart is read as MaxTextPart (ADR 0010 §7).
+func TestServiceTextCapsBudget(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, 1000, 10000)
+	d := e.upload(t, ana, "a.md", []byte("a"))
+	text := strings.Repeat("x", knowledge.MaxTextPart+10)
+	err := e.db.Write(t.Context(), func(ctx context.Context) error {
+		ok, err := e.repo.MarkExtracted(ctx, d.ID, d.JobID, d.Hash,
+			[]knowledge.Page{{Number: 1, Text: text}}, knowledge.StateExtracted, int64(len(text)))
+		if err == nil && !ok {
+			err = errors.New("not marked")
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatalf("MarkExtracted: %v", err)
+	}
+	parts, next, err := e.svc.Text(t.Context(), d.ID, knowledge.TextCursor{}, 3*knowledge.MaxTextPart)
+	if err != nil {
+		t.Fatalf("Text: %v", err)
+	}
+	if len(parts) != 1 || len(parts[0].Text) != knowledge.MaxTextPart {
+		t.Errorf("got %d parts, first of %d bytes; want one of %d", len(parts), len(parts[0].Text), knowledge.MaxTextPart)
+	}
+	if next == nil || *next != (knowledge.TextCursor{Page: 1, Offset: knowledge.MaxTextPart}) {
+		t.Errorf("next = %v, want {1 %d}", next, knowledge.MaxTextPart)
+	}
+}
+
+// A deleted document holds no text, even when the pages of its hash are
+// still stored, as they are for a live re-upload of the same bytes.
+func TestServiceTextDeleted(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, 1000, 10000)
+	body := []byte("a")
+	d := e.upload(t, ana, "a.md", body)
+	e.addPages(t, d)
+	if err := e.svc.Delete(t.Context(), ana, d.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	again := e.upload(t, ana, "again.md", body)
+	e.addPages(t, again)
+
+	for _, from := range []knowledge.TextCursor{{}, {Page: 1}, {Page: 7, Offset: 7}} {
+		parts, next, err := e.svc.Text(t.Context(), d.ID, from, knowledge.MaxTextPart)
+		if err != nil || parts == nil || len(parts) != 0 || next != nil {
+			t.Errorf("deleted, from %+v: %#v, %v, %v; want empty, nil, nil", from, parts, next, err)
+		}
+	}
+	parts, _, err := e.svc.Text(t.Context(), again.ID, knowledge.TextCursor{}, knowledge.MaxTextPart)
+	if err != nil || len(parts) != 2 {
+		t.Errorf("live re-upload: %+v, %v; want its two pages", parts, err)
 	}
 }

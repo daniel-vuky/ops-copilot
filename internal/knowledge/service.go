@@ -500,6 +500,61 @@ func (s *Service) List(ctx context.Context) ([]Document, Usage, error) {
 	return docs, Usage{UsedBytes: used, LimitBytes: s.maxTotal, MaxFileBytes: s.maxFile}, nil
 }
 
+// Search returns at most MaxHits hits for a member's input q, best first
+// (ADR 0010 §4). q becomes FTS5 phrases by QueryPhrases; when it gives
+// none, Search returns an empty slice and runs no query.
+func (s *Service) Search(ctx context.Context, q string) ([]Hit, error) {
+	phrases := QueryPhrases(q)
+	if len(phrases) == 0 {
+		return []Hit{}, nil
+	}
+	hits, err := s.repo.Search(ctx, MatchExpr(phrases), MaxHits)
+	if err != nil {
+		return nil, fmt.Errorf("knowledge: search: %w", err)
+	}
+	return hits, nil
+}
+
+// Document returns document id, live or deleted (DeletedAt is set for a
+// deleted one), for the document's page and its text reads (ADR 0010 §7);
+// a number is never reused, so a deleted one still names its row (ADR 0008
+// §2). It returns ErrNotFound for an unknown id.
+func (s *Service) Document(ctx context.Context, id int64) (Document, error) {
+	d, err := s.repo.Get(ctx, id)
+	if errors.Is(err, ErrNotFound) {
+		return Document{}, ErrNotFound
+	}
+	if err != nil {
+		return Document{}, fmt.Errorf("knowledge: get doc %d: %w", id, err)
+	}
+	return d, nil
+}
+
+// Text reads the text of document id in parts, from the start from, at
+// most min(maxBytes, MaxTextPart) bytes (ADR 0010 §7). The zero cursor
+// starts at the first stored page. It returns the parts and the start of
+// the next read, or nil at the end.
+//
+// Only a live document in StateExtracted or StateIndexed holds text: for
+// any other, deleted ones included, Text returns an empty slice and nil
+// whatever the start. It returns ErrNotFound for an unknown id, and an
+// error wrapping ErrBadRequest for a start that is not in the text or a
+// maxBytes too small to return a character.
+func (s *Service) Text(ctx context.Context, id int64, from TextCursor, maxBytes int) ([]TextPart, *TextCursor, error) {
+	d, err := s.Document(ctx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	if d.DeletedAt != nil || d.State != StateExtracted && d.State != StateIndexed {
+		return []TextPart{}, nil, nil
+	}
+	parts, next, err := s.repo.ReadText(ctx, d.Hash, from, min(maxBytes, MaxTextPart))
+	if err != nil {
+		return nil, nil, fmt.Errorf("knowledge: read text of doc %d: %w", id, err)
+	}
+	return parts, next, nil
+}
+
 // Sweep is the start sweep of ADR 0008 §1: it empties the upload folder's
 // temporary directory and removes every file no live document uses. Run it
 // once at start, before the scheduler and the HTTP listener, since it
@@ -519,6 +574,61 @@ func (s *Service) Sweep(ctx context.Context) error {
 		return ok
 	}); err != nil {
 		return fmt.Errorf("knowledge: sweep: %w", err)
+	}
+	return nil
+}
+
+// Requeue is the start requeue of ADR 0010 §5: each live extracting or
+// extracted document whose current job is not queued or running, such as
+// one the migration to indexed set back to extracting, gets a new
+// doc.extract job as its current job, each in its own Write. The Write
+// reads the row again and leaves it alone unless it is still live, on the
+// same hash and extracting or extracted, so a replace or delete since the
+// list was read keeps what it did. Call it once at start, after the
+// scheduler's Recover, which puts the jobs a previous run left running
+// back in the queue, and before the scheduler runs.
+func (s *Service) Requeue(ctx context.Context) error {
+	docs, err := s.repo.NeedsExtractJob(ctx)
+	if err != nil {
+		return fmt.Errorf("knowledge: requeue: %w", err)
+	}
+	queued := 0
+	for _, d := range docs {
+		var added bool
+		err := s.tx.Write(ctx, func(ctx context.Context) error {
+			added = false
+			cur, err := s.repo.Get(ctx, d.ID)
+			if err != nil {
+				return err
+			}
+			if cur.DeletedAt != nil || cur.Hash != d.Hash ||
+				cur.State != StateExtracting && cur.State != StateExtracted {
+				return nil // a replace or delete moved the row on
+			}
+			if cur.JobID > 0 {
+				row, ok, err := s.jobs.Get(ctx, KindExtract, cur.JobID)
+				if err != nil {
+					return err
+				}
+				if ok && (row.State == jobs.StateQueued || row.State == jobs.StateRunning) {
+					return nil
+				}
+			}
+			if _, err := s.queueExtract(ctx, cur); err != nil {
+				return err
+			}
+			added = true
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("knowledge: requeue doc %d: %w", d.ID, err)
+		}
+		if added {
+			queued++
+		}
+	}
+	if queued > 0 {
+		s.log.InfoContext(ctx, "document extractions requeued", "count", queued)
 	}
 	return nil
 }
