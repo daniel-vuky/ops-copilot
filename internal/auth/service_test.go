@@ -711,7 +711,7 @@ func TestFinishLoginRefusedEmailFallback(t *testing.T) {
 			if !errors.Is(err, auth.ErrNotAllowed) {
 				t.Fatalf("err = %v, want ErrNotAllowed", err)
 			}
-			if got := f.svc.SignInResult(fin.OutcomeCookie); got != (auth.Result{State: auth.SignInRefused, Email: tt.want}) {
+			if got := f.svc.SignInResult(fin.OutcomeCookie); got != (auth.Result{State: auth.SignInRefused, Email: tt.want, ReturnTo: "/"}) {
 				t.Errorf("SignInResult = %+v, want refused %q", got, tt.want)
 			}
 		})
@@ -806,6 +806,109 @@ func TestAuthenticate(t *testing.T) {
 	if _, err := f.svc.Authenticate(context.Background(), fin.SessionID); !errors.Is(err, auth.ErrSessionNotFound) {
 		t.Errorf("after 7 days: err = %v, want ErrSessionNotFound", err)
 	}
+}
+
+func TestAuthenticateFillsHostedDomain(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.provider.identity = auth.Identity{
+		Email: "Dee@Example.COM", EmailVerified: true, HostedDomain: "Example.COM", Name: "Dee",
+	}
+	cookie, state := f.start(t, "/")
+	fin, err := f.svc.FinishLogin(context.Background(), cookie, state, "c", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := f.svc.Authenticate(context.Background(), fin.SessionID)
+	if err != nil {
+		t.Fatalf("Authenticate: %v", err)
+	}
+	want := auth.Principal{Email: "dee@example.com", Name: "Dee", HostedDomain: "example.com", Role: auth.RoleMember}
+	if p != want {
+		t.Errorf("Principal = %+v, want %+v", p, want)
+	}
+
+	// An account outside Google Workspace has no hd.
+	byEmail := newToken(t)
+	f.sessions.Put(auth.Session{
+		IDHash: hashOf(byEmail), Email: "member@example.test", Name: "m",
+		CreatedAt: t0, ExpiresAt: t0.Add(time.Hour),
+	})
+	if p, err := f.svc.Authenticate(context.Background(), byEmail); err != nil || p.HostedDomain != "" {
+		t.Errorf("no hd: Principal = %+v, err = %v; want an empty HostedDomain", p, err)
+	}
+}
+
+// TestConsentSignInOutcomeCarriesTarget checks that a sign-in started for
+// the consent target reports that target with its refused or failed outcome
+// (ADR 0011 §6), so the consent page shows only its own outcome.
+func TestConsentSignInOutcomeCarriesTarget(t *testing.T) {
+	t.Parallel()
+	id := newToken(t)
+	target := auth.ConsentTarget(id)
+	wantTo := "/oauth/consent?request=" + id
+
+	t.Run("refused", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		f.provider.identity = auth.Identity{Email: "Stranger@Example.ORG", EmailVerified: true}
+		cookie, _, err := f.svc.StartLogin(context.Background(), target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fin, err := f.svc.FinishLogin(context.Background(), cookie, f.provider.LastAuth().state, "c", "", "")
+		if !errors.Is(err, auth.ErrNotAllowed) {
+			t.Fatalf("err = %v, want ErrNotAllowed", err)
+		}
+		if fin.ReturnTo != wantTo {
+			t.Errorf("Finish.ReturnTo = %q, want %q", fin.ReturnTo, wantTo)
+		}
+		want := auth.Result{State: auth.SignInRefused, Email: "stranger@example.org", ReturnTo: wantTo}
+		if got := f.svc.SignInResult(fin.OutcomeCookie); got != want {
+			t.Errorf("SignInResult = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("failed", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		cookie, _, err := f.svc.StartLogin(context.Background(), target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fin, _ := f.svc.FinishLogin(context.Background(), cookie, "wrong-state", "c", "", "")
+		want := auth.Result{State: auth.SignInFailed, ReturnTo: wantTo}
+		if got := f.svc.SignInResult(fin.OutcomeCookie); got != want {
+			t.Errorf("SignInResult = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("provider unavailable", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		f.provider.authURLErr = errFake
+		failed, _, err := f.svc.StartLogin(context.Background(), target)
+		if !errors.Is(err, auth.ErrProviderUnavailable) {
+			t.Fatalf("err = %v, want ErrProviderUnavailable", err)
+		}
+		want := auth.Result{State: auth.SignInFailed, ReturnTo: wantTo}
+		if got := f.svc.SignInResult(failed); got != want {
+			t.Errorf("SignInResult = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("pending", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+		cookie, _, err := f.svc.StartLogin(context.Background(), target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := f.svc.SignInResult(cookie); got != (auth.Result{State: auth.SignInNone}) {
+			t.Errorf("pending: SignInResult = %+v, want none with no target", got)
+		}
+	})
 }
 
 func TestAuthenticateRefusesRemovedEmail(t *testing.T) {
@@ -945,9 +1048,11 @@ func TestSignInResult(t *testing.T) {
 		want   auth.Result
 	}{
 		{"refused", seal(auth.LoginPayload{Kind: auth.LoginRefused, Email: "x@example.org", ReturnTo: "/a"}),
-			auth.Result{State: auth.SignInRefused, Email: "x@example.org"}},
+			auth.Result{State: auth.SignInRefused, Email: "x@example.org", ReturnTo: "/a"}},
 		{"failed", seal(auth.LoginPayload{Kind: auth.LoginFailed, ReturnTo: "/a"}),
-			auth.Result{State: auth.SignInFailed}},
+			auth.Result{State: auth.SignInFailed, ReturnTo: "/a"}},
+		{"failed without target", seal(auth.LoginPayload{Kind: auth.LoginFailed}),
+			auth.Result{State: auth.SignInFailed, ReturnTo: "/"}},
 		{"pending", pending, auth.Result{State: auth.SignInNone}},
 		{"empty", "", auth.Result{State: auth.SignInNone}},
 		{"garbage", "!!", auth.Result{State: auth.SignInNone}},

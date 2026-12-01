@@ -147,10 +147,13 @@ const (
 )
 
 // Result is the outcome of the last sign-in in a browser. Email is set for
-// SignInRefused only.
+// SignInRefused only. ReturnTo is the target the login cookie holds, set for
+// SignInRefused and SignInFailed only, so a page built on a server-built
+// target shows an outcome only when it is its own (ADR 0011 §6).
 type Result struct {
-	State SignInState
-	Email string
+	State    SignInState
+	Email    string
+	ReturnTo string
 }
 
 // StartLogin begins a sign-in that returns to target. It makes a random
@@ -267,11 +270,12 @@ func (s *Service) RejectLogin(loginCookie, reason string) Finish {
 	return s.failed(returnTo, reason)
 }
 
-// Authenticate returns the person a session cookie value signs in. A value
-// that is not a 43-character token, an unknown or expired session, give
-// ErrSessionNotFound; a session whose email the allowlist no longer admits
-// gives ErrNotAllowed, and its row is left in place. Any other error is the
-// store's, passed through, so a transient fault never reads as signed out.
+// Authenticate returns the person a session cookie value signs in, with the
+// session's hd as HostedDomain. A value that is not a 43-character token,
+// an unknown or expired session, give ErrSessionNotFound; a session whose
+// email the allowlist no longer admits gives ErrNotAllowed, and its row is
+// left in place. Any other error is the store's, passed through, so a
+// transient fault never reads as signed out.
 func (s *Service) Authenticate(ctx context.Context, session string) (Principal, error) {
 	if !ValidToken(session) {
 		return Principal{}, ErrSessionNotFound
@@ -284,7 +288,7 @@ func (s *Service) Authenticate(ctx context.Context, session string) (Principal, 
 	if err != nil {
 		return Principal{}, err
 	}
-	return Principal{Email: sess.Email, Name: sess.Name, Role: role}, nil
+	return Principal{Email: sess.Email, Name: sess.Name, HostedDomain: sess.HostedDomain, Role: role}, nil
 }
 
 // SignOut deletes the session of a cookie value in one Write with a 5 s
@@ -306,17 +310,22 @@ func (s *Service) SignOut(ctx context.Context, session string) error {
 }
 
 // SignInResult reads the outcome in a login cookie: refused with the email,
-// failed, or none for a pending, unreadable, expired or missing cookie.
+// failed, or none for a pending, unreadable, expired or missing cookie. A
+// refused or failed outcome carries its target, "/" when it holds none.
 func (s *Service) SignInResult(loginCookie string) Result {
 	p, err := s.sealer.Open(loginCookie, s.clock.Now())
 	if err != nil {
 		return Result{State: SignInNone}
 	}
+	returnTo := p.ReturnTo
+	if returnTo == "" {
+		returnTo = RootTarget().String()
+	}
 	switch p.Kind {
 	case LoginRefused:
-		return Result{State: SignInRefused, Email: p.Email}
+		return Result{State: SignInRefused, Email: p.Email, ReturnTo: returnTo}
 	case LoginFailed:
-		return Result{State: SignInFailed}
+		return Result{State: SignInFailed, ReturnTo: returnTo}
 	default:
 		return Result{State: SignInNone}
 	}

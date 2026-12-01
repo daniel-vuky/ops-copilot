@@ -77,6 +77,22 @@ func SPAReturnTarget(raw string) ReturnTarget {
 	return ReturnTarget{target: target}
 }
 
+// consentPath is the consent page an OAuth authorization request resumes
+// at after a sign-in (ADR 0011 §6).
+const consentPath = "/oauth/consent"
+
+// ConsentTarget returns the server-built target of the OAuth sign-in
+// detour, /oauth/consent?request=<requestID> (ADR 0011 §6, ADR 0007 §7). It
+// is built here, never from a target the browser supplied, and only for a
+// requestID of the form NewToken returns; any other id gives RootTarget.
+// SPAReturnTarget still refuses every /oauth path.
+func ConsentTarget(requestID string) ReturnTarget {
+	if !ValidToken(requestID) {
+		return RootTarget()
+	}
+	return ReturnTarget{target: consentPath + "?" + url.Values{"request": {requestID}}.Encode()}
+}
+
 // String returns the target, or "/" for the zero value.
 func (t ReturnTarget) String() string {
 	if t.target == "" {

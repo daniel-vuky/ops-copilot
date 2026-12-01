@@ -26,7 +26,12 @@ type Identity struct {
 type Principal struct {
 	Email string
 	Name  string
-	Role  Role
+	// HostedDomain is the hd claim of the sign-in behind the credential,
+	// empty for an account outside Google Workspace. A credential made from
+	// it, such as an OAuth code, records it with the email (ADR 0007 §1,
+	// ADR 0011 §7).
+	HostedDomain string
+	Role         Role
 }
 
 type principalKey struct{}

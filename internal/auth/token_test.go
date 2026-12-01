@@ -1,6 +1,8 @@
 package auth_test
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"strings"
 	"testing"
@@ -107,6 +109,68 @@ func TestCSRFToken(t *testing.T) {
 	for _, tt := range refused {
 		if auth.CheckCSRF(tt.session, tt.token) {
 			t.Errorf("%s: CheckCSRF = true, want false", tt.name)
+		}
+	}
+}
+
+func TestFormToken(t *testing.T) {
+	t.Parallel()
+
+	const (
+		consentLabel = "ops-copilot consent v1"
+		signoutLabel = "ops-copilot oauth signout v1"
+	)
+	subject := strings.Repeat("B", 42) + "A"
+
+	// ADR 0011 §7: base64url(SHA-256(label + "\x00" + session + "\x00" +
+	// subject)), without padding.
+	sum := sha256.Sum256([]byte(consentLabel + "\x00" + fixedSession + "\x00" + subject))
+	want := base64.RawURLEncoding.EncodeToString(sum[:])
+	got := auth.FormToken(consentLabel, fixedSession, subject)
+	if got != want {
+		t.Errorf("FormToken = %q, want %q", got, want)
+	}
+	if !auth.CheckFormToken(consentLabel, fixedSession, subject, got) {
+		t.Error("CheckFormToken(own token) = false, want true")
+	}
+
+	other, err := auth.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	distinct := map[string]string{
+		"base":          got,
+		"other label":   auth.FormToken(signoutLabel, fixedSession, subject),
+		"other session": auth.FormToken(consentLabel, other, subject),
+		"other subject": auth.FormToken(consentLabel, fixedSession, other),
+		"csrf":          auth.CSRFToken(fixedSession),
+	}
+	seen := map[string]string{}
+	for name, tok := range distinct {
+		if prev, ok := seen[tok]; ok {
+			t.Errorf("%s and %s share the token %q", name, prev, tok)
+		}
+		seen[tok] = name
+	}
+
+	refused := []struct{ name, label, session, subject, token string }{
+		{"empty token", consentLabel, fixedSession, subject, ""},
+		{"other label's token", consentLabel, fixedSession, subject, distinct["other label"]},
+		{"other session's token", consentLabel, fixedSession, subject, distinct["other session"]},
+		{"other subject's token", consentLabel, fixedSession, subject, distinct["other subject"]},
+		{"csrf token", consentLabel, fixedSession, subject, distinct["csrf"]},
+		{"one character off", consentLabel, fixedSession, subject, got[:42] + "x"},
+		{"truncated", consentLabel, fixedSession, subject, got[:42]},
+		{"padded", consentLabel, fixedSession, subject, got + "="},
+		{"invalid session", consentLabel, "short", subject, auth.FormToken(consentLabel, "short", subject)},
+		{"empty session", consentLabel, "", subject, auth.FormToken(consentLabel, "", subject)},
+		{"empty label", "", fixedSession, subject, auth.FormToken("", fixedSession, subject)},
+		{"label with NUL", consentLabel + "\x00", fixedSession, subject,
+			auth.FormToken(consentLabel+"\x00", fixedSession, subject)},
+	}
+	for _, tt := range refused {
+		if auth.CheckFormToken(tt.label, tt.session, tt.subject, tt.token) {
+			t.Errorf("%s: CheckFormToken = true, want false", tt.name)
 		}
 	}
 }

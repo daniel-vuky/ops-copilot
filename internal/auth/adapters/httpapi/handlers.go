@@ -1,6 +1,7 @@
 // Package httpapi is the HTTP adapter of web sign-in (ADR 0002 §4–6, ADR
 // 0007): the /oauth/google/* routes, the single guard in front of all of
-// /api, GET /api/me and POST /api/auth/signout.
+// /api, GET /api/me and POST /api/auth/signout, and the browser helpers the
+// OAuth consent pages reuse (ADR 0011 §6–7).
 package httpapi
 
 import (
@@ -59,7 +60,7 @@ type Handlers struct {
 	svc           *auth.Service
 	logger        *slog.Logger
 	trustedHeader string
-	limiter       *limiter
+	limiter       *httpserver.RateLimiter
 	// mux is the inner /api mux, reached only through the guard.
 	mux *http.ServeMux
 }
@@ -77,7 +78,7 @@ func New(svc *auth.Service, opts Options) *Handlers {
 		svc:           svc,
 		logger:        opts.Logger,
 		trustedHeader: opts.TrustedIPHeader,
-		limiter:       newLimiter(callbackLimit, callbackWindow, maxTrackedAddrs, opts.Clock),
+		limiter:       httpserver.NewRateLimiter(callbackLimit, callbackWindow, maxTrackedAddrs, opts.Clock),
 		mux:           http.NewServeMux(),
 	}
 	h.mux.HandleFunc(mePattern, h.me)
@@ -146,12 +147,22 @@ func oauthRoute(next http.HandlerFunc) http.Handler {
 	})
 }
 
-// start answers GET /oauth/google/start?return_to=: it seals a pending
-// login in the login cookie and sends the browser to the provider. When the
-// provider is unavailable it stores a failed outcome instead and sends the
-// browser back to the target.
+// start answers GET /oauth/google/start?return_to=: it starts a sign-in
+// for the browser's target, checked by auth.SPAReturnTarget (ADR 0007 §7).
 func (h *Handlers) start(w http.ResponseWriter, r *http.Request) {
-	target := auth.SPAReturnTarget(r.URL.Query().Get("return_to"))
+	h.StartSignIn(w, r, auth.SPAReturnTarget(r.URL.Query().Get("return_to")))
+}
+
+// StartSignIn starts a Google sign-in that returns to target, for the start
+// route and for routes outside this package that build their own target,
+// such as the OAuth consent detour (ADR 0011 §6). It seals a pending login
+// in the login cookie and answers 302 to the provider. When the provider is
+// unavailable it stores a failed outcome for target instead, or clears the
+// login cookie when even that cannot be sealed, and answers 302 to target.
+// It sets Cache-Control: no-store and logs a failure as the start route
+// does.
+func (h *Handlers) StartSignIn(w http.ResponseWriter, r *http.Request, target auth.ReturnTarget) {
+	w.Header().Set("Cache-Control", cacheNoStore)
 	login, redirectURL, err := h.svc.StartLogin(r.Context(), target)
 	if err != nil {
 		h.logStartFailure(r.Context(), err)
@@ -181,7 +192,7 @@ func (h *Handlers) callback(w http.ResponseWriter, r *http.Request) {
 		fin auth.Finish
 		err error
 	)
-	if !h.limiter.allow(httpserver.ClientIP(r, h.trustedHeader)) {
+	if !h.limiter.Allow(httpserver.ClientIP(r, h.trustedHeader)) {
 		fin = h.svc.RejectLogin(login, auth.ReasonRateLimited)
 		err = auth.ErrLoginFailed
 	} else {
@@ -266,8 +277,18 @@ type resultBody struct {
 // sign-in in this browser (ADR 0007 §2). It is public: the sign-in screen
 // reads it before anyone is signed in.
 func (h *Handlers) result(w http.ResponseWriter, r *http.Request) {
-	res := h.svc.SignInResult(cookieValue(r, loginCookieName))
+	res := h.SignInResult(r)
 	writeJSON(w, http.StatusOK, resultBody{State: res.State, Email: res.Email})
+}
+
+// SignInResult returns the outcome of the last sign-in in the browser of r,
+// read from its login cookie: refused with the email, failed, or none. A
+// refused or failed outcome carries its return target, so a page outside
+// this package shows only an outcome whose target is its own (ADR 0011 §6).
+// GET /oauth/google/result reads the same outcome but never sends the
+// target.
+func (h *Handlers) SignInResult(r *http.Request) auth.Result {
+	return h.svc.SignInResult(cookieValue(r, loginCookieName))
 }
 
 // redirect answers 302 to location with no body.

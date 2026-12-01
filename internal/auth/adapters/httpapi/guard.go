@@ -29,13 +29,21 @@ var probeMethods = []string{
 	http.MethodPut, http.MethodPatch, http.MethodDelete,
 }
 
+// SessionValue returns the session cookie value of r, or "" when r has none.
+// It is the session input of a form token (auth.FormToken and
+// auth.CheckFormToken, ADR 0007 §5, ADR 0011 §7). It proves no sign-in on
+// its own: SessionPrincipal checks the session.
+func SessionValue(r *http.Request) string {
+	return cookieValue(r, sessionCookieName)
+}
+
 // SessionPrincipal returns the person the session cookie of r signs in, for
 // pages outside /api (such as the consent page of UC-05). It returns false
 // and a nil error when r has no session cookie, or one that is malformed,
 // unknown, expired or whose email the allowlist no longer admits; any other
 // error is the store's.
 func SessionPrincipal(r *http.Request, svc *auth.Service) (auth.Principal, bool, error) {
-	session := cookieValue(r, sessionCookieName)
+	session := SessionValue(r)
 	if session == "" {
 		return auth.Principal{}, false, nil
 	}
@@ -130,7 +138,7 @@ func (h *Handlers) me(w http.ResponseWriter, r *http.Request) {
 		Email:     p.Email,
 		Name:      p.Name,
 		Role:      p.Role.String(),
-		CSRFToken: auth.CSRFToken(cookieValue(r, sessionCookieName)),
+		CSRFToken: auth.CSRFToken(SessionValue(r)),
 	})
 }
 
@@ -139,11 +147,25 @@ func (h *Handlers) me(w http.ResponseWriter, r *http.Request) {
 // sign-in outcome is not shown afterwards), and answers 204. A store fault
 // answers 500 and keeps the cookies, so the person can try again.
 func (h *Handlers) signOut(w http.ResponseWriter, r *http.Request) {
-	if err := h.svc.SignOut(r.Context(), cookieValue(r, sessionCookieName)); err != nil {
+	if err := h.SignOutBrowser(w, r); err != nil {
 		h.requestLogger(r.Context()).LogAttrs(r.Context(), faultLevel(r.Context()), "sign-out failed",
 			slog.String("error", err.Error()))
 		httpserver.WriteJSONError(w, http.StatusInternalServerError, "internal", "internal error")
 		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// SignOutBrowser signs the browser of r out, for POST /api/auth/signout and
+// for the consent page's form sign-out (ADR 0007 §5, ADR 0011 §7). It
+// deletes the session row of the session cookie, then clears that cookie
+// and any login cookie r presented, so a stale sign-in outcome is not shown
+// afterwards. It writes only those Set-Cookie headers; the caller checks
+// the form or CSRF token first, and writes the answer. A store error is
+// returned and no cookie is touched, so the person can try again.
+func (h *Handlers) SignOutBrowser(w http.ResponseWriter, r *http.Request) error {
+	if err := h.svc.SignOut(r.Context(), SessionValue(r)); err != nil {
+		return err
 	}
 	clearCookie(w, sessionCookieName)
 	// Only a presented login cookie is cleared, as in the guard: a clearing
@@ -151,7 +173,7 @@ func (h *Handlers) signOut(w http.ResponseWriter, r *http.Request) {
 	if _, err := r.Cookie(loginCookieName); err == nil {
 		clearCookie(w, loginCookieName)
 	}
-	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 // faultLevel is the level of a store fault met while serving a request with
