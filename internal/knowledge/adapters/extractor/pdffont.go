@@ -171,14 +171,17 @@ func (pf *pageFonts) get(name string) *pdfFont {
 // no entries left or already parsed maxToUnicodeFonts streams, and an
 // unusable one on a font whose library decoder would read it (see
 // libReadsToUnicode) decode through an empty CMap, so every code takes the
-// cmapDecoder's fallback. Any other font keeps the library's decoder, as
-// before.
+// cmapDecoder's fallback. So does a font whose /ToUnicode object cannot be
+// resolved when its library decoder would read it, since the library would
+// resolve the object again and fail the page on it. Any other font keeps
+// the library's decoder, as before.
 func (pf *pageFonts) decoder(font pdf.Value) pdf.TextEncoding {
 	cm, outcome, stream := pf.readToUnicode(font)
 	switch {
 	case outcome == cmapUsable:
 		return newCMapDecoder(font, cm)
-	case outcome == cmapCapped, stream && libReadsToUnicode(font):
+	case outcome == cmapCapped,
+		(stream || outcome == cmapResolveFailed) && libReadsToUnicode(font):
 		return newCMapDecoder(font, &toUnicode{})
 	}
 	lib := pdf.Font{V: font}
@@ -196,15 +199,15 @@ func libReadsToUnicode(font pdf.Value) bool {
 // charges the entries read to the page; stream reports whether it is one. A
 // font with no /ToUnicode stream is unusable and charges nothing. Past the
 // page's first maxToUnicodeFonts streams, a stream is not read and counts
-// as capped. A panic while resolving /ToUnicode is read as unusable and not
-// a stream, so the font keeps the library's decoder as before: an encoding
-// that reads /ToUnicode fails the page on it, as before; any other ignores
-// it. The recovered value is dropped, since library panics quote file
-// bytes.
+// as capped. A panic while resolving /ToUnicode gives cmapResolveFailed and
+// not a stream, and charges nothing: decoder then keeps the library away
+// from the object. parseToUnicode recovers its own panics, so no other
+// panic reaches here. The recovered value is dropped, since library panics
+// quote file bytes.
 func (pf *pageFonts) readToUnicode(font pdf.Value) (cm *toUnicode, outcome cmapOutcome, stream bool) {
 	defer func() {
 		if recover() != nil {
-			cm, outcome, stream = nil, cmapUnusable, false
+			cm, outcome, stream = nil, cmapResolveFailed, false
 		}
 	}()
 	v := font.Key("ToUnicode")

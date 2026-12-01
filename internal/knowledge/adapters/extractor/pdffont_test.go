@@ -3,6 +3,7 @@ package extractor
 import (
 	"bytes"
 	"fmt"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -873,6 +874,25 @@ func TestPageFontsToUnicodeStreamCap(t *testing.T) {
 	}
 }
 
+// TestPageFontsUnresolvableToUnicode checks that a /ToUnicode object that
+// cannot be resolved charges nothing to the page: no stream is counted and
+// no entry is spent, and the Identity-H font reads U+FFFD.
+func TestPageFontsUnresolvableToUnicode(t *testing.T) {
+	pf := newPageFonts(pdfValue(t, "<< /Font << /F1 3 0 R >> >>",
+		`<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /ToUnicode 4 0 R `+
+			`/DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X >>] >>`,
+		unparseableObject))
+	if got := pf.get("F1").enc.Decode("\x00\x07"); got != "\uFFFD" {
+		t.Errorf("get(F1) Decode() = %q, want %q", got, "\uFFFD")
+	}
+	if pf.cmapFonts != 0 {
+		t.Errorf("cmapFonts = %d, want 0", pf.cmapFonts)
+	}
+	if pf.cmapLeft != maxPageCMapEntries {
+		t.Errorf("cmapLeft = %d, want %d", pf.cmapLeft, maxPageCMapEntries)
+	}
+}
+
 // hostileCMap makes the library's uncapped readCmap allocate hundreds of
 // megabytes: it sizes its bfchar slice by the count. Our reader finds it
 // unusable.
@@ -917,6 +937,49 @@ func TestPageFontsHostileToUnicode(t *testing.T) {
 			}
 		})
 	}
+}
+
+// unparseableObject is the body of an indirect object the library cannot
+// parse: resolving it panics.
+const unparseableObject = "<zz>"
+
+// checkUnparseableToUnicode checks a one-page PDF where F1, a healthy font,
+// shows hello, then F2, the font dictionary font whose /ToUnicode is {1},
+// an object that cannot be parsed, shows the two codes raw, then F1 shows
+// world: the page keeps hello and world, and F2 reads U+FFFD for each code
+// instead of failing the page.
+func checkUnparseableToUnicode(t *testing.T, font, raw string) {
+	t.Helper()
+	data := makePDFWith(map[string][]string{
+		"F1": helveticaFont,
+		"F2": {font, unparseableObject},
+	}, `BT /F1 10 Tf 72 700 Td (hello) Tj /F2 10 Tf 0 -12 Td `+raw+` Tj /F1 10 Tf 0 -12 Td (world) Tj ET`)
+	pages, err := parsePDF(data, 100000)
+	if err != nil {
+		t.Fatalf("parsePDF() error = %v", err)
+	}
+	if want := []Page{{Text: "hello\n��\nworld"}}; !reflect.DeepEqual(pages, want) {
+		t.Errorf("parsePDF() = %q, want %q", pages, want)
+	}
+}
+
+// TestToUnicodeUnparseableObjectIdentityH checks that an Identity-H font
+// whose /ToUnicode object cannot be parsed decodes through an empty CMap,
+// so the library never resolves the object while building its decoder.
+func TestToUnicodeUnparseableObjectIdentityH(t *testing.T) {
+	checkUnparseableToUnicode(t,
+		`<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /ToUnicode {1} `+
+			`/DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X >>] >>`,
+		`<00410042>`)
+}
+
+// TestToUnicodeUnparseableObjectNoEncoding is
+// TestToUnicodeUnparseableObjectIdentityH for a simple font with no
+// /Encoding, whose library decoder reads /ToUnicode too.
+func TestToUnicodeUnparseableObjectNoEncoding(t *testing.T) {
+	checkUnparseableToUnicode(t,
+		`<< /Type /Font /Subtype /TrueType /BaseFont /X /ToUnicode {1} >>`,
+		`(AB)`)
 }
 
 // TestCMapDecoderAllocs checks that a string decoded through a bfrange, or

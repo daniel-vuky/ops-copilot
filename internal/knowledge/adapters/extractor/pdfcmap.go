@@ -49,6 +49,10 @@ const (
 	// cmapCapped: a cap was passed; the CMap must not be handed to the
 	// library either, which would parse it with no cap.
 	cmapCapped
+	// cmapResolveFailed: the /ToUnicode object cannot be resolved, such as
+	// one that cannot be parsed. Only readToUnicode reports it, never
+	// parseToUnicode.
+	cmapResolveFailed
 )
 
 // cmapCap is the type of errCMapCapped.
