@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
 )
@@ -30,9 +31,22 @@ const (
 const usage = "usage: ops-copilot extract <type> <max text bytes>"
 
 // Page is one page of a file's text. Title is empty for a page without one.
+// Headings are the page's headings in the order of their offsets, omitted
+// from the output when there are none (ADR 0010 §1).
 type Page struct {
-	Title string `json:"title"`
-	Text  string `json:"text"`
+	Title    string    `json:"title"`
+	Text     string    `json:"text"`
+	Headings []Heading `json:"headings,omitempty"`
+}
+
+// Heading is one heading of a page in the child's output (ADR 0010 §1).
+// Offset is the byte offset in the page's text where the heading's line or
+// paragraph starts; Level is 1 to 6; Title is the heading's text without
+// surrounding white space.
+type Heading struct {
+	Offset int    `json:"offset"`
+	Level  int    `json:"level"`
+	Title  string `json:"title"`
 }
 
 // ParseFunc parses one file of its type into pages.
@@ -44,7 +58,8 @@ type Page struct {
 // wrapping knowledge.ErrTextTooLarge or knowledge.ErrTooManyPages. Any other error
 // means the file cannot be parsed. A parser bounds the decompression it
 // controls to four times maxText (ADR 0008 §5). Run drops NUL characters,
-// replaces invalid UTF-8 and checks both limits again on what is returned.
+// replaces invalid UTF-8, keeps heading offsets valid, applies the heading
+// limits and checks both limits again on what is returned (clean).
 // A panic in a parser is recovered and the file refused as "cannot be
 // parsed".
 type ParseFunc func(data []byte, maxText int64) ([]Page, error)
@@ -83,8 +98,9 @@ type output struct {
 
 // Run is the extraction child. args are "<type> <max text bytes>"; the
 // limit is a positive decimal integer. It returns the exit status:
-//   - 0 after writing {"pages":[{"title":…,"text":…}]} to stdout, without
-//     HTML escaping;
+//   - 0 after writing {"pages":[{"title":…,"text":…,"headings":[…]}]} to
+//     stdout, without HTML escaping; "headings" is left out of a page that
+//     has none (ADR 0010 §1);
 //   - 3 for a refused file, with exactly one of "cannot be parsed", "text
 //     too large" or "too many pages" as a line on stderr;
 //   - 2 for bad arguments or a type with no registered parser, with a usage
@@ -163,15 +179,36 @@ func parseLimit(s string) (int64, bool) {
 // clean returns pages with NUL characters dropped and invalid UTF-8
 // replaced in every title and text, never nil, and checks the page and
 // text limits on the result.
+//
+// It moves each heading's offset with the text, so that it still points at
+// the same line (ADR 0010 §1). It drops a heading whose offset is outside
+// the text, inside a character or not past the previous heading's, or
+// whose level is below 1, and makes a deeper level than 6 a 6. It cleans,
+// trims and cuts each title to knowledge.MaxHeadingTitle bytes, drops a
+// heading whose title is then empty, and keeps at most
+// knowledge.MaxHeadings headings in all. Heading titles do not count in
+// the text limit. A page without headings is cleaned by cleanText alone.
 func clean(pages []Page, maxText int64) ([]Page, error) {
 	if len(pages) > knowledge.MaxPages {
 		return nil, knowledge.ErrTooManyPages
 	}
 	out := make([]Page, 0, len(pages))
 	var size int64
+	room := knowledge.MaxHeadings
 	for _, p := range pages {
 		p.Title = cleanText(p.Title)
-		p.Text = cleanText(p.Text)
+		if len(p.Headings) == 0 {
+			p.Text = cleanText(p.Text)
+		} else {
+			hs := orderedHeadings(p.Headings, len(p.Text))
+			offsets := make([]int, len(hs))
+			for i, h := range hs {
+				offsets[i] = h.Offset
+			}
+			p.Text, offsets = cleanTextOffsets(p.Text, offsets)
+			p.Headings = cleanHeadings(hs, offsets, room)
+			room -= len(p.Headings)
+		}
 		size += int64(len(p.Title)) + int64(len(p.Text))
 		if size > maxText {
 			return nil, knowledge.ErrTextTooLarge
@@ -181,11 +218,135 @@ func clean(pages []Page, maxText int64) ([]Page, error) {
 	return out, nil
 }
 
+// orderedHeadings returns the headings of hs whose offset is between 0 and
+// n and past the previous kept one's, in a new slice.
+func orderedHeadings(hs []Heading, n int) []Heading {
+	out := make([]Heading, 0, len(hs))
+	prev := -1
+	for _, h := range hs {
+		if h.Offset > prev && h.Offset <= n {
+			out = append(out, h)
+			prev = h.Offset
+		}
+	}
+	return out
+}
+
+// cleanHeadings returns at most room of hs, each at its offset in offsets
+// (-1 for a dropped one), with the rules of clean. It returns nil when none
+// is kept.
+func cleanHeadings(hs []Heading, offsets []int, room int) []Heading {
+	var out []Heading
+	prev := -1
+	for i, h := range hs {
+		if len(out) >= room {
+			break
+		}
+		off := offsets[i]
+		if off <= prev || h.Level < 1 {
+			continue
+		}
+		title := headingTitle(cleanText(h.Title))
+		if title == "" {
+			continue
+		}
+		out = append(out, Heading{Offset: off, Level: min(h.Level, maxHeadingLevel), Title: title})
+		prev = off
+	}
+	return out
+}
+
 // cleanText drops NUL characters from s and replaces each run of invalid
 // UTF-8 with U+FFFD, so the JSON encoder writes s as it is measured.
 func cleanText(s string) string {
 	s = strings.ReplaceAll(s, "\x00", "")
 	return strings.ToValidUTF8(s, "\uFFFD")
+}
+
+// cleanTextOffsets returns cleanText(s) and each byte offset of offsets
+// moved to the same place in it. offsets must strictly increase and lie
+// between 0 and len(s); it is not modified. The moved offsets never
+// decrease, and two may become equal. An offset on a dropped NUL moves to
+// what follows it; one inside a run of invalid UTF-8 moves to the start of
+// its U+FFFD; one inside a valid character becomes -1.
+func cleanTextOffsets(s string, offsets []int) (string, []int) {
+	s, offsets = dropNUL(s, offsets)
+	return replaceInvalid(s, offsets)
+}
+
+// dropNUL returns s without NUL bytes, and offsets, sorted and within s,
+// each moved back by the NUL bytes before it.
+func dropNUL(s string, offsets []int) (string, []int) {
+	out := make([]int, len(offsets))
+	if strings.IndexByte(s, 0) < 0 {
+		copy(out, offsets)
+		return s, out
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	j := 0
+	for i := 0; i <= len(s); i++ {
+		for ; j < len(offsets) && offsets[j] == i; j++ {
+			out[j] = b.Len()
+		}
+		if i < len(s) && s[i] != 0 {
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String(), out
+}
+
+// replaceInvalid returns s with each run of invalid UTF-8 replaced by one
+// U+FFFD, as strings.ToValidUTF8 does, and offsets, which never decrease
+// and lie within s, moved with it. An offset inside a valid character
+// becomes -1.
+func replaceInvalid(s string, offsets []int) (string, []int) {
+	out := make([]int, len(offsets))
+	if utf8.ValidString(s) {
+		for i, off := range offsets {
+			out[i] = -1
+			if off == len(s) || utf8.RuneStart(s[off]) {
+				out[i] = off
+			}
+		}
+		return s, out
+	}
+	var b strings.Builder
+	b.Grow(len(s) + utf8.UTFMax)
+	j := 0
+	invalid := false // the previous byte ended a run of invalid UTF-8
+	runStart := 0    // where the current run's U+FFFD starts in b
+	for i := 0; i < len(s); {
+		width, valid := 1, true
+		if s[i] >= utf8.RuneSelf {
+			_, width = utf8.DecodeRuneInString(s[i:])
+			valid = width > 1
+		}
+		at := b.Len()
+		if !valid && invalid {
+			at = runStart
+		}
+		for ; j < len(offsets) && offsets[j] < i+width; j++ {
+			out[j] = -1
+			if offsets[j] == i {
+				out[j] = at
+			}
+		}
+		switch {
+		case valid:
+			b.WriteString(s[i : i+width])
+			invalid = false
+		case !invalid:
+			runStart = b.Len()
+			b.WriteString("\uFFFD")
+			invalid = true
+		}
+		i += width
+	}
+	for ; j < len(offsets); j++ {
+		out[j] = b.Len() // offsets[j] == len(s)
+	}
+	return b.String(), out
 }
 
 // refuse writes the fixed reason for err as one line on stderr and returns

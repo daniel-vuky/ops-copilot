@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -69,47 +70,50 @@ func makeDOCX(t *testing.T, documentXML string) []byte {
 	)
 }
 
+// docxTextTests are the cases of TestParseDOCX, also checked by
+// TestDocxTextUnchanged.
+var docxTextTests = []struct {
+	name string
+	body string
+	want string
+}{
+	{
+		name: "paragraphs become lines",
+		body: `<w:p><w:r><w:t>First line</w:t></w:r></w:p>` +
+			`<w:p><w:r><w:t xml:space="preserve">Second </w:t></w:r><w:r><w:t>line</w:t></w:r></w:p>`,
+		want: "First line\nSecond line",
+	},
+	{
+		name: "tabs and breaks",
+		body: `<w:p><w:r><w:t>Name</w:t><w:tab/><w:t>Value</w:t><w:br/><w:t>Next &amp; last</w:t></w:r></w:p>`,
+		want: "Name\tValue\nNext & last",
+	},
+	{
+		name: "tab stops in paragraph properties are not text",
+		body: `<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>` +
+			`<w:r><w:t>Indented</w:t></w:r></w:p>`,
+		want: "Indented",
+	},
+	{
+		name: "empty paragraphs keep their lines",
+		body: `<w:p><w:r><w:t>Top</w:t></w:r></w:p><w:p/><w:p><w:r><w:t>Bottom</w:t></w:r></w:p>`,
+		want: "Top\n\nBottom",
+	},
+	{
+		name: "table cells are paragraphs",
+		body: `<w:tbl><w:tr><w:tc><w:p><w:r><w:t>A1</w:t></w:r></w:p></w:tc>` +
+			`<w:tc><w:p><w:r><w:t>B1</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`,
+		want: "A1\nB1",
+	},
+	{
+		name: "no paragraphs gives one empty page",
+		body: ``,
+		want: "",
+	},
+}
+
 func TestParseDOCX(t *testing.T) {
-	tests := []struct {
-		name string
-		body string
-		want string
-	}{
-		{
-			name: "paragraphs become lines",
-			body: `<w:p><w:r><w:t>First line</w:t></w:r></w:p>` +
-				`<w:p><w:r><w:t xml:space="preserve">Second </w:t></w:r><w:r><w:t>line</w:t></w:r></w:p>`,
-			want: "First line\nSecond line",
-		},
-		{
-			name: "tabs and breaks",
-			body: `<w:p><w:r><w:t>Name</w:t><w:tab/><w:t>Value</w:t><w:br/><w:t>Next &amp; last</w:t></w:r></w:p>`,
-			want: "Name\tValue\nNext & last",
-		},
-		{
-			name: "tab stops in paragraph properties are not text",
-			body: `<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>` +
-				`<w:r><w:t>Indented</w:t></w:r></w:p>`,
-			want: "Indented",
-		},
-		{
-			name: "empty paragraphs keep their lines",
-			body: `<w:p><w:r><w:t>Top</w:t></w:r></w:p><w:p/><w:p><w:r><w:t>Bottom</w:t></w:r></w:p>`,
-			want: "Top\n\nBottom",
-		},
-		{
-			name: "table cells are paragraphs",
-			body: `<w:tbl><w:tr><w:tc><w:p><w:r><w:t>A1</w:t></w:r></w:p></w:tc>` +
-				`<w:tc><w:p><w:r><w:t>B1</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`,
-			want: "A1\nB1",
-		},
-		{
-			name: "no paragraphs gives one empty page",
-			body: ``,
-			want: "",
-		},
-	}
-	for _, tt := range tests {
+	for _, tt := range docxTextTests {
 		t.Run(tt.name, func(t *testing.T) {
 			pages, err := parseDOCX(makeDOCX(t, docxBody(tt.body)), 1000)
 			if err != nil {
@@ -476,10 +480,14 @@ func FuzzDOCXText(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, doc string) {
 		const maxText = 1000
-		text, err := docxText(strings.NewReader(doc), maxText)
-		if err == nil && int64(len(text)) > maxText {
+		text, headings, err := docxText(strings.NewReader(doc), maxText, docxStyleSet{})
+		if err != nil {
+			return
+		}
+		if int64(len(text)) > maxText {
 			t.Errorf("docxText() returned %d bytes, want at most %d", len(text), maxText)
 		}
+		checkHeadingOffsets(t, Page{Text: text, Headings: headings})
 	})
 }
 
@@ -495,4 +503,504 @@ func TestRunDOCX(t *testing.T) {
 
 	code, stdout, stderr = runWith(bytes.NewReader(nil), "docx", "100000")
 	checkRefused(t, code, stdout, stderr, "cannot be parsed")
+}
+
+// makeDOCXStyles returns a minimal DOCX whose word/document.xml is
+// documentXML and whose word/styles.xml is stylesXML.
+func makeDOCXStyles(t *testing.T, documentXML, stylesXML string) []byte {
+	t.Helper()
+	return makeZip(t,
+		zipEntry{name: "[Content_Types].xml", body: `<Types/>`},
+		zipEntry{name: "word/styles.xml", body: stylesXML},
+		zipEntry{name: "word/document.xml", body: documentXML},
+	)
+}
+
+// docxStylesXML wraps styles in a transitional w:styles element.
+func docxStylesXML(styles string) string {
+	return docxStylesXMLNS(testWordNS, styles)
+}
+
+// docxStylesXMLNS wraps styles in a w:styles element whose w: prefix is ns.
+func docxStylesXMLNS(ns, styles string) string {
+	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+		`<w:styles xmlns:w="` + ns + `">` + styles + `</w:styles>`
+}
+
+// docxPara returns a paragraph of text whose w:pPr holds pPr.
+func docxPara(pPr, text string) string {
+	p := `<w:p>`
+	if pPr != "" {
+		p += `<w:pPr>` + pPr + `</w:pPr>`
+	}
+	if text != "" {
+		p += `<w:r><w:t xml:space="preserve">` + text + `</w:t></w:r>`
+	}
+	return p + `</w:p>`
+}
+
+// pStyle and outlineLvl are w:pPr children.
+func pStyle(id string) string    { return `<w:pStyle w:val="` + id + `"/>` }
+func outlineLvl(v string) string { return `<w:outlineLvl w:val="` + v + `"/>` }
+
+// headingStyles are the paragraph styles of TestDocxHeadings. Style ids are
+// localized, so only w:name and w:outlineLvl give levels.
+const headingStyles = `<w:style w:type="paragraph" w:default="1" w:styleId="Standard"><w:name w:val="Normal"/></w:style>` +
+	`<w:style w:type="paragraph" w:styleId="berschrift1"><w:name w:val="heading 1"/><w:basedOn w:val="Standard"/></w:style>` +
+	`<w:style w:type="paragraph" w:styleId="berschrift3"><w:name w:val="Heading 3"/><w:basedOn w:val="Standard"/></w:style>` +
+	`<w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/></w:style>` +
+	`<w:style w:type="paragraph" w:styleId="Custom"><w:name w:val="My custom"/><w:pPr><w:outlineLvl w:val="2"/></w:pPr></w:style>` +
+	`<w:style w:type="paragraph" w:styleId="Child"><w:name w:val="Child"/><w:basedOn w:val="berschrift1"/></w:style>` +
+	`<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="Body"/></w:style>` +
+	`<w:style w:type="character" w:styleId="CharHeading"><w:name w:val="heading 2"/></w:style>`
+
+func TestDocxHeadings(t *testing.T) {
+	body := docxPara("", "Intro") +
+		docxPara(pStyle("berschrift1"), "Überblick") +
+		docxPara(pStyle("Title"), "  Doc title  ") +
+		docxPara(pStyle("Custom"), "Custom level") +
+		docxPara(pStyle("Child"), "Child heading") +
+		docxPara(pStyle("berschrift3")+outlineLvl("0"), "Para wins") +
+		docxPara(pStyle("berschrift1"), "") +
+		docxPara(pStyle("berschrift1"), "   ") +
+		docxPara(pStyle("Heading2"), "Not a heading") +
+		docxPara(pStyle("CharHeading"), "Character style") +
+		docxPara("", "End")
+	data := makeDOCXStyles(t, docxBody(body), docxStylesXML(headingStyles))
+	pages, err := parseDOCX(data, 1000)
+	if err != nil {
+		t.Fatalf("parseDOCX() error = %v", err)
+	}
+	want := []Page{{
+		Text: "Intro\nÜberblick\n  Doc title  \nCustom level\nChild heading\nPara wins\n\n   \n" +
+			"Not a heading\nCharacter style\nEnd",
+		Headings: []Heading{
+			{Offset: 6, Level: 1, Title: "Überblick"},
+			{Offset: 17, Level: 1, Title: "Doc title"},
+			{Offset: 31, Level: 3, Title: "Custom level"},
+			{Offset: 44, Level: 1, Title: "Child heading"},
+			{Offset: 58, Level: 1, Title: "Para wins"},
+		},
+	}}
+	if !reflect.DeepEqual(pages, want) {
+		t.Fatalf("parseDOCX() = %q, want %q", pages, want)
+	}
+	// Each offset is where its paragraph starts in the text.
+	for _, h := range pages[0].Headings {
+		if !strings.HasPrefix(strings.TrimLeft(pages[0].Text[h.Offset:], " "), h.Title) ||
+			h.Offset > 0 && pages[0].Text[h.Offset-1] != '\n' {
+			t.Errorf("heading %v does not start its paragraph", h)
+		}
+	}
+}
+
+func TestDocxHeadingLevels(t *testing.T) {
+	styles := docxStylesXML(headingStyles +
+		`<w:style w:type="paragraph" w:styleId="H9"><w:name w:val="HEADING 9"/></w:style>` +
+		`<w:style w:type="paragraph" w:styleId="H10"><w:name w:val="heading 10"/></w:style>` +
+		`<w:style w:type="paragraph" w:styleId="Outline9"><w:name w:val="Body"/><w:pPr><w:outlineLvl w:val="9"/></w:pPr></w:style>` +
+		`<w:style w:type="paragraph" w:styleId="NameFirst"><w:name w:val="heading 2"/><w:pPr><w:outlineLvl w:val="4"/></w:pPr></w:style>` +
+		`<w:style w:type="paragraph" w:styleId="NameOver9"><w:name w:val="heading 2"/><w:pPr><w:outlineLvl w:val="9"/></w:pPr></w:style>` +
+		// The shape of Word's built-in "TOC Heading".
+		`<w:style w:type="paragraph" w:styleId="Inhaltsverzeichnisberschrift"><w:name w:val="TOC Heading"/>` +
+		`<w:basedOn w:val="berschrift1"/><w:pPr><w:outlineLvl w:val="9"/></w:pPr></w:style>` +
+		`<w:style w:type="paragraph" w:styleId="TOCChild"><w:name w:val="TOC child"/>` +
+		`<w:basedOn w:val="Inhaltsverzeichnisberschrift"/></w:style>`)
+	tests := []struct {
+		name string
+		body string
+		want []Heading
+	}{
+		{
+			name: "paragraph outline level 7 is capped at 6",
+			body: docxPara(outlineLvl("7"), "Deep"),
+			want: []Heading{{Offset: 0, Level: 6, Title: "Deep"}},
+		},
+		{
+			name: "paragraph outline level 9 on a heading style is body text",
+			body: docxPara(pStyle("berschrift3")+outlineLvl("9"), "Body"),
+		},
+		{
+			name: "paragraph outline level 10 falls back to the style",
+			body: docxPara(pStyle("berschrift3")+outlineLvl("10"), "Styled"),
+			want: []Heading{{Offset: 0, Level: 3, Title: "Styled"}},
+		},
+		{
+			name: "a TOC Heading style (outline level 9, based on heading 1) is no heading",
+			body: docxPara(pStyle("Inhaltsverzeichnisberschrift"), "Contents"),
+		},
+		{
+			name: "outline level 9 stops the lookup for styles based on it",
+			body: docxPara(pStyle("TOCChild"), "Contents"),
+		},
+		{
+			name: "a malformed paragraph outline level falls back to the style",
+			body: docxPara(pStyle("berschrift3")+outlineLvl("x"), "Styled"),
+			want: []Heading{{Offset: 0, Level: 3, Title: "Styled"}},
+		},
+		{
+			name: "heading 9 by name is capped at 6",
+			body: docxPara(pStyle("H9"), "Nine"),
+			want: []Heading{{Offset: 0, Level: 6, Title: "Nine"}},
+		},
+		{
+			name: "heading 10 is not a heading name",
+			body: docxPara(pStyle("H10"), "Ten"),
+		},
+		{
+			name: "style outline level 9 is body text",
+			body: docxPara(pStyle("Outline9"), "Body"),
+		},
+		{
+			name: "the style name comes before the style outline level",
+			body: docxPara(pStyle("NameFirst"), "Two"),
+			want: []Heading{{Offset: 0, Level: 2, Title: "Two"}},
+		},
+		{
+			name: "style named heading 2 with its own outlineLvl 9 stays level 2",
+			body: docxPara(pStyle("NameOver9"), "Two"),
+			want: []Heading{{Offset: 0, Level: 2, Title: "Two"}},
+		},
+		{
+			name: "an unknown style id is the default style",
+			body: docxPara(pStyle("Missing"), "Plain"),
+		},
+		{
+			name: "a style in a tracked property change is ignored",
+			body: docxPara(`<w:pPrChange w:id="1"><w:pPr>`+pStyle("berschrift1")+`</w:pPr></w:pPrChange>`, "Changed"),
+		},
+		{
+			name: "a style outside w:pPr is ignored",
+			body: `<w:p><w:r>` + pStyle("berschrift1") + `<w:t>Run</w:t></w:r></w:p>`,
+		},
+		{
+			name: "breaks and tabs stay in the title",
+			body: `<w:p><w:pPr>` + pStyle("berschrift1") + `</w:pPr><w:r><w:tab/><w:t>A</w:t><w:tab/><w:t>B</w:t><w:br/><w:t>C</w:t></w:r></w:p>`,
+			want: []Heading{{Offset: 0, Level: 1, Title: "A\tB\nC"}},
+		},
+		{
+			name: "a long title is cut to 1,000 bytes at a character boundary",
+			body: docxPara(pStyle("berschrift1"), "x"+strings.Repeat("é", 600)),
+			want: []Heading{{Offset: 0, Level: 1, Title: "x" + strings.Repeat("é", 499)}},
+		},
+		{
+			// The text box paragraph is a heading of its own; the host's
+			// title is its own text, without the text box.
+			name: "a text box paragraph inside a heading",
+			body: `<w:p><w:pPr>` + pStyle("Title") + `</w:pPr><w:r><w:t>Host</w:t><w:txbxContent>` +
+				docxPara(pStyle("berschrift3"), "Box") +
+				`</w:txbxContent><w:t xml:space="preserve"> after</w:t></w:r></w:p>` +
+				docxPara(pStyle("Custom"), "Next"),
+			want: []Heading{
+				{Offset: 0, Level: 1, Title: "Host after"},
+				{Offset: 5, Level: 3, Title: "Box"},
+				{Offset: 16, Level: 3, Title: "Next"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pages, err := parseDOCX(makeDOCXStyles(t, docxBody(tt.body), styles), 100000)
+			if err != nil {
+				t.Fatalf("parseDOCX() error = %v", err)
+			}
+			if len(pages) != 1 {
+				t.Fatalf("parseDOCX() = %d pages, want 1", len(pages))
+			}
+			if !reflect.DeepEqual(pages[0].Headings, tt.want) {
+				t.Errorf("headings = %v, want %v (text %q)", pages[0].Headings, tt.want, pages[0].Text)
+			}
+		})
+	}
+}
+
+func TestDocxHeadingsNoStyles(t *testing.T) {
+	body := docxBody(docxPara(outlineLvl("1"), "Outlined") + docxPara(pStyle("berschrift1"), "Styled"))
+	want := []Page{{
+		Text:     "Outlined\nStyled",
+		Headings: []Heading{{Offset: 0, Level: 2, Title: "Outlined"}},
+	}}
+	const maxText = 1000
+	tests := []struct {
+		name string
+		data func(t *testing.T) []byte
+	}{
+		{
+			name: "no word/styles.xml",
+			data: func(t *testing.T) []byte { return makeDOCX(t, body) },
+		},
+		{
+			name: "malformed styles.xml",
+			data: func(t *testing.T) []byte {
+				return makeDOCXStyles(t, body, `<w:styles xmlns:w="`+testWordNS+`"><w:style w:styleId="berschrift1">`)
+			},
+		},
+		{
+			name: "styles.xml that is not w:styles",
+			data: func(t *testing.T) []byte {
+				return makeDOCXStyles(t, body, `<w:document xmlns:w="`+testWordNS+`">`+headingStyles+`</w:document>`)
+			},
+		},
+		{
+			name: "styles.xml in another namespace",
+			data: func(t *testing.T) []byte {
+				return makeDOCXStyles(t, body, `<w:styles xmlns:w="urn:example:not-word">`+headingStyles+`</w:styles>`)
+			},
+		},
+		{
+			// The part parses, but its trailing white space passes the
+			// bound, so finish refuses it.
+			name: "complete styles.xml with trailing white space past the bound",
+			data: func(t *testing.T) []byte {
+				return makeDOCXStyles(t, body, docxStylesXML(headingStyles)+strings.Repeat(" ", 4*maxText))
+			},
+		},
+		{
+			name: "styles.xml past the decompression bound",
+			data: func(t *testing.T) []byte {
+				pad := "<!--" + strings.Repeat(" ", 4*maxText) + "-->"
+				return makeDOCXStyles(t, body, docxStylesXML(headingStyles+pad))
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pages, err := parseDOCX(tt.data(t), maxText)
+			if err != nil {
+				t.Fatalf("parseDOCX() error = %v", err)
+			}
+			if !reflect.DeepEqual(pages, want) {
+				t.Errorf("parseDOCX() = %q, want %q", pages, want)
+			}
+		})
+	}
+
+	// filler returns n paragraph styles that give no level.
+	filler := func(n int) string {
+		var b strings.Builder
+		for i := range n {
+			b.WriteString(`<w:style w:type="paragraph" w:styleId="F` + strconv.Itoa(i) + `"><w:name w:val="F"/></w:style>`)
+		}
+		return b.String()
+	}
+	// headingStyles holds 7 paragraph styles and 1 character style.
+	for _, tt := range []struct {
+		name   string
+		styles int
+		want   []Heading
+	}{
+		{
+			name:   "10,000 paragraph styles are read",
+			styles: maxDocxStyles,
+			want:   []Heading{{Offset: 0, Level: 2, Title: "Outlined"}, {Offset: 9, Level: 1, Title: "Styled"}},
+		},
+		{
+			name:   "10,001 paragraph styles are treated as no styles",
+			styles: maxDocxStyles + 1,
+			want:   []Heading{{Offset: 0, Level: 2, Title: "Outlined"}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			styles := docxStylesXML(headingStyles + filler(tt.styles-7))
+			pages, err := parseDOCX(makeDOCXStyles(t, body, styles), 1<<20)
+			if err != nil {
+				t.Fatalf("parseDOCX() error = %v", err)
+			}
+			if !reflect.DeepEqual(pages[0].Headings, tt.want) {
+				t.Errorf("headings = %v, want %v", pages[0].Headings, tt.want)
+			}
+		})
+	}
+
+	t.Run("styles.xml of exactly four times the limit is read", func(t *testing.T) {
+		styles := docxStylesXML(headingStyles + "<!---->")
+		styles = docxStylesXML(headingStyles + "<!--" + strings.Repeat(" ", 4*maxText-len(styles)) + "-->")
+		if len(styles) != 4*maxText {
+			t.Fatalf("fixture is %d bytes, want %d", len(styles), 4*maxText)
+		}
+		pages, err := parseDOCX(makeDOCXStyles(t, body, styles), maxText)
+		if err != nil {
+			t.Fatalf("parseDOCX() error = %v", err)
+		}
+		wantHeadings := []Heading{{Offset: 0, Level: 2, Title: "Outlined"}, {Offset: 9, Level: 1, Title: "Styled"}}
+		if !reflect.DeepEqual(pages[0].Headings, wantHeadings) {
+			t.Errorf("headings = %v, want %v", pages[0].Headings, wantHeadings)
+		}
+	})
+}
+
+func TestDocxBasedOnCycle(t *testing.T) {
+	// chain returns n styles S0 basedOn S1 … basedOn S(n-1), the last named
+	// heading 1.
+	chain := func(n int) string {
+		var b strings.Builder
+		for i := 0; i < n; i++ {
+			id := "S" + strconv.Itoa(i)
+			if i == n-1 {
+				b.WriteString(`<w:style w:type="paragraph" w:styleId="` + id + `"><w:name w:val="heading 1"/></w:style>`)
+				continue
+			}
+			b.WriteString(`<w:style w:type="paragraph" w:styleId="` + id + `"><w:name w:val="` + id + `"/>` +
+				`<w:basedOn w:val="S` + strconv.Itoa(i+1) + `"/></w:style>`)
+		}
+		return b.String()
+	}
+	tests := []struct {
+		name   string
+		styles string
+		style  string
+		want   []Heading
+	}{
+		{
+			name: "two styles based on each other",
+			styles: `<w:style w:type="paragraph" w:styleId="A"><w:name w:val="A"/><w:basedOn w:val="B"/></w:style>` +
+				`<w:style w:type="paragraph" w:styleId="B"><w:name w:val="B"/><w:basedOn w:val="A"/></w:style>`,
+			style: "A",
+		},
+		{
+			name:   "a style based on itself",
+			styles: `<w:style w:type="paragraph" w:styleId="A"><w:name w:val="A"/><w:basedOn w:val="A"/></w:style>`,
+			style:  "A",
+		},
+		{
+			name:   "a heading 16 steps away is found",
+			styles: chain(17),
+			style:  "S0",
+			want:   []Heading{{Offset: 0, Level: 1, Title: "Text"}},
+		},
+		{
+			name:   "a heading 17 steps away is not",
+			styles: chain(18),
+			style:  "S0",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := makeDOCXStyles(t, docxBody(docxPara(pStyle(tt.style), "Text")), docxStylesXML(tt.styles))
+			pages, err := parseDOCX(data, 1000)
+			if err != nil {
+				t.Fatalf("parseDOCX() error = %v", err)
+			}
+			want := []Page{{Text: "Text", Headings: tt.want}}
+			if !reflect.DeepEqual(pages, want) {
+				t.Errorf("parseDOCX() = %q, want %q", pages, want)
+			}
+		})
+	}
+}
+
+func TestDocxHeadingsCap(t *testing.T) {
+	t.Run("paragraphs in order", func(t *testing.T) {
+		var b strings.Builder
+		for i := 0; i <= knowledge.MaxHeadings; i++ {
+			b.WriteString(docxPara(outlineLvl("0"), "h"))
+		}
+		pages, err := parseDOCX(makeDOCX(t, docxBody(b.String())), 1<<20)
+		if err != nil {
+			t.Fatalf("parseDOCX() error = %v", err)
+		}
+		hs := pages[0].Headings
+		if len(hs) != knowledge.MaxHeadings {
+			t.Fatalf("got %d headings, want %d", len(hs), knowledge.MaxHeadings)
+		}
+		if last := hs[len(hs)-1]; last.Offset != 2*(knowledge.MaxHeadings-1) {
+			t.Errorf("last heading = %v, want offset %d", last, 2*(knowledge.MaxHeadings-1))
+		}
+	})
+
+	t.Run("a heading closing after its text box headings", func(t *testing.T) {
+		// The outer heading closes after 2×MaxHeadings+1 nested ones, so
+		// the list is compacted before it arrives, and it still comes first.
+		var b strings.Builder
+		b.WriteString(`<w:p><w:pPr>` + outlineLvl("0") + `</w:pPr><w:r><w:t>Outer</w:t><w:txbxContent>`)
+		for i := 0; i <= 2*knowledge.MaxHeadings; i++ {
+			b.WriteString(docxPara(outlineLvl("1"), "h"))
+		}
+		b.WriteString(`</w:txbxContent></w:r></w:p>`)
+		pages, err := parseDOCX(makeDOCX(t, docxBody(b.String())), 4<<20)
+		if err != nil {
+			t.Fatalf("parseDOCX() error = %v", err)
+		}
+		hs := pages[0].Headings
+		if len(hs) != knowledge.MaxHeadings {
+			t.Fatalf("got %d headings, want %d", len(hs), knowledge.MaxHeadings)
+		}
+		if want := (Heading{Offset: 0, Level: 1, Title: "Outer"}); hs[0] != want {
+			t.Errorf("first heading = %v, want %v", hs[0], want)
+		}
+		// "Outer", then each nested "h" on its own line.
+		if last := hs[len(hs)-1]; last.Offset != len("Outer\n")+2*(knowledge.MaxHeadings-2) {
+			t.Errorf("last heading = %v, want offset %d", last, len("Outer\n")+2*(knowledge.MaxHeadings-2))
+		}
+		checkHeadingOffsets(t, pages[0])
+	})
+}
+
+func TestDocxHeadingsStrict(t *testing.T) {
+	body := docxBodyNS(testWordStrictNS, docxPara(pStyle("berschrift1"), "Styled")+docxPara(outlineLvl("2"), "Outlined"))
+	pages, err := parseDOCX(makeDOCXStyles(t, body, docxStylesXMLNS(testWordStrictNS, headingStyles)), 1000)
+	if err != nil {
+		t.Fatalf("parseDOCX() error = %v", err)
+	}
+	want := []Page{{
+		Text:     "Styled\nOutlined",
+		Headings: []Heading{{Offset: 0, Level: 1, Title: "Styled"}, {Offset: 7, Level: 3, Title: "Outlined"}},
+	}}
+	if !reflect.DeepEqual(pages, want) {
+		t.Errorf("parseDOCX() = %q, want %q", pages, want)
+	}
+}
+
+// TestDocxTextUnchanged checks that every DOCX fixture keeps its text, byte
+// for byte, when each of its paragraphs is a heading.
+func TestDocxTextUnchanged(t *testing.T) {
+	type fixture struct {
+		name     string
+		document func(body string) string
+		body     string
+		want     string
+	}
+	var fixtures []fixture
+	for _, tt := range docxTextTests {
+		fixtures = append(fixtures, fixture{tt.name, docxBody, tt.body, tt.want})
+	}
+	for _, tt := range docxAltContentTests {
+		fixtures = append(fixtures, fixture{tt.name, func(body string) string {
+			return altContentDocument(tt.ns, tt.mc, body)
+		}, tt.body, tt.want})
+	}
+	heading := strings.NewReplacer(`<w:p>`, `<w:p><w:pPr>`+pStyle("berschrift1")+`</w:pPr>`)
+	for _, f := range fixtures {
+		t.Run(f.name, func(t *testing.T) {
+			for _, data := range [][]byte{
+				makeDOCX(t, f.document(f.body)),
+				makeDOCXStyles(t, f.document(heading.Replace(f.body)), docxStylesXML(headingStyles)),
+			} {
+				pages, err := parseDOCX(data, 1000)
+				if err != nil {
+					t.Fatalf("parseDOCX() error = %v", err)
+				}
+				if len(pages) != 1 || pages[0].Text != f.want {
+					t.Fatalf("parseDOCX() = %q, want text %q", pages, f.want)
+				}
+				checkHeadingOffsets(t, pages[0])
+			}
+		})
+	}
+}
+
+// checkHeadingOffsets fails t unless p's headings strictly increase and
+// each starts a line of p's text.
+func checkHeadingOffsets(t *testing.T, p Page) {
+	t.Helper()
+	prev := -1
+	for _, h := range p.Headings {
+		if h.Offset <= prev || h.Offset > len(p.Text) || h.Offset > 0 && p.Text[h.Offset-1] != '\n' {
+			t.Errorf("heading %v is not at a line start after %d in %q", h, prev, p.Text)
+		}
+		if h.Level < 1 || h.Level > 6 || h.Title == "" || h.Title != strings.TrimSpace(h.Title) {
+			t.Errorf("heading %v has a bad level or title", h)
+		}
+		prev = h.Offset
+	}
 }

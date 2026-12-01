@@ -701,7 +701,8 @@ func TestRunExtract(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("run() = %d, want 0 (stderr %q)", code, stderr.String())
 	}
-	if want := `{"pages":[{"title":"","text":"# Runbook <b>&</b>"}]}` + "\n"; stdout.String() != want {
+	if want := `{"pages":[{"title":"","text":"# Runbook <b>&</b>",` +
+		`"headings":[{"offset":0,"level":1,"title":"Runbook <b>&</b>"}]}]}` + "\n"; stdout.String() != want {
 		t.Errorf("stdout = %q, want %q", stdout.String(), want)
 	}
 	if stderr.Len() != 0 {
@@ -765,7 +766,8 @@ func TestExtractChild(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("child exit = %d, want 0 (stderr %q)", code, stderr)
 		}
-		if want := `{"pages":[{"title":"","text":"# Title\n<i>body</i>\n"}]}` + "\n"; stdout != want {
+		if want := `{"pages":[{"title":"","text":"# Title\n<i>body</i>\n",` +
+			`"headings":[{"offset":0,"level":1,"title":"Title"}]}]}` + "\n"; stdout != want {
 			t.Errorf("stdout = %q, want %q", stdout, want)
 		}
 	})
