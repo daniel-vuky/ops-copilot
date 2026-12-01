@@ -1,7 +1,7 @@
 // Display helpers for the Knowledge screen. Sizes use binary units (MB =
 // 2^20 bytes, as DOCUMENT_MAX_FILE_MB does); days are shown in DISPLAY_TZ
 // (ADR 0001 §2) with a fixed English month list, whatever the browser locale.
-import type { DocumentState, DocumentType } from "../api/types";
+import type { DocumentState, DocumentType, SearchHit } from "../api/types";
 
 const KB = 1024;
 const MB = 1024 * 1024;
@@ -89,13 +89,18 @@ export function typeLabel(type: DocumentType): string {
   }
 }
 
-/** stateLabel names a document state for its pill. */
+/**
+ * stateLabel names a document state for its pill. extracted is shown as
+ * "Indexing": it is the step before indexed (ADR 0010 §5).
+ */
 export function stateLabel(state: DocumentState): string {
   switch (state) {
     case "extracting":
       return "Extracting";
     case "extracted":
-      return "Extracted";
+      return "Indexing";
+    case "indexed":
+      return "Indexed";
     case "no_text":
       return "No text";
     case "failed":
@@ -105,12 +110,13 @@ export function stateLabel(state: DocumentState): string {
   }
 }
 
-/** statePill is the pill class of a document state. */
+/** statePill is the pill class of a document state: info while work runs, success once indexed. */
 export function statePill(state: DocumentState): string {
   switch (state) {
     case "extracting":
-      return "pill p-info";
     case "extracted":
+      return "pill p-info";
+    case "indexed":
       return "pill p-success";
     case "no_text":
       return "pill p-warning";
@@ -119,4 +125,42 @@ export function statePill(state: DocumentState): string {
     default:
       return "pill p-neutral";
   }
+}
+
+/**
+ * hitLabel names where a search hit is: "name · page “title”" for a titled
+ * draw.io page, "name · section" for a hit in a section, else
+ * "name · page N".
+ */
+export function hitLabel(hit: SearchHit): string {
+  if (hit.type === "drawio" && hit.section !== "") {
+    return `${hit.name} · page “${hit.section}”`;
+  }
+  if (hit.section !== "") {
+    return `${hit.name} · ${hit.section}`;
+  }
+  return `${hit.name} · page ${hit.page}`;
+}
+
+/**
+ * documentPath is the SPA path of document id's page, which starts at its
+ * first stored page (ADR 0010 §7).
+ */
+export function documentPath(id: number): string {
+  return `/knowledge/documents/${id}`;
+}
+
+/** hitPath is the SPA path of a hit's document, starting at the chunk's page and start (ADR 0010 §7). */
+export function hitPath(hit: SearchHit): string {
+  const params = new URLSearchParams({ page: String(hit.page), offset: String(hit.start) });
+  return `${documentPath(hit.document_id)}?${params.toString()}`;
+}
+
+/**
+ * formatScore shows a search score with one decimal, as "11.4". A small
+ * library gives tiny bm25 scores such as 2.6e-06, so a score under 0.1 shows
+ * as "<0.1" rather than a misleading "0.0".
+ */
+export function formatScore(score: number): string {
+  return score >= 0.1 ? score.toFixed(1) : "<0.1";
 }

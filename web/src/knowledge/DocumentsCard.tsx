@@ -1,7 +1,8 @@
 import { useRef, useState, type ChangeEvent, type Ref } from "react";
+import { Link } from "react-router";
 import type { DocumentJSON, DocumentState } from "../api/types";
 import { accept } from "./api";
-import { formatDay, formatSize, stateLabel, statePill, typeLabel } from "./format";
+import { documentPath, formatDay, formatSize, stateLabel, statePill, typeLabel } from "./format";
 
 /** Filter is the documents tab: every document, or one final state. */
 type Filter = "all" | Extract<DocumentState, "no_text" | "failed">;
@@ -16,7 +17,7 @@ const emptyFilter: Record<Exclude<Filter, "all">, string> = {
 const skeletonRows = 3;
 
 /** The number of table columns. */
-const columns = 6;
+const columns = 7;
 
 /** DocumentsCardProps feed the documents card. */
 export type DocumentsCardProps = {
@@ -39,7 +40,8 @@ export type DocumentsCardProps = {
 
 /**
  * DocumentsCard is the documents table with its All / No text / Failed tabs
- * (filtered in the client). Names are always rendered as text.
+ * (filtered in the client). Each name links to its document page and is
+ * always rendered as text.
  */
 export function DocumentsCard(props: DocumentsCardProps) {
   const { documents, displayTZ, loadError, refreshFailed, headingRef, onRetry, busy } = props;
@@ -100,6 +102,9 @@ export function DocumentsCard(props: DocumentsCardProps) {
               <th scope="col">Type</th>
               <th scope="col" className="r">
                 Size
+              </th>
+              <th scope="col" className="r">
+                Chunks
               </th>
               <th scope="col">State</th>
               <th scope="col">Uploaded</th>
@@ -190,13 +195,17 @@ function DocumentRow({ doc, displayTZ, busy, onReplace, onDelete }: DocumentRowP
   return (
     <tr>
       <td>
-        <span className="strong oc-doc-name">{doc.name}</span>
+        <Link className="link oc-doc-name" to={documentPath(doc.id)}>
+          {doc.name}
+        </Link>
         <div className="small muted mono">doc {doc.id}</div>
       </td>
       <td>
         <span className="tag">{typeLabel(doc.type)}</span>
       </td>
       <td className="r mono small">{formatSize(doc.size_bytes)}</td>
+      {/* Only an indexed document has chunks (ADR 0010 §5). */}
+      <td className="r mono small">{doc.state === "indexed" ? doc.chunk_count : "—"}</td>
       <td>
         <span className={statePill(doc.state)}>{stateLabel(doc.state)}</span>
         {doc.state === "failed" && doc.failure_reason && (

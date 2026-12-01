@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
-import { ApiError } from "../api/client";
-import type { DocumentJSON, DocumentsResponse } from "../api/types";
+import { ApiError, errorText } from "../api/client";
+import type { DocumentJSON, DocumentState, DocumentsResponse } from "../api/types";
 import {
   checkFile,
   deleteDocument,
@@ -9,23 +9,31 @@ import {
   fetchDocuments,
   type Refusal,
   replaceDocument,
+  searchesQueryKey,
   uploadDocument,
   useDocuments,
 } from "../knowledge/api";
 import { DocumentsCard } from "../knowledge/DocumentsCard";
+import { SearchCard } from "../knowledge/SearchCard";
 import { UploadCard } from "../knowledge/UploadCard";
 
 /** Line is one message of the status line. */
 type Line = { id: number; text: string; error: boolean };
 
-/** errorText is the message to show for a failed call. */
-function errorText(err: unknown): string {
-  return err instanceof ApiError ? err.message : "something went wrong";
-}
-
 /** isSignedOut reports whether err is a 401: the session ended. */
 function isSignedOut(err: unknown): boolean {
   return err instanceof ApiError && err.status === 401;
+}
+
+/**
+ * newlyIndexed reports whether a document that was extracting or indexing
+ * (extracted) in before is indexed in after: it can now match a search.
+ */
+function newlyIndexed(before: Map<number, DocumentState>, after: DocumentJSON[]): boolean {
+  return after.some((d) => {
+    const was = before.get(d.id);
+    return d.state === "indexed" && (was === "extracting" || was === "extracted");
+  });
 }
 
 /** cancelDrag keeps the browser from opening a file dropped next to the drop zone. */
@@ -34,11 +42,13 @@ function cancelDrag(e: DragEvent) {
 }
 
 /**
- * Knowledge is the Knowledge screen (UC-02): the upload card and the
- * documents table. Files upload one after another; every result, and every
- * replace or delete result, goes to one status line. A new action clears the
+ * Knowledge is the Knowledge screen (UC-02, UC-03): the upload card, the
+ * "Try a search" card (its query in ?q=) and the documents table. Files
+ * upload one after another; every result, and every replace or delete
+ * result, goes to one status line. A new action clears the
  * line unless an upload queue is still running. The queue stops when the
- * session ends (401) or the screen is left.
+ * session ends (401) or the screen is left. When the polled list shows a
+ * document become indexed, the shown search runs again.
  */
 export function Knowledge() {
   const queryClient = useQueryClient();
@@ -53,6 +63,7 @@ export function Knowledge() {
   const queued = useRef({ done: 0, total: 0 });
   const alive = useRef(true);
   const docsHeading = useRef<HTMLHeadingElement>(null);
+  const states = useRef<Map<number, DocumentState>>(new Map());
 
   useEffect(() => {
     alive.current = true;
@@ -60,6 +71,18 @@ export function Knowledge() {
       alive.current = false;
     };
   }, []);
+
+  const listed = documents.data?.documents;
+  useEffect(() => {
+    if (listed === undefined) {
+      return;
+    }
+    const before = states.current;
+    states.current = new Map(listed.map((d) => [d.id, d.state]));
+    if (newlyIndexed(before, listed)) {
+      void queryClient.invalidateQueries({ queryKey: searchesQueryKey });
+    }
+  }, [listed, queryClient]);
 
   const say = useCallback((text: string, error: boolean) => {
     nextLine.current += 1;
@@ -229,6 +252,7 @@ export function Knowledge() {
           ))}
         </div>
       </UploadCard>
+      <SearchCard />
       <DocumentsCard
         documents={data?.documents}
         displayTZ={data?.display_tz ?? "UTC"}

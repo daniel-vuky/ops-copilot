@@ -44,7 +44,6 @@ describe("routes", () => {
     ["/investigations/42", "Operate", "Investigation", "42"],
     ["/cve", "Operate", "CVE"],
     ["/cve/findings/7", "Operate", "CVE finding", "7"],
-    ["/knowledge/documents/abc", "Operate", "Document", "abc"],
     ["/projects", "Configure", "Projects"],
     ["/settings", "Configure", "Settings"],
   ];
@@ -70,6 +69,26 @@ describe("routes", () => {
     expect(crumb(container)?.textContent).toBe("Operate");
     expect(document.title).toBe("Knowledge · Ops Copilot");
     expect(screen.getByRole("heading", { level: 2, name: "Add documents" })).toBeInTheDocument();
+    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
+  });
+
+  it("/knowledge/documents/:documentId renders the document page in the shell", () => {
+    const calls = mockFetch(() => never());
+    const { container } = renderAt("/knowledge/documents/42?page=2&offset=10");
+
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Document");
+    expect(crumb(container)?.textContent).toBe("Operate");
+    expect(document.title).toBe("Document · Ops Copilot");
+    expect(screen.getByText("Loading the document…")).toBeInTheDocument();
+    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
+    expect(calls.map((c) => c.url)).toEqual(["/api/documents/42"]);
+  });
+
+  it("/knowledge/documents/abc renders the document page's not-found message", () => {
+    renderAt("/knowledge/documents/abc");
+
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Document");
+    expect(screen.getByText("Document not found")).toBeInTheDocument();
     expect(screen.queryByText("This screen is not built yet.")).toBeNull();
   });
 

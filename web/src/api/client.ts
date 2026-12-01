@@ -16,6 +16,14 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * errorText is the message to show for a failed call: the server's message
+ * for an ApiError, a generic one for anything else.
+ */
+export function errorText(err: unknown): string {
+  return err instanceof ApiError ? err.message : "something went wrong";
+}
+
 /** Methods that never change state, so they carry no CSRF token (ADR 0007 §5). */
 const safeMethods = new Set(["GET", "HEAD", "OPTIONS"]);
 

@@ -1,8 +1,9 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { DocumentJSON, DocumentsResponse } from "../api/types";
+import type { DocumentJSON, DocumentsResponse, SearchHit, SearchResponse } from "../api/types";
 import { meQueryKey, queryClient } from "../app/queryClient";
 import { pollInterval, pollMs } from "../knowledge/api";
 import { json, mockFetch, never, noContent, testMe } from "../test/fetch";
@@ -17,7 +18,8 @@ function doc(over: Partial<DocumentJSON> = {}): DocumentJSON {
     name: "Payment gateway runbook.md",
     type: "markdown",
     size_bytes: 18 * 1024,
-    state: "extracted",
+    state: "indexed",
+    chunk_count: 12,
     uploaded_at: "2026-11-27T03:00:00Z",
     uploaded_by: "khoa@example.test",
     uploaded_by_name: "Khoa Le",
@@ -94,14 +96,23 @@ function file(name: string, size = 10): File {
   return f;
 }
 
-/** renderKnowledge renders the screen for the signed-in test person. */
-function renderKnowledge() {
+/**
+ * renderKnowledge renders the screen at path for the signed-in test person,
+ * in a memory router (the search card reads and sets ?q=).
+ */
+function renderKnowledge(path = "/knowledge") {
   queryClient.setQueryData(meQueryKey, testMe);
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <Knowledge />
-    </QueryClientProvider>,
-  );
+  const router = createMemoryRouter([{ path: "/knowledge", element: <Knowledge /> }], {
+    initialEntries: [path],
+  });
+  return {
+    router,
+    ...render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    ),
+  };
 }
 
 /** The upload input inside the drop label. */
@@ -162,10 +173,14 @@ describe("Knowledge list", () => {
     const r = within(screen.getByRole("table")).getAllByRole("row");
     expect(r).toHaveLength(5);
     const first = row("Payment gateway runbook.md");
+    expect(within(first).getByRole("link", { name: "Payment gateway runbook.md" })).toHaveAttribute(
+      "href",
+      "/knowledge/documents/14",
+    );
     expect(within(first).getByText("doc 14")).toBeInTheDocument();
     expect(within(first).getByText("Markdown")).toHaveClass("tag");
     expect(within(first).getByText("18 KB")).toBeInTheDocument();
-    expect(within(first).getByText("Extracted")).toHaveClass("pill", "p-success");
+    expect(within(first).getByText("Indexed")).toHaveClass("pill", "p-success");
     expect(within(first).getByText("27 Nov 2026")).toBeInTheDocument();
     expect(within(first).getByText("Khoa Le")).toBeInTheDocument();
 
@@ -194,6 +209,45 @@ describe("Knowledge list", () => {
     const reason = within(row("Payment gateway runbook.md")).getByText("took longer than 60 s");
     expect(reason).toBeVisible();
     expect(reason).toHaveClass("small", "muted");
+  });
+
+  it("shows the chunk count of indexed documents and the indexing state", async () => {
+    serve(() =>
+      json(
+        200,
+        list([
+          doc(),
+          doc({ id: 7, name: "Incident postmortem.pdf", type: "pdf", state: "extracted", chunk_count: 0 }),
+          doc({ id: 31, name: "Checkout.drawio", type: "drawio", state: "no_text", chunk_count: 0 }),
+        ]),
+      ),
+    );
+    renderKnowledge();
+
+    await screen.findByText("Payment gateway runbook.md");
+    const headers = within(screen.getByRole("table")).getAllByRole("columnheader");
+    expect(headers.map((h) => h.textContent)).toEqual([
+      "Name",
+      "Type",
+      "Size",
+      "Chunks",
+      "State",
+      "Uploaded",
+      "Actions",
+    ]);
+    const cells = (name: string) => within(row(name)).getAllByRole("cell");
+    expect(cells("Payment gateway runbook.md")[3]).toHaveTextContent(/^12$/);
+    expect(cells("Payment gateway runbook.md")[3]).toHaveClass("r", "mono");
+    expect(within(row("Payment gateway runbook.md")).getByText("Indexed")).toHaveClass(
+      "pill",
+      "p-success",
+    );
+    expect(cells("Incident postmortem.pdf")[3]).toHaveTextContent(/^—$/);
+    expect(within(row("Incident postmortem.pdf")).getByText("Indexing")).toHaveClass(
+      "pill",
+      "p-info",
+    );
+    expect(cells("Checkout.drawio")[3]).toHaveTextContent(/^—$/);
   });
 
   it("shows the upload day in the display zone", async () => {
@@ -246,6 +300,10 @@ describe("Knowledge list", () => {
     const { container } = renderKnowledge();
 
     expect(await screen.findByText("<b>x</b>.md")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "<b>x</b>.md" })).toHaveAttribute(
+      "href",
+      "/knowledge/documents/14",
+    );
     expect(container.querySelector("b")).toBeNull();
     expect(screen.getByRole("button", { name: "Replace <b>x</b>.md" })).toBeInTheDocument();
   });
@@ -703,11 +761,12 @@ describe("Knowledge replace and delete", () => {
 });
 
 describe("Knowledge polling", () => {
-  it("polls every 2 s only while a document is extracting", () => {
+  it("polls every 2 s only while a document is extracting or indexing", () => {
     expect(pollMs).toBe(2000);
     expect(pollInterval(undefined)).toBe(false);
     expect(pollInterval(list([doc()]))).toBe(false);
     expect(pollInterval(list([doc(), doc({ id: 2, state: "extracting" })]))).toBe(2000);
+    expect(pollInterval(list([doc(), doc({ id: 2, state: "extracted" })]))).toBe(2000);
   });
 
   describe("in the screen", () => {
@@ -719,7 +778,7 @@ describe("Knowledge polling", () => {
       const answers = [
         list([doc({ state: "extracting" })]),
         list([doc({ state: "extracting" })]),
-        list([doc({ state: "extracted" })]),
+        list([doc({ state: "indexed" })]),
       ];
       const sent = serve(() => json(200, answers.length > 1 ? answers.shift() : answers[0]));
       renderKnowledge();
@@ -731,19 +790,332 @@ describe("Knowledge polling", () => {
       expect(gets(sent)).toBe(2);
       await act(() => vi.advanceTimersByTimeAsync(pollMs));
       expect(gets(sent)).toBe(3);
-      expect(await screen.findByText("Extracted")).toBeInTheDocument();
+      expect(await screen.findByText("Indexed")).toBeInTheDocument();
 
       await act(() => vi.advanceTimersByTimeAsync(pollMs * 3));
       expect(gets(sent)).toBe(3);
     });
 
+    it("fetches again while indexing and stops once indexed", async () => {
+      const answers = [list([doc({ state: "extracted", chunk_count: 0 })]), list([doc()])];
+      const sent = serve(() => json(200, answers.length > 1 ? answers.shift() : answers[0]));
+      renderKnowledge();
+
+      expect(await screen.findByText("Indexing")).toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(pollMs));
+      expect(gets(sent)).toBe(2);
+      expect(await screen.findByText("Indexed")).toBeInTheDocument();
+
+      await act(() => vi.advanceTimersByTimeAsync(pollMs * 3));
+      expect(gets(sent)).toBe(2);
+    });
+
+    it("runs the shown search again when a document becomes indexed", async () => {
+      const answers = [list([doc({ state: "extracted", chunk_count: 0 })]), list([doc()])];
+      let indexed = false;
+      const sent = serve(() => json(200, answers.length > 1 ? answers.shift() : answers[0]), {
+        "GET /api/documents/search?q=gateway": () => json(200, { hits: indexed ? [hit()] : [] }),
+      });
+      renderKnowledge("/knowledge?q=gateway");
+
+      expect(await within(searchCard()).findByText("No documents match")).toBeInTheDocument();
+      expect(searches(sent)).toEqual(["/api/documents/search?q=gateway"]);
+
+      indexed = true;
+      await act(() => vi.advanceTimersByTimeAsync(pollMs));
+      expect(await screen.findByText("Indexed")).toBeInTheDocument();
+
+      expect(
+        await within(searchCard()).findByRole("link", { name: /2\. Timeouts/ }),
+      ).toBeInTheDocument();
+      expect(searches(sent)).toEqual([
+        "/api/documents/search?q=gateway",
+        "/api/documents/search?q=gateway",
+      ]);
+    });
+
     it("does not poll when nothing is extracting", async () => {
       const sent = serve(() => json(200, list([doc()])));
       renderKnowledge();
-      await screen.findByText("Extracted");
+      await screen.findByText("Indexed");
 
       await act(() => vi.advanceTimersByTimeAsync(pollMs * 3));
       expect(gets(sent)).toBe(1);
     });
+  });
+});
+
+/** hit builds a search hit with sensible defaults. */
+function hit(over: Partial<SearchHit> = {}): SearchHit {
+  return {
+    document_id: 14,
+    name: "Payment gateway runbook.md",
+    type: "markdown",
+    page: 1,
+    section: "2. Timeouts",
+    start: 0,
+    end: 120,
+    snippet: [
+      { text: "keep the ", mark: false },
+      { text: "gateway", mark: true },
+      { text: " client timeout at 8 s", mark: false },
+    ],
+    score: 11.4372,
+    ...over,
+  };
+}
+
+/** searchRoute answers GET /api/documents/search?q=<q> with hits. */
+function searchRoute(q: string, hits: SearchHit[]): Record<string, Handler> {
+  const body: SearchResponse = { hits };
+  return { [`GET /api/documents/search?q=${encodeURIComponent(q)}`]: () => json(200, body) };
+}
+
+/** searchCard is the "Try a search" card. */
+function searchCard(): HTMLElement {
+  return screen.getByRole("heading", { name: "Try a search" }).closest("section") as HTMLElement;
+}
+
+/** searches lists the search requests among sent. */
+function searches(sent: Sent[]): string[] {
+  return sent.filter((s) => s.url.startsWith("/api/documents/search")).map((s) => s.url);
+}
+
+describe("Knowledge search", () => {
+  it("searches for ?q= and shows the hits", async () => {
+    const sent = serve(() => json(200, list([doc()])), searchRoute("gateway", [
+      hit(),
+      hit({
+        document_id: 31,
+        name: "Checkout.drawio",
+        type: "drawio",
+        page: 2,
+        section: "Payments",
+        start: 40,
+        snippet: [{ text: "checkout-api to payment-gateway", mark: false }],
+        score: 8.9,
+      }),
+    ]));
+    renderKnowledge("/knowledge?q=gateway");
+
+    const form = within(searchCard()).getByRole("search", { name: "Try a document search" });
+    expect(within(form).getByRole("searchbox", { name: "Try a document search" })).toHaveValue("gateway");
+
+    const link = await within(searchCard()).findByRole("link", {
+      name: "Payment gateway runbook.md · 2. Timeouts",
+    });
+    expect(link).toHaveAttribute("href", "/knowledge/documents/14?page=1&offset=0");
+    const items = within(searchCard()).getAllByRole("listitem");
+    expect(items).toHaveLength(2);
+    expect(within(items[0]).getByText("doc 14")).toHaveClass("cite");
+    const mark = within(items[0]).getByText("gateway", { selector: "mark" });
+    expect(mark).toHaveClass("hl");
+    expect(mark.parentElement?.textContent).toBe("keep the gateway client timeout at 8 s");
+    expect(within(items[0]).getByText("score 11.4")).toBeInTheDocument();
+
+    expect(within(items[1]).getByText("doc 31")).toBeInTheDocument();
+    expect(
+      within(items[1]).getByRole("link", { name: "Checkout.drawio · page “Payments”" }),
+    ).toHaveAttribute("href", "/knowledge/documents/31?page=2&offset=40");
+    expect(within(items[1]).getByText("score 8.9")).toBeInTheDocument();
+    expect(within(items[1]).queryByText(/./, { selector: "mark" })).toBeNull();
+
+    expect(searches(sent)).toEqual(["/api/documents/search?q=gateway"]);
+  });
+
+  it("renders names and snippets as text", async () => {
+    serve(() => json(200, list([doc()])), searchRoute("x", [
+      hit({
+        name: "<img src=x>.md",
+        section: "",
+        snippet: [
+          { text: "<b>x</b>", mark: false },
+          { text: "<i>y</i>", mark: true },
+        ],
+      }),
+    ]));
+    renderKnowledge("/knowledge?q=x");
+
+    expect(await within(searchCard()).findByText("<b>x</b>", { exact: false })).toBeInTheDocument();
+    expect(within(searchCard()).getByText("<i>y</i>", { selector: "mark" })).toBeInTheDocument();
+    expect(within(searchCard()).getByRole("link", { name: "<img src=x>.md · page 1" })).toBeInTheDocument();
+    expect(searchCard().querySelector("b, i, img")).toBeNull();
+  });
+
+  it("says when no document matches", async () => {
+    serve(() => json(200, list([doc()])), searchRoute("zebra", []));
+    renderKnowledge("/knowledge?q=zebra");
+
+    expect(await within(searchCard()).findByText("No documents match")).toBeInTheDocument();
+    expect(within(searchCard()).queryByRole("listitem")).toBeNull();
+  });
+
+  it("sends no search without a query", async () => {
+    const sent = serve(() => json(200, list([doc()])));
+    renderKnowledge("/knowledge?q=%20%20");
+
+    await screen.findByText("Payment gateway runbook.md");
+    expect(searches(sent)).toEqual([]);
+    expect(within(searchCard()).queryByText("No documents match")).toBeNull();
+  });
+
+  it("puts a submitted search in ?q= and runs it", async () => {
+    const sent = serve(() => json(200, list([doc()])), {
+      ...searchRoute("gateway", [hit()]),
+      ...searchRoute("payment timeout", [hit({ section: "3. Retries" })]),
+    });
+    const { router } = renderKnowledge("/knowledge?q=gateway");
+    const user = userEvent.setup();
+    await within(searchCard()).findByRole("link", { name: /2\. Timeouts/ });
+
+    const box = within(searchCard()).getByRole("searchbox", { name: "Try a document search" });
+    await user.clear(box);
+    await user.type(box, "payment timeout{Enter}");
+
+    expect(new URLSearchParams(router.state.location.search).get("q")).toBe("payment timeout");
+    expect(await within(searchCard()).findByRole("link", { name: /3\. Retries/ })).toBeInTheDocument();
+    expect(searches(sent)).toEqual([
+      "/api/documents/search?q=gateway",
+      "/api/documents/search?q=payment%20timeout",
+    ]);
+  });
+
+  it("takes a new ?q= from outside the card, such as the Topbar", async () => {
+    serve(() => json(200, list([doc()])), {
+      ...searchRoute("gateway", [hit()]),
+      ...searchRoute("retries", [hit({ section: "3. Retries" })]),
+    });
+    const { router } = renderKnowledge("/knowledge?q=gateway");
+    await within(searchCard()).findByRole("link", { name: /2\. Timeouts/ });
+
+    await act(() => router.navigate("/knowledge?q=retries"));
+
+    expect(await within(searchCard()).findByRole("link", { name: /3\. Retries/ })).toBeInTheDocument();
+    expect(within(searchCard()).getByRole("searchbox", { name: "Try a document search" })).toHaveValue(
+      "retries",
+    );
+  });
+
+  it("clears ?q= when a blank search is submitted", async () => {
+    const sent = serve(() => json(200, list([doc()])), searchRoute("gateway", [hit()]));
+    const { router } = renderKnowledge("/knowledge?q=gateway");
+    const user = userEvent.setup();
+    await within(searchCard()).findByRole("link", { name: /2\. Timeouts/ });
+
+    const box = within(searchCard()).getByRole("searchbox", { name: "Try a document search" });
+    await user.clear(box);
+    await user.type(box, "   {Enter}");
+
+    expect(router.state.location.search).toBe("");
+    await waitFor(() => expect(within(searchCard()).queryByRole("listitem")).toBeNull());
+    expect(searches(sent)).toHaveLength(1);
+  });
+
+  it("searches again on a second Enter without a new history entry", async () => {
+    const sent = serve(() => json(200, list([doc()])), searchRoute("gateway", [hit()]));
+    const { router } = renderKnowledge("/knowledge?q=gateway");
+    const user = userEvent.setup();
+    await within(searchCard()).findByRole("link", { name: /2\. Timeouts/ });
+    const before = router.state.location;
+
+    const box = within(searchCard()).getByRole("searchbox", { name: "Try a document search" });
+    await user.type(box, "  {Enter}");
+
+    await waitFor(() =>
+      expect(searches(sent)).toEqual([
+        "/api/documents/search?q=gateway",
+        "/api/documents/search?q=gateway",
+      ]),
+    );
+    expect(router.state.location.key).toBe(before.key);
+    expect(router.state.historyAction).toBe("POP");
+    expect(box).toHaveValue("gateway");
+  });
+
+  it("keeps the hits and says when a refresh fails, and retries", async () => {
+    let fail = false;
+    const sent = serve(() => json(200, list([doc()])), {
+      "GET /api/documents/search?q=gateway": () =>
+        fail ? errorBody(500, "internal", "the index broke") : json(200, { hits: [hit()] }),
+    });
+    renderKnowledge("/knowledge?q=gateway");
+    const user = userEvent.setup();
+    await within(searchCard()).findByRole("link", { name: /2\. Timeouts/ });
+
+    fail = true;
+    await user.type(within(searchCard()).getByRole("searchbox"), "{Enter}");
+
+    const line = await within(searchCard()).findByText(
+      "Could not refresh the results; they may be out of date.",
+      {},
+      { timeout: 3000 },
+    );
+    expect(within(searchCard()).getByRole("link", { name: /2\. Timeouts/ })).toBeInTheDocument();
+    expect(within(searchCard()).queryByRole("alert")).toBeNull();
+    fail = false;
+    const retries = searches(sent).length;
+    await user.click(within(searchCard()).getByRole("button", { name: "Retry" }));
+
+    await waitFor(() => expect(line).not.toBeInTheDocument());
+    expect(searches(sent).length).toBe(retries + 1);
+  });
+
+  it("says when a refresh fails over an empty result", async () => {
+    let fail = false;
+    serve(() => json(200, list([doc()])), {
+      "GET /api/documents/search?q=zebra": () =>
+        fail ? errorBody(500, "internal", "the index broke") : json(200, { hits: [] }),
+    });
+    renderKnowledge("/knowledge?q=zebra");
+    const user = userEvent.setup();
+    await within(searchCard()).findByText("No documents match");
+
+    fail = true;
+    await user.type(within(searchCard()).getByRole("searchbox"), "{Enter}");
+
+    expect(
+      await within(searchCard()).findByText(
+        "Could not refresh the results; they may be out of date.",
+        {},
+        { timeout: 3000 },
+      ),
+    ).toBeInTheDocument();
+    expect(within(searchCard()).getByText("No documents match")).toBeInTheDocument();
+    expect(within(searchCard()).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(within(searchCard()).queryByRole("alert")).toBeNull();
+  });
+
+  it("runs the shown search again after a delete", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const sent = serve(() => json(200, list([doc()])), {
+      ...searchRoute("gateway", [hit()]),
+      "DELETE /api/documents/14": () => noContent(),
+    });
+    renderKnowledge("/knowledge?q=gateway");
+    const user = userEvent.setup();
+    await within(searchCard()).findByRole("link", { name: /2\. Timeouts/ });
+    await screen.findByText("Payment gateway runbook.md", { selector: "td *" });
+
+    await user.click(screen.getByRole("button", { name: "Delete Payment gateway runbook.md" }));
+
+    await waitFor(() => expect(searches(sent)).toHaveLength(2));
+  });
+
+  it("says when the search fails, and retries", async () => {
+    let fail = true;
+    serve(() => json(200, list([doc()])), {
+      "GET /api/documents/search?q=gateway": () =>
+        fail ? errorBody(500, "internal", "the index broke") : json(200, { hits: [hit()] }),
+    });
+    renderKnowledge("/knowledge?q=gateway");
+    const user = userEvent.setup();
+
+    const alert = await within(searchCard()).findByRole("alert", {}, { timeout: 3000 });
+    expect(alert).toHaveTextContent("Could not search");
+    expect(alert).toHaveTextContent("the index broke");
+    fail = false;
+    await user.click(within(alert).getByRole("button", { name: "Retry" }));
+
+    expect(await within(searchCard()).findByRole("link", { name: /2\. Timeouts/ })).toBeInTheDocument();
   });
 });
