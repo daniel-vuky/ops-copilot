@@ -1,0 +1,35 @@
+// Display helpers for the Settings screen. Times are shown in DISPLAY_TZ
+// (ADR 0001 §2), with the day as the Knowledge screen shows it.
+import { formatDay } from "../knowledge/format";
+
+/** clockParts reads the 24-hour hour and minute of t in timeZone; it throws for an unknown zone. */
+function clockParts(t: Date, timeZone: string): Record<string, string> {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(t);
+  return Object.fromEntries(parts.map((p) => [p.type, p.value]));
+}
+
+/**
+ * formatDateTime shows an RFC 3339 time as "DD Mon YYYY HH:MM" in timeZone,
+ * for example "27 Nov 2026 09:31". An unknown zone falls back to UTC; a time
+ * that cannot be read is returned as it came.
+ */
+export function formatDateTime(iso: string, timeZone: string): string {
+  const t = new Date(iso);
+  if (Number.isNaN(t.getTime())) {
+    return iso;
+  }
+  let zone = timeZone;
+  let clock: Record<string, string>;
+  try {
+    clock = clockParts(t, zone);
+  } catch {
+    zone = "UTC";
+    clock = clockParts(t, zone);
+  }
+  return `${formatDay(iso, zone)} ${clock.hour}:${clock.minute}`;
+}

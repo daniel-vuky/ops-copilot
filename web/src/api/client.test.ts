@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { meQueryKey, queryClient } from "../app/queryClient";
 import { apiError, json, mockFetch, never, noContent, testMe } from "../test/fetch";
-import { ApiError, apiFetch } from "./client";
+import { ApiError, apiFetch, retryUnlessRefused } from "./client";
 
 /** Puts a successful me into the cache, as the gate does after /api/me. */
 function cacheMe() {
@@ -58,6 +58,23 @@ describe("apiFetch", () => {
     const err = await apiFetch("/api/thing").catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);
     expect(err).toMatchObject({ status: 403, code: "forbidden" });
+  });
+
+  it("keeps the envelope's field and entry when they are strings", async () => {
+    mockFetch(() =>
+      json(409, {
+        error: { code: "duplicate", message: "taken", field: "newrelic_apps", entry: "pay-api" },
+      }),
+    );
+    const err = await apiFetch("/api/thing").catch((e: unknown) => e);
+    expect(err).toMatchObject({ status: 409, code: "duplicate", field: "newrelic_apps", entry: "pay-api" });
+  });
+
+  it("leaves field and entry undefined when the envelope has none or not strings", async () => {
+    mockFetch(() => json(400, { error: { code: "bad_request", message: "no", field: 7, entry: null } }));
+    const err = (await apiFetch("/api/thing").catch((e: unknown) => e)) as ApiError;
+    expect(err.field).toBeUndefined();
+    expect(err.entry).toBeUndefined();
   });
 
   it("throws ApiError with code unknown when the body is not an envelope", async () => {
@@ -193,5 +210,17 @@ describe("apiFetch", () => {
     mockFetch(() => apiError(401, "unauthenticated"));
     await expect(apiFetch("/api/thing")).rejects.toMatchObject({ status: 401 });
     expect(queryClient.getQueryState(meQueryKey)).toBeUndefined();
+  });
+});
+
+describe("retryUnlessRefused", () => {
+  it("retries a failed read once, but never a 4xx", () => {
+    expect(retryUnlessRefused(0, new ApiError(500, "internal", "down (test)"))).toBe(true);
+    expect(retryUnlessRefused(0, new ApiError(0, "network", "unreachable (test)"))).toBe(true);
+    expect(retryUnlessRefused(0, new Error("not an ApiError (test)"))).toBe(true);
+    expect(retryUnlessRefused(1, new ApiError(500, "internal", "down (test)"))).toBe(false);
+    expect(retryUnlessRefused(0, new ApiError(404, "not_found", "gone (test)"))).toBe(false);
+    expect(retryUnlessRefused(0, new ApiError(400, "bad_request", "refused (test)"))).toBe(false);
+    expect(retryUnlessRefused(0, new ApiError(499, "unknown", "HTTP 499"))).toBe(false);
   });
 });
