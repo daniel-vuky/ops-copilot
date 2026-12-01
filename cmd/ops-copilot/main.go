@@ -2,10 +2,10 @@
 // loads its configuration from the environment, opens the SQLite store in
 // DATA_DIR, requeues the jobs a previous run left running, sweeps the upload
 // folder of files no document uses, and serves the public HTTP port, with
-// the embedded SPA for every UI path, beside the job scheduler until SIGINT
-// or SIGTERM. "ops-copilot version" prints its version. "ops-copilot
-// extract <type> <max text bytes>" is the document extraction child of ADR
-// 0008 §5.
+// the embedded OAuth server and the embedded SPA for every UI path, beside
+// the job scheduler until SIGINT or SIGTERM. "ops-copilot version" prints
+// its version. "ops-copilot extract <type> <max text bytes>" is the
+// document extraction child of ADR 0008 §5.
 package main
 
 import (
@@ -32,6 +32,9 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/extractor"
 	knowhttp "github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/httpapi"
 	knowsqlite "github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/oauth"
+	oauthhttp "github.com/daniel-vuky/ops-copilot/internal/oauth/adapters/httpapi"
+	oauthsqlite "github.com/daniel-vuky/ops-copilot/internal/oauth/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/clock"
@@ -83,9 +86,10 @@ func main() {
 // in for tests. It serves until ctx is done and returns the exit status: 0
 // after a clean shutdown or "version", 1 for a configuration error, a store
 // that fails to open (including a schema newer than this binary), a job
-// recovery failure, an upload folder that cannot be set up or swept, an
-// HTTP handler setup failure, a listen error, a server or shutdown error, a
-// scheduler error or a store close error, 2 for a usage error.
+// kind registration or recovery failure, an upload folder that cannot be
+// set up or swept, an HTTP handler setup failure, a listen error, a server
+// or shutdown error, a scheduler error or a store close error, 2 for a
+// usage error.
 //
 // "extract" is dispatched before the configuration is read: it raises the
 // process's oom_score_adj and returns extractor.Run's status for the file
@@ -148,6 +152,13 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 	logger.LogAttrs(ctx, slog.LevelInfo, "store opened", slog.String("path", db.Path()))
 
 	sched := jobs.New(sqlite.NewJobStore(db), db, jobs.Options{Clock: clock.System{}, Logger: logger})
+	// The OAuth server's recurring cleanup kind is registered here, before
+	// knowledgeDeps runs sched.Recover (ADR 0006 §5, ADR 0011 §10).
+	oauthSvc := newOAuthService(cfg, db, clock.System{}, logger)
+	if err := sched.Register(oauthSvc.CleanupKind()); err != nil {
+		logger.LogAttrs(ctx, slog.LevelError, "job kind registration failed", slog.Any("error", err))
+		return exitError
+	}
 	docs, err := knowledgeDeps(ctx, cfg, db, sched, logger)
 	if err != nil {
 		var se *startError
@@ -184,6 +195,7 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		}),
 		UI:        ui,
 		Knowledge: docs,
+		OAuth:     oauthSvc,
 		Stopping:  stopping,
 	})
 	if err != nil {
@@ -232,20 +244,25 @@ type httpDeps struct {
 	// Knowledge is the document library served under /api/documents; nil
 	// mounts no document route.
 	Knowledge *knowledge.Service
+	// OAuth is the embedded OAuth server (ADR 0011), built on the same
+	// Config.PublicURL by newOAuthService; nil mounts no OAuth route.
+	OAuth *oauth.Service
 	// Stopping is closed when the server starts to shut down, so drains
 	// of refused /api bodies stop at once (ADR 0009 §3); nil means never.
 	Stopping <-chan struct{}
 }
 
 // newHTTPHandler returns the handler of the public port: the router with
-// the SPA, /healthz, the /oauth/google/* sign-in routes, and all of /api
-// behind the single guard (ADR 0007 §6), itself behind the body policy of
-// ADR 0009. The policy's drain limit is the largest /api body bound:
-// d.Knowledge's MaxBodyBytes, or knowledge.BodySlack without a library, so
-// a later /api route with a larger bound must raise it here. Sessions live
-// in d.DB; the login cookie is sealed with a key made here, so one handler
-// is built per process (ADR 0007 §3). It fails only when that key cannot be
-// made.
+// the SPA, /healthz, the /oauth/google/* sign-in routes, the OAuth server's
+// metadata, /oauth/* and consent routes when d.OAuth is set (ADR 0011 §2,
+// each POST behind the 16 KiB body policy of httpserver.OAuthBodyLimits),
+// and all of /api behind the single guard (ADR 0007 §6), itself behind the
+// body policy of ADR 0009. The policy's drain limit is the largest /api
+// body bound: d.Knowledge's MaxBodyBytes, or knowledge.BodySlack without a
+// library, so a later /api route with a larger bound must raise it here.
+// Sessions live in d.DB; the login cookie is sealed with a key made here,
+// so one handler is built per process (ADR 0007 §3). It fails only when
+// that key cannot be made.
 func newHTTPHandler(d httpDeps) (http.Handler, error) {
 	sealer, err := auth.NewLoginSealer()
 	if err != nil {
@@ -256,7 +273,7 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 		Provider:  d.Provider,
 		Tx:        d.DB,
 		Clock:     d.Clock,
-		Allowlist: auth.NewAllowlist(d.Config.AllowedEmails, d.Config.AllowedDomains, d.Config.AdminEmails),
+		Allowlist: newAllowlist(d.Config),
 		Sealer:    sealer,
 	})
 	signIn := httpapi.New(svc, httpapi.Options{
@@ -278,7 +295,35 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 	}.Wrap(signIn.API())
 	router := httpserver.NewRouter(d.Logger, d.Ready, httpserver.SPAHandler(d.UI), api)
 	signIn.RegisterOAuth(router)
+	// Register uses httpserver.OAuthBodyLimits with the ADR 0009 §2 base
+	// and rate when BodyBase and BodyMinRate are left 0.
+	oauthhttp.Register(router, d.OAuth, svc, signIn, oauthhttp.Options{
+		PublicURL:       d.Config.PublicURL,
+		TrustedIPHeader: d.Config.TrustedIPHeader,
+		Clock:           d.Clock,
+		Logger:          d.Logger,
+	})
 	return router, nil
+}
+
+// newOAuthService returns the embedded OAuth server's domain (ADR 0011) on
+// db, with the allowlist of cfg and cfg.PublicURL as its issuer, the same
+// PUBLIC_URL newHTTPHandler gives the routes.
+func newOAuthService(cfg config.Config, db *sqlite.DB, clk clock.Clock, logger *slog.Logger) *oauth.Service {
+	return oauth.NewService(oauth.ServiceDeps{
+		Repo:      oauthsqlite.NewStore(db),
+		Tx:        db,
+		Clock:     clk,
+		Allowlist: newAllowlist(cfg),
+		PublicURL: cfg.PublicURL,
+		Logger:    logger,
+	})
+}
+
+// newAllowlist returns the allowlist of cfg (ADR 0002 §1–2, ADR 0007 §1),
+// which web sign-in and the OAuth server both check.
+func newAllowlist(cfg config.Config) auth.Allowlist {
+	return auth.NewAllowlist(cfg.AllowedEmails, cfg.AllowedDomains, cfg.AdminEmails)
 }
 
 // startError is a start step that failed: msg is the message of its log

@@ -2,7 +2,7 @@
 
 A small internal tool for about 20 users and one engineer (Daniel). It watches New Relic, Azure alerts and CVEs in the stacks he runs, serves his documents to Claude over MCP, investigates alerts with Claude and suggests a fix. It never acts on the fix.
 
-It is one Go binary on SQLite with an embedded React SPA. See [ADR 0001](docs/decisions/0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) (architecture), [ADR 0002](docs/decisions/0002-sign-in-with-google-and-an-embedded-oauth-server.md) (sign-in and access), [ADR 0003](docs/decisions/0003-investigate-through-a-locked-down-tool-surface.md) (investigator), [ADR 0007](docs/decisions/0007-set-conventions-for-web-sign-in-and-sessions.md) (web sign-in and sessions), [ADR 0008](docs/decisions/0008-set-conventions-for-documents.md) (documents), [ADR 0009](docs/decisions/0009-set-a-read-deadline-for-api-request-bodies-and-drain-refused-ones.md) (`/api` request bodies) and [ADR 0010](docs/decisions/0010-set-conventions-for-document-search.md) (document search). It replaces the earlier multi-service attempt in the `opts-copilot` repository. Do not bring back anything from that design unless an ADR says so.
+It is one Go binary on SQLite with an embedded React SPA. See [ADR 0001](docs/decisions/0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) (architecture), [ADR 0002](docs/decisions/0002-sign-in-with-google-and-an-embedded-oauth-server.md) (sign-in and access), [ADR 0003](docs/decisions/0003-investigate-through-a-locked-down-tool-surface.md) (investigator), [ADR 0007](docs/decisions/0007-set-conventions-for-web-sign-in-and-sessions.md) (web sign-in and sessions), [ADR 0008](docs/decisions/0008-set-conventions-for-documents.md) (documents), [ADR 0009](docs/decisions/0009-set-a-read-deadline-for-api-request-bodies-and-drain-refused-ones.md) (`/api` request bodies), [ADR 0010](docs/decisions/0010-set-conventions-for-document-search.md) (document search) and [ADR 0011](docs/decisions/0011-set-conventions-for-the-oauth-server.md) (OAuth server). It replaces the earlier multi-service attempt in the `opts-copilot` repository. Do not bring back anything from that design unless an ADR says so.
 
 ## Sources of truth
 
@@ -93,7 +93,7 @@ Include the final review's four sections in the PR body.
 
 | Area label | Covers (ADR and decision numbers) |
 |---|---|
-| `area:auth` | Allowlist, roles, Google sign-in, OAuth 2.1 server, API keys, webhook tokens (0002: 1–11, 13–14; 0007) |
+| `area:auth` | Allowlist, roles, Google sign-in, OAuth 2.1 server, API keys, webhook tokens (0002: 1–11, 13–14; 0007; 0011) |
 | `area:mcp` | Public `/mcp` docs tools (0002: 12) and the investigator's internal MCP endpoint (0003: 2–3) |
 | `area:knowledge` | Document upload, extraction, FTS5 search (0001: 9; 0008; 0010) |
 | `area:monitoring` | Projects, severity, webhook ingest and dedupe (0001: 7, 8, 10) |
@@ -151,6 +151,7 @@ Include the final review's four sections in the PR body.
 - `/api` request bodies (ADR 0009): one middleware outside the guard gives every body a read deadline (`30 s + length / 128 KiB/s`) and drains a refused body up to the largest `/api` body bound (16 drains at once), so a refusal reaches the client as JSON; a stalled body answers `400 bad_request`.
 - Public `/mcp` serves the document tools only. New Relic and the company MCP are reachable only from the investigator's internal endpoint on `127.0.0.1`, with a per-run token.
 - Session ids, OAuth codes and tokens, client secrets, API keys and webhook tokens are stored as SHA-256 hashes. Webhooks authenticate with a path token; the binary redacts it from every log line, and proxies in front must not log `/hooks/` paths.
+- The OAuth server (ADR 0011) lives in `internal/oauth`: client secrets, codes and tokens stored as SHA-256 hashes; pending authorizations and 30-second grace pairs in memory only; every `/oauth/*` answer `no-store`; codes, tokens, secrets and `state` never logged.
 - The `cli` investigator runs `claude -p` with an allow-list of internal MCP tools only, no built-in tools and a strict MCP config, checked at start. No investigator tool writes to an external system; the only outbound writes are notifications.
 - The company MCP proxy forwards only `COMPANY_MCP_TOOLS` (empty means none) and only for the run's project's repositories. New Relic tools never take raw GraphQL.
 - The alert payload, every tool result and every report pass the in-process secret filter, which fails closed.

@@ -11,6 +11,7 @@ docs/superpowers/
 
 # Build outputs
 /bin/
+/ops-copilot
 /web/node_modules/
 /web/dist/*
 !/web/dist/.gitkeep

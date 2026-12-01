@@ -120,3 +120,38 @@ func TestRootTarget(t *testing.T) {
 		t.Errorf("zero ReturnTarget = %q, want /", got)
 	}
 }
+
+func TestConsentTarget(t *testing.T) {
+	t.Parallel()
+
+	id := strings.Repeat("A", 42) + "Q"
+	if !auth.ValidToken(id) {
+		t.Fatalf("test id %q is not a token", id)
+	}
+	if got, want := auth.ConsentTarget(id).String(), "/oauth/consent?request="+id; got != want {
+		t.Errorf("ConsentTarget(valid) = %q, want %q", got, want)
+	}
+	// The SPA rule refuses this target; the typed constructor builds it
+	// without loosening that rule (ADR 0007 §7).
+	if got := auth.SPAReturnTarget("/oauth/consent?request=" + id).String(); got != "/" {
+		t.Errorf("SPAReturnTarget(consent target) = %q, want /", got)
+	}
+
+	for _, bad := range []string{
+		"",
+		"short",
+		id + "A",
+		id[:42],
+		strings.Repeat("A", 42) + "B", // non-canonical last character
+		id[:42] + "+",
+		id[:42] + "&",
+		id[:41] + "&x",
+		id[:40] + "%2F",
+		"../" + id[3:],
+		id[:42] + " ",
+	} {
+		if got := auth.ConsentTarget(bad).String(); got != "/" {
+			t.Errorf("ConsentTarget(%q) = %q, want /", bad, got)
+		}
+	}
+}

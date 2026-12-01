@@ -1,0 +1,200 @@
+/* Ops Copilot: the OAuth consent and error pages (ADR 0011 §2, §8).
+   Served at /oauth/assets/consent.css. Under the CSP of ADR 0002 §6 the pages
+   have no style attribute, so every rule is a class here.
+   Tokens are copied from design/ui/ds/.../colors_and_type.css, and the glass
+   layer from design/ui/oc-glass.css, keeping only what the pages use. Layout
+   classes (oc-*) replace the inline styles of design/ui/Consent.dc.html.
+   Nothing loads from elsewhere: no imported sheet, image or web font; Inter and
+   JetBrains Mono are used when installed, the system fonts otherwise. */
+
+/* ---------- Tokens (colors_and_type.css) ---------- */
+:root {
+  --brand-blue:        #295CA9;
+  --brand-blue-600:    #224F92;
+  --brand-blue-700:    #1B4079;
+  --brand-blue-400:    #4D7BC2;
+  --brand-blue-300:    #88A6D6;
+
+  --slate-900: #11182A;
+  --slate-700: #2B3850;
+  --slate-600: #475569;
+  --slate-100: #F1F5F9;
+  --white:     #FFFFFF;
+
+  --fg-1:      var(--slate-900);
+  --fg-on-brand: var(--white);
+
+  --danger-soft:    #FEE2E2;
+  --danger-fg:      #B91C1C;
+  --neutral-soft:   var(--slate-100);
+
+  --font-sans: "Inter", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --font-num:  "JetBrains Mono", ui-monospace, monospace;
+
+  --text-xs:   12px;
+  --text-sm:   13px;
+  --text-base: 14px;
+  --text-md:   15px;
+  --text-lg:   17px;
+  --text-xl:   20px;
+  --text-2xl:  24px;
+
+  --lh-base:  1.5;
+
+  --radius-md:  10px;
+  --radius-lg:  14px;
+  --radius-pill: 999px;
+}
+
+/* ---------- Glass layer (oc-glass.css) ---------- */
+:root {
+  --oc-ink: var(--fg-1, #11182A);
+  --oc-muted: var(--slate-600, #475569);
+  --oc-glass: rgba(255, 255, 255, 0.6);
+  --oc-glass-strong: rgba(255, 255, 255, 0.74);
+  --oc-glass-line: rgba(255, 255, 255, 0.8);
+  --oc-control-line: #8392A6;
+  --oc-blur: blur(22px) saturate(175%);
+  --oc-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), inset 0 -1px 0 rgba(255, 255, 255, 0.3), 0 12px 32px rgba(15, 27, 51, 0.08), 0 1px 2px rgba(15, 27, 51, 0.06);
+  --oc-success-fg: #166534;
+  --oc-focus: var(--brand-blue, #295CA9);
+}
+
+body { margin: 0; }
+
+.oc-root {
+  box-sizing: border-box;
+  min-height: 100vh;
+  font-family: var(--font-sans, "Inter"), ui-sans-serif, system-ui, sans-serif;
+  color: var(--oc-ink);
+  font-size: var(--text-base, 14px);
+  line-height: var(--lh-base, 1.5);
+  background:
+    radial-gradient(1100px 700px at 8% -10%, rgba(41, 92, 169, 0.26), transparent 62%),
+    radial-gradient(800px 560px at 100% 0%, rgba(81, 183, 71, 0.18), transparent 60%),
+    radial-gradient(900px 700px at 55% 110%, rgba(6, 182, 212, 0.16), transparent 62%),
+    linear-gradient(180deg, #EDF2F9 0%, #E6ECF5 100%);
+}
+.oc-root *, .oc-root *::before, .oc-root *::after { box-sizing: border-box; }
+
+.oc-root a:focus-visible, .oc-root button:focus-visible {
+  outline: 2px solid var(--oc-focus);
+  outline-offset: 2px;
+}
+
+.glass {
+  position: relative;
+  overflow: hidden;
+  background: var(--oc-glass);
+  -webkit-backdrop-filter: var(--oc-blur);
+  backdrop-filter: var(--oc-blur);
+  border: 1px solid var(--oc-glass-line);
+  border-radius: var(--radius-lg, 14px);
+  box-shadow: var(--oc-shadow);
+}
+.glass::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.45) 0%, rgba(255, 255, 255, 0) 32%);
+}
+.glass > * { position: relative; z-index: 1; }
+.glass-strong { background: var(--oc-glass-strong); }
+.glass-sunk { background: rgba(255, 255, 255, 0.5); border: 1px solid rgba(15, 27, 51, 0.08); border-radius: var(--radius-md, 10px); }
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .glass { background: rgba(255, 255, 255, 0.92); }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .glass { background: rgba(255, 255, 255, 0.95); -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .glass::after { display: none; }
+}
+
+/* Type */
+.h1 { font-size: var(--text-2xl, 24px); font-weight: 700; letter-spacing: -0.02em; margin: 0; line-height: 1.25; }
+.overline { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--oc-muted); }
+.muted { color: var(--oc-muted); }
+.small { font-size: var(--text-xs, 12px); }
+.strong { font-weight: 600; }
+.mono { font-family: var(--font-num, "JetBrains Mono"), ui-monospace, monospace; font-variant-numeric: tabular-nums lining-nums; letter-spacing: -0.01em; }
+.link { color: var(--brand-blue-700, #1B4079); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
+.linkbtn { font: inherit; font-weight: 600; color: inherit; background: none; border: 0; padding: 8px 4px; min-height: 44px; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+
+/* Layout helpers */
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.between { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+
+/* Buttons */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  font: 600 var(--text-sm, 13px)/1 var(--font-sans, "Inter"), system-ui, sans-serif;
+  padding: 9px 14px; min-height: 38px; border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--oc-control-line);
+  background: rgba(255, 255, 255, 0.85);
+  color: var(--oc-ink);
+  box-shadow: inset 0 1px 0 #FFFFFF, 0 1px 2px rgba(15, 27, 51, 0.1);
+  cursor: pointer; text-decoration: none; white-space: nowrap;
+  transition: background 200ms cubic-bezier(0.2, 0.7, 0.2, 1), transform 120ms;
+}
+.btn:hover { background: #FFFFFF; border-color: #5E6B80; }
+.btn:active { transform: scale(0.98); }
+.btn-primary { background: linear-gradient(180deg, var(--brand-blue-400, #4D7BC2) 0%, var(--brand-blue, #295CA9) 55%, var(--brand-blue-600, #224F92) 100%); color: var(--fg-on-brand, #FFFFFF); border-color: var(--brand-blue-700, #1B4079); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.38), 0 6px 16px rgba(41, 92, 169, 0.3); }
+.btn-primary:hover { background: linear-gradient(180deg, var(--brand-blue-600, #224F92) 0%, var(--brand-blue-700, #1B4079) 100%); }
+.btn-google { background: #FFFFFF; color: #1F1F1F; border-color: #747775; font-size: var(--text-base, 14px); min-height: 44px; padding: 10px 18px; }
+.btn-google:hover { background: #F8FAFD; }
+@media (pointer: coarse) { .btn { min-height: 44px; } }
+
+/* Category tag */
+.tag { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: var(--radius-pill, 999px); font-size: var(--text-xs, 12px); font-weight: 500; background: rgba(255, 255, 255, 0.85); border: 1px solid var(--oc-control-line); color: var(--slate-700, #2B3850); white-space: nowrap; }
+
+/* Error and sign-in states */
+.state { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; padding: 44px 24px; }
+.state-icon { width: 48px; height: 48px; border-radius: var(--radius-lg, 14px); display: inline-flex; align-items: center; justify-content: center; background: var(--neutral-soft, #F1F5F9); color: var(--slate-700, #2B3850); }
+.state-icon-err { background: var(--danger-soft, #FEE2E2); color: #991B1B; }
+.state-body { font-size: var(--text-sm, 13px); color: var(--oc-muted); margin: 0; max-width: 460px; line-height: 1.55; }
+
+/* ---------- Page classes (replace the inline styles of Consent.dc.html) ---------- */
+.oc-page { display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
+.oc-card { width: 100%; max-width: 540px; padding: 32px; display: flex; flex-direction: column; gap: 18px; }
+@media (max-width: 480px) { .oc-card { padding: 24px 20px; } }
+
+.oc-brand { display: flex; align-items: center; gap: 10px; }
+.oc-brand-mark { position: relative; width: 28px; height: 28px; flex: none; }
+.oc-brand-sq { position: absolute; border-radius: 6px; }
+.oc-brand-sq-blue { left: 0; top: 0; width: 19px; height: 19px; background: linear-gradient(135deg, #4D7BC2, #295CA9); }
+.oc-brand-sq-green { right: 0; bottom: 0; width: 17px; height: 17px; background: linear-gradient(135deg, rgba(122, 200, 113, 0.95), rgba(69, 162, 62, 0.9)); }
+
+.oc-who { margin: 6px 0 0; gap: 4px; }
+.oc-ink { color: var(--oc-ink); }
+.oc-linkbtn-tight { min-height: 0; padding: 0 2px; }
+.oc-wrap { overflow-wrap: anywhere; }
+
+.oc-app { padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.oc-client { margin: 0; font-size: var(--text-lg, 17px); font-weight: 700; }
+.oc-host { margin: 2px 0 0; font-size: var(--text-md, 15px); font-weight: 700; color: var(--brand-blue-700, #1B4079); }
+.oc-note { margin: 2px 0 0; }
+
+.oc-scope { display: flex; flex-direction: column; gap: 8px; }
+.oc-flush { margin: 0; }
+.oc-gap { margin-top: 8px; }
+.oc-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.oc-item { display: flex; align-items: flex-start; gap: 8px; }
+
+.oc-ico { width: 18px; height: 18px; flex: none; margin-top: 1px; fill: none; stroke: currentColor; stroke-width: 2.25; stroke-linecap: round; stroke-linejoin: round; }
+.oc-ico-ok { color: var(--oc-success-fg); }
+.oc-ico-bad { color: #991B1B; }
+.oc-ico-lg { width: 22px; height: 22px; margin-top: 0; stroke-width: 2; }
+
+.oc-actions { justify-content: flex-end; gap: 10px; }
+
+.oc-state { padding: 12px 0; }
+.oc-state-title { font-size: var(--text-xl, 20px); }
+.oc-center { justify-content: center; }
+
+.oc-gmark { width: 18px; height: 18px; flex: none; }
+.oc-g-red { fill: #EA4335; }
+.oc-g-blue { fill: #4285F4; }
+.oc-g-yellow { fill: #FBBC05; }
+.oc-g-green { fill: #34A853; }
