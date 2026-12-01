@@ -4,7 +4,7 @@ Date: 2026-11-27
 
 ## Status
 
-Amended by [0004](0004-settle-open-points-in-adrs-0001-0003.md) and [0007](0007-set-conventions-for-web-sign-in-and-sessions.md)
+Amended by [0004](0004-settle-open-points-in-adrs-0001-0003.md), [0007](0007-set-conventions-for-web-sign-in-and-sessions.md) and [0011](0011-set-conventions-for-the-oauth-server.md)
 
 ## Context
 
