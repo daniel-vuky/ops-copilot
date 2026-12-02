@@ -319,6 +319,7 @@ type meBody struct {
 	Name      string `json:"name"`
 	Role      string `json:"role"`
 	CSRFToken string `json:"csrfToken"`
+	PublicURL string `json:"publicUrl"`
 }
 
 // errorCode returns the code of an /api error envelope.
@@ -404,6 +405,11 @@ func TestSignInEndToEnd(t *testing.T) {
 	}
 	if m.CSRFToken == "" {
 		t.Fatal("GET /api/me: empty csrfToken")
+	}
+	// The Knowledge page builds the claude mcp add command from it (ADR 0014
+	// decision 11).
+	if want := e2eConfig().PublicURL; m.PublicURL != want {
+		t.Errorf("GET /api/me: publicUrl %q, want PUBLIC_URL %q", m.PublicURL, want)
 	}
 
 	// Sign-out needs the CSRF token.

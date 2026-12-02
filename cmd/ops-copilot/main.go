@@ -3,10 +3,11 @@
 // DATA_DIR, requeues the jobs a previous run left running, sweeps the upload
 // folder of files no document uses, loads the webhook tokens, and serves
 // the public HTTP port, with the embedded OAuth server, the project and
-// webhook routes and the embedded SPA for every UI path, beside the job
-// scheduler until SIGINT or SIGTERM. "ops-copilot version" prints
-// its version. "ops-copilot extract <type> <max text bytes>" is the
-// document extraction child of ADR 0008 §5.
+// webhook routes, the API key routes, the document tools on /mcp and the
+// embedded SPA for every UI path, beside the job scheduler until SIGINT or
+// SIGTERM. "ops-copilot version" prints its version. "ops-copilot extract
+// <type> <max text bytes>" is the document extraction child of ADR 0008
+// §5.
 package main
 
 import (
@@ -23,10 +24,15 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/daniel-vuky/ops-copilot/internal/apikeys"
+	apikeyshttp "github.com/daniel-vuky/ops-copilot/internal/apikeys/adapters/httpapi"
+	apikeyssqlite "github.com/daniel-vuky/ops-copilot/internal/apikeys/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/auth"
 	"github.com/daniel-vuky/ops-copilot/internal/auth/adapters/google"
 	"github.com/daniel-vuky/ops-copilot/internal/auth/adapters/httpapi"
 	authsqlite "github.com/daniel-vuky/ops-copilot/internal/auth/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/docstools"
+	"github.com/daniel-vuky/ops-copilot/internal/docstools/adapters/mcpsdk"
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/blobfs"
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/childproc"
@@ -74,6 +80,16 @@ var oomScoreAdjPath = "/proc/self/oom_score_adj"
 
 // googleTimeout bounds every request the binary makes to Google.
 const googleTimeout = 10 * time.Second
+
+// The limiter of refused credentials on /mcp, its own instance, never the
+// /oauth/token one (ADR 0014 decision 4, as ADR 0007 §2 and 0011 §16):
+// 60 counted refusals per minute per client address, at most 10,000
+// addresses.
+const (
+	mcpRefusalLimit  = 60
+	mcpRefusalWindow = time.Minute
+	mcpMaxAddresses  = 10_000
+)
 
 // versionString returns the program name followed by its version.
 func versionString() string {
@@ -207,6 +223,7 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		UI:         ui,
 		Knowledge:  docs,
 		OAuth:      oauthSvc,
+		APIKeys:    newAPIKeysService(cfg, db, clock.System{}, logger),
 		Projects:   newProjectsService(cfg, db, clock.System{}),
 		Monitoring: hooks,
 		Stopping:   stopping,
@@ -243,7 +260,8 @@ type httpDeps struct {
 	Config config.Config
 	// DB holds the sessions and runs their write transactions.
 	DB *sqlite.DB
-	// Clock gives "now" to sign-in, sessions and the callback limiter.
+	// Clock gives "now" to sign-in, sessions, the callback limiter, the
+	// OAuth routes' limiters and the /mcp limiter.
 	Clock clock.Clock
 	// Logger is the base logger of the router and the sign-in lines.
 	Logger *slog.Logger
@@ -254,12 +272,19 @@ type httpDeps struct {
 	Provider auth.IdentityProvider
 	// UI is the embedded SPA build; nil serves the placeholder page.
 	UI fs.FS
-	// Knowledge is the document library served under /api/documents; nil
-	// mounts no document route.
+	// Knowledge is the document library served under /api/documents and,
+	// with OAuth and APIKeys, through the tools on /mcp; nil mounts no
+	// document route and no /mcp (newMCPHandler).
 	Knowledge *knowledge.Service
 	// OAuth is the embedded OAuth server (ADR 0011), built on the same
-	// Config.PublicURL by newOAuthService; nil mounts no OAuth route.
+	// Config.PublicURL by newOAuthService; nil mounts no OAuth route and
+	// no /mcp (newMCPHandler).
 	OAuth *oauth.Service
+	// APIKeys is the API key service (ADR 0014 decision 8), built on the
+	// same DB, clock and allowlist by newAPIKeysService: it serves
+	// /api/keys and checks keys on /mcp. nil mounts no key route and no
+	// /mcp (newMCPHandler), for OAuth tokens too.
+	APIKeys *apikeys.Service
 	// Projects is served under /api/projects (ADR 0012 §4); nil mounts no
 	// project route.
 	Projects *projects.Service
@@ -271,19 +296,26 @@ type httpDeps struct {
 	// Stopping is closed when the server starts to shut down, so drains
 	// of refused /api bodies stop at once (ADR 0009 §3); nil means never.
 	Stopping <-chan struct{}
+	// MCPToolTimeout is the budget of one /mcp tool call (ADR 0014
+	// decision 7); 0 means mcpsdk.DefaultToolTimeout, the 10 seconds of
+	// the ADR. Only tests set it.
+	MCPToolTimeout time.Duration
 }
 
 // newHTTPHandler returns the handler of the public port: the router with
 // the SPA, /healthz, the /oauth/google/* sign-in routes, the OAuth server's
 // metadata, /oauth/* and consent routes when d.OAuth is set (ADR 0011 §2,
 // each POST behind the 16 KiB body policy of httpserver.OAuthBodyLimits),
-// the two webhook routes when d.Monitoring is set (ADR 0012 §7), and all of
-// /api behind the single guard (ADR 0007 §6), itself behind the body
-// policy of ADR 0009: documents, projects and the webhooks admin API, each
-// when its service is set. The policy's drain limit is the largest /api
-// body bound: d.Knowledge's MaxBodyBytes, or knowledge.BodySlack without a
-// library, which is above the 64 KiB of the project and webhook routes, so
-// a later /api route with a larger bound must raise it here.
+// the two webhook routes when d.Monitoring is set (ADR 0012 §7), the
+// document tools on /mcp when d.Knowledge, d.OAuth and d.APIKeys are all
+// set (newMCPHandler, ADR 0014 decisions 2–4), and all of /api behind the
+// single guard (ADR 0007 §6), itself behind the body policy of ADR 0009:
+// documents, projects, the webhooks admin API, API keys and MCP
+// connections, each when its service is set. The policy's drain limit is
+// the largest /api body bound: d.Knowledge's MaxBodyBytes, or
+// knowledge.BodySlack without a library, which is above the 64 KiB of the
+// project and webhook routes and the 4 KiB of a key create, so a later
+// /api route with a larger bound must raise it here.
 // Sessions live in d.DB; the login cookie is sealed with a key made here,
 // so one handler is built per process (ADR 0007 §3). It fails only when
 // that key cannot be made.
@@ -304,6 +336,7 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 		TrustedIPHeader: d.Config.TrustedIPHeader,
 		Logger:          d.Logger,
 		Clock:           d.Clock,
+		PublicURL:       d.Config.PublicURL,
 	})
 	drainLimit := int64(knowledge.BodySlack)
 	if d.Knowledge != nil {
@@ -316,6 +349,9 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 	if d.Monitoring != nil {
 		monhttp.Register(signIn, d.Monitoring, d.Config.DisplayTZ)
 	}
+	if d.APIKeys != nil {
+		apikeyshttp.Register(signIn, d.APIKeys, d.Config.DisplayTZ)
+	}
 	api := httpserver.BodyLimits{
 		DrainLimit: drainLimit,
 		Base:       httpserver.DefaultBodyBase,
@@ -323,20 +359,54 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 		MaxDrains:  httpserver.DefaultMaxDrains,
 		Done:       d.Stopping,
 	}.Wrap(signIn.API())
-	router := httpserver.NewRouter(d.Logger, d.Ready, httpserver.SPAHandler(d.UI), api)
+	router := httpserver.NewRouter(d.Logger, d.Ready, httpserver.SPAHandler(d.UI), api, newMCPHandler(d))
 	signIn.RegisterOAuth(router)
 	if d.Monitoring != nil {
 		monhttp.RegisterHooks(router, d.Monitoring)
 	}
 	// Register uses httpserver.OAuthBodyLimits with the ADR 0009 §2 base
-	// and rate when BodyBase and BodyMinRate are left 0.
+	// and rate when BodyBase and BodyMinRate are left 0. It also mounts
+	// the MCP connections API behind the guard (ADR 0014 decision 9).
 	oauthhttp.Register(router, d.OAuth, svc, signIn, oauthhttp.Options{
 		PublicURL:       d.Config.PublicURL,
 		TrustedIPHeader: d.Config.TrustedIPHeader,
 		Clock:           d.Clock,
 		Logger:          d.Logger,
+		DisplayTZ:       d.Config.DisplayTZ,
 	})
 	return router, nil
+}
+
+// newMCPHandler returns the /mcp handler of ADR 0014: the document tools
+// over d.Knowledge (decision 7) behind the /mcp middleware (decisions
+// 2–4), whose credential checker is mcpChecker on d.OAuth and d.APIKeys
+// and whose limiter of refused credentials is a new instance of its own
+// (decision 4), timed by d.Clock. It returns nil, so /mcp keeps the
+// router's 404, unless d.Knowledge, d.OAuth and d.APIKeys are all set.
+func newMCPHandler(d httpDeps) http.Handler {
+	if d.Knowledge == nil || d.OAuth == nil || d.APIKeys == nil {
+		return nil
+	}
+	logger := d.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	clk := d.Clock
+	if clk == nil {
+		clk = clock.System{}
+	}
+	return mcpsdk.NewHandler(docstools.New(d.Knowledge), mcpsdk.HandlerOptions{
+		Middleware: mcpsdk.MiddlewareOptions{
+			PublicURL:       d.Config.PublicURL,
+			Checker:         mcpChecker{oauth: d.OAuth, keys: d.APIKeys},
+			Limiter:         httpserver.NewRateLimiter(mcpRefusalLimit, mcpRefusalWindow, mcpMaxAddresses, clk),
+			TrustedIPHeader: d.Config.TrustedIPHeader,
+			Logger:          logger,
+		},
+		Version:     version,
+		Logger:      logger,
+		ToolTimeout: d.MCPToolTimeout,
+	})
 }
 
 // newOAuthService returns the embedded OAuth server's domain (ADR 0011) on
@@ -349,6 +419,19 @@ func newOAuthService(cfg config.Config, db *sqlite.DB, clk clock.Clock, logger *
 		Clock:     clk,
 		Allowlist: newAllowlist(cfg),
 		PublicURL: cfg.PublicURL,
+		Logger:    logger,
+	})
+}
+
+// newAPIKeysService returns the API key domain (ADR 0014 decision 8) on
+// db, with the allowlist of cfg, which admits a key's owner on every check
+// (ADR 0007 §1), the same allowlist web sign-in and the OAuth server check.
+func newAPIKeysService(cfg config.Config, db *sqlite.DB, clk clock.Clock, logger *slog.Logger) *apikeys.Service {
+	return apikeys.NewService(apikeys.ServiceDeps{
+		Repo:      apikeyssqlite.NewStore(db),
+		Tx:        db,
+		Clock:     clk,
+		Allowlist: newAllowlist(cfg),
 		Logger:    logger,
 	})
 }

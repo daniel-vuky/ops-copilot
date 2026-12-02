@@ -45,7 +45,7 @@ func TestEmbeddedUI(t *testing.T) {
 	if app == nil {
 		t.Fatal("web.App() is nil: the binary embeds no frontend build (run make build-web)")
 	}
-	router := httpserver.NewRouter(nil, nil, httpserver.SPAHandler(app), nil)
+	router := httpserver.NewRouter(nil, nil, httpserver.SPAHandler(app), nil, nil)
 
 	index := getUI(t, router, "/", "text/html; charset=utf-8")
 	var css []string
