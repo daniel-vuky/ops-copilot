@@ -18,6 +18,7 @@ import {
   webhooksQueryKey,
 } from "./api";
 import { formatDateTime } from "./format";
+import { makeRestInert } from "./inert";
 
 /** Request is one create or rotate: the source and whether a token was set. */
 type Request = { source: WebhookSource; last4: string; rotate: boolean };
@@ -32,26 +33,6 @@ type URLDialogProps = {
   /** onDone closes the dialog and clears the URL from memory. */
   onDone: () => void;
 };
-
-/**
- * makeRestInert marks every child of <body> but host inert, so the page behind
- * the dialog takes no clicks, focus or screen-reader reading, and returns a
- * function that undoes only what it changed.
- */
-function makeRestInert(host: Element | null): () => void {
-  const changed: Element[] = [];
-  for (const el of Array.from(document.body.children)) {
-    if (el !== host && !el.hasAttribute("inert")) {
-      el.setAttribute("inert", "");
-      changed.push(el);
-    }
-  }
-  return () => {
-    for (const el of changed) {
-      el.removeAttribute("inert");
-    }
-  };
-}
 
 /**
  * URLDialog shows a new webhook URL once, with Copy URL and Done (ADR 0012

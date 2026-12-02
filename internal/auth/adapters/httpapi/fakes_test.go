@@ -245,7 +245,7 @@ func newEnv(t *testing.T, opts ...envOption) *env {
 	ui := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("spa"))
 	})
-	e.router = httpserver.NewRouter(logger, nil, ui, e.h.API())
+	e.router = httpserver.NewRouter(logger, nil, ui, e.h.API(), nil)
 	e.h.RegisterOAuth(e.router)
 	return e
 }

@@ -3,7 +3,16 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it, vi } from "vitest";
-import type { Me, Project, Webhook, WebhooksResponse } from "../api/types";
+import type {
+  ApiKey,
+  ApiKeysResponse,
+  ConnectionsResponse,
+  McpConnection,
+  Me,
+  Project,
+  Webhook,
+  WebhooksResponse,
+} from "../api/types";
 import { meQueryKey, queryClient } from "../app/queryClient";
 import { UserProvider } from "../auth/UserContext";
 import { json, mockFetch, never, testMe } from "../test/fetch";
@@ -51,15 +60,94 @@ const unassigned: Project = {
   updated_at: "1970-01-01T00:00:00Z",
 };
 
+/** connection builds one item of GET /api/connections. */
+function connection(over: Partial<McpConnection> & Pick<McpConnection, "id">): McpConnection {
+  return {
+    app: "Claude Code",
+    redirect_host: "127.0.0.1:53172",
+    loopback: true,
+    email: "ada.lovelace@example.com",
+    created_at: "2026-11-20T02:00:00Z",
+    last_used_at: "2026-11-27T02:34:00Z",
+    expires_at: "2026-12-20T02:00:00Z",
+    ...over,
+  };
+}
+
+/** connections is the default answer of GET /api/connections: one local app and one web app. */
+function connections(over: Partial<ConnectionsResponse> = {}): ConnectionsResponse {
+  return {
+    connections: [
+      connection({ id: 7 }),
+      connection({
+        id: 8,
+        app: "claude.ai",
+        redirect_host: "claude.ai",
+        loopback: false,
+        email: "grace.hopper@example.com",
+        created_at: "2026-11-22T03:00:00Z",
+        last_used_at: null,
+        expires_at: "2026-12-22T03:00:00Z",
+      }),
+    ],
+    display_tz: "Asia/Ho_Chi_Minh",
+    ...over,
+  };
+}
+
+/** apiKey builds one item of GET /api/keys. */
+function apiKey(over: Partial<ApiKey> & Pick<ApiKey, "id">): ApiKey {
+  return {
+    name: "ci-docs-sync",
+    owner: "ada.lovelace@example.com",
+    prefix: "oc_c19d",
+    scope: "docs:read",
+    created_at: "2026-11-01T03:00:00Z",
+    last_used_at: "2026-11-24T03:00:00Z",
+    expires_at: "2027-01-31T03:00:00Z",
+    ...over,
+  };
+}
+
+/** apiKeys is the default answer of GET /api/keys: one used key and one never used. */
+function apiKeys(over: Partial<ApiKeysResponse> = {}): ApiKeysResponse {
+  return {
+    keys: [
+      apiKey({ id: 3 }),
+      apiKey({
+        id: 4,
+        name: "notebook-search",
+        owner: "grace.hopper@example.com",
+        prefix: "oc_88e2",
+        last_used_at: null,
+        expires_at: "2027-02-27T03:00:00Z",
+      }),
+    ],
+    display_tz: "Asia/Ho_Chi_Minh",
+    ...over,
+  };
+}
+
+/** A synthetic one-time API key: "oc_" and 43 made-up characters. */
+const newKey = "oc_c3ludGhldGljLXRlc3Qtb25seS1rZXktbm90LXJlYWw";
+/** newKeySecret is the part of newKey after its displayed prefix. */
+const newKeySecret = newKey.slice(7);
+
 /** A recorded request with its parsed body. */
 type Sent = { method: string; url: string; body: unknown };
 
-/** Handler answers one request from its parsed body. */
-type Handler = (body: unknown) => Response | Promise<Response>;
+/** Handler answers one request from its parsed body; init carries its headers. */
+type Handler = (body: unknown, init: RequestInit) => Response | Promise<Response>;
+
+/** csrfOf is the X-CSRF-Token header a request was sent with, or null. */
+function csrfOf(init: RequestInit): string | null {
+  return new Headers(init.headers).get("X-CSRF-Token");
+}
 
 /**
- * serve stubs fetch: routes keyed "METHOD /path" answer; GET /api/webhooks
- * and GET /api/projects/1 have defaults; unknown requests answer 404.
+ * serve stubs fetch: routes keyed "METHOD /path" answer; GET /api/webhooks,
+ * GET /api/projects/1, GET /api/connections and GET /api/keys have
+ * defaults; unknown requests answer 404.
  */
 function serve(routes: Record<string, Handler> = {}) {
   const sent: Sent[] = [];
@@ -69,7 +157,13 @@ function serve(routes: Record<string, Handler> = {}) {
     sent.push({ method, url, body });
     const route = routes[`${method} ${url}`];
     if (route) {
-      return route(body);
+      return route(body, init);
+    }
+    if (method === "GET" && url === "/api/connections") {
+      return json(200, connections());
+    }
+    if (method === "GET" && url === "/api/keys") {
+      return json(200, apiKeys());
     }
     if (method === "GET" && url === "/api/webhooks") {
       return json(200, webhooks());
@@ -803,13 +897,1020 @@ describe("Settings Unassigned recipients", () => {
 });
 
 describe("Settings for a member", () => {
-  it("shows no Webhooks or Unassigned recipients panel and asks for neither", async () => {
+  it("shows their own connections and keys, no Webhooks or Unassigned recipients panel, and asks for neither", async () => {
     const sent = serve();
     renderSettings(member);
 
-    expect(await screen.findByText(/set by admins/)).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Your MCP connections" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Your API keys" })).toBeInTheDocument();
+    expect(screen.queryByText(/set by admins/)).toBeNull();
     expect(screen.queryByRole("region", { name: /^Webhooks/ })).toBeNull();
     expect(screen.queryByLabelText("Recipients for the Unassigned project")).toBeNull();
-    expect(sent).toHaveLength(0);
+    await waitFor(() =>
+      expect(sent.map((s) => `${s.method} ${s.url}`).sort()).toEqual([
+        "GET /api/connections",
+        "GET /api/keys",
+      ]),
+    );
+  });
+});
+
+/** The MCP connections panel. */
+function connectionsPanel() {
+  return screen.getByRole("region", { name: /MCP connections/ });
+}
+
+/** The table row that holds text in the MCP connections panel. */
+async function connectionRow(text: string) {
+  const cell = await within(connectionsPanel()).findByText(text);
+  const tr = cell.closest("tr");
+  if (tr === null) {
+    throw new Error(`no row for ${text}`);
+  }
+  return tr;
+}
+
+describe("Settings MCP connections", () => {
+  it("titles the panel for an admin and shows each connection's app, host, person and times in DISPLAY_TZ", async () => {
+    serve();
+    renderSettings();
+
+    expect(
+      await screen.findByRole("heading", { name: "MCP connections · everyone" }),
+    ).toBeInTheDocument();
+    const local = await connectionRow("Claude Code");
+    expect(within(local).getByText("127.0.0.1:53172")).toBeInTheDocument();
+    expect(local).toHaveTextContent("127.0.0.1:53172 (local app)");
+    expect(within(local).getByText("ada.lovelace@example.com")).toBeInTheDocument();
+    expect(within(local).getByText("20 Nov 2026 09:00")).toBeInTheDocument();
+    expect(within(local).getByText("27 Nov 2026 09:34")).toBeInTheDocument();
+    expect(within(local).getByText("20 Dec 2026 09:00")).toBeInTheDocument();
+    expect(
+      within(local).getByRole("button", { name: "Revoke Claude Code for ada.lovelace@example.com" }),
+    ).toHaveAccessibleDescription("127.0.0.1:53172 20 Nov 2026 09:00");
+
+    const web = await connectionRow("grace.hopper@example.com");
+    expect(web).not.toHaveTextContent("(local app)");
+    expect(within(web).getByText("grace.hopper@example.com")).toBeInTheDocument();
+    expect(within(web).getByText("never used")).toBeInTheDocument();
+    expect(within(web).getByText("22 Dec 2026 10:00")).toBeInTheDocument();
+  });
+
+  it("titles the panel for a member", async () => {
+    serve({
+      "GET /api/connections": () =>
+        json(200, connections({ connections: [connection({ id: 7 })] })),
+    });
+    renderSettings(member);
+
+    expect(await screen.findByRole("heading", { name: "Your MCP connections" })).toBeInTheDocument();
+    expect(await connectionRow("Claude Code")).toBeInTheDocument();
+  });
+
+  it("says when there is no live connection", async () => {
+    serve({ "GET /api/connections": () => json(200, connections({ connections: [] })) });
+    renderSettings(member);
+
+    expect(await within(connectionsPanel()).findByText("No live connections")).toBeInTheDocument();
+  });
+
+  it("names an app that gave no name, and still labels its Revoke button", async () => {
+    serve({
+      "GET /api/connections": () =>
+        json(
+          200,
+          connections({
+            connections: [
+              connection({ id: 9, app: "", redirect_host: "app.example.test", loopback: false }),
+            ],
+          }),
+        ),
+    });
+    renderSettings();
+
+    const row = await connectionRow("The app gave no name");
+    expect(
+      within(row).getByRole("button", {
+        name: "Revoke the unnamed app at app.example.test for ada.lovelace@example.com",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("renders an app's name as text", async () => {
+    serve({
+      "GET /api/connections": () =>
+        json(200, connections({ connections: [connection({ id: 7, app: "<b>Bold</b> app" })] })),
+    });
+    renderSettings();
+
+    const row = await connectionRow("<b>Bold</b> app");
+    expect(row.querySelector("b")).toBeNull();
+    expect(
+      within(row).getByRole("button", {
+        name: "Revoke <b>Bold</b> app for ada.lovelace@example.com",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("asks before revoking, naming the app and the person, and Cancel sends nothing", async () => {
+    const user = userEvent.setup();
+    const sent = serve();
+    renderSettings();
+
+    const row = await connectionRow("Claude Code");
+    const revoke = within(row).getByRole("button", {
+      name: "Revoke Claude Code for ada.lovelace@example.com",
+    });
+    await user.click(revoke);
+
+    const dialog = await screen.findByRole("alertdialog", {
+      name: "Revoke Claude Code for ada.lovelace@example.com?",
+    });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(dialog).toHaveAccessibleDescription(/loses access at once/);
+    const cancel = within(dialog).getByRole("button", { name: "Cancel" });
+    expect(cancel).toHaveFocus();
+    expect(row.closest("body > *")).toHaveAttribute("inert");
+
+    await user.click(cancel);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(revoke).toHaveFocus();
+    expect(sent.filter((s) => s.method === "POST")).toHaveLength(0);
+  });
+
+  it("closes the confirmation with Escape", async () => {
+    const user = userEvent.setup();
+    const sent = serve();
+    renderSettings();
+
+    const row = await connectionRow("Claude Code");
+    await user.click(
+      within(row).getByRole("button", { name: "Revoke Claude Code for ada.lovelace@example.com" }),
+    );
+    await screen.findByRole("alertdialog");
+    await user.keyboard("{Escape}");
+
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(sent.filter((s) => s.method === "POST")).toHaveLength(0);
+  });
+
+  it("revokes with the CSRF token once confirmed and refreshes the list", async () => {
+    const user = userEvent.setup();
+    let gets = 0;
+    let csrf: string | null = null;
+    const sent = serve({
+      "GET /api/connections": () => {
+        gets += 1;
+        return json(
+          200,
+          gets === 1 ? connections() : connections({ connections: connections().connections.slice(1) }),
+        );
+      },
+      "POST /api/connections/7/revoke": (_body, init) => {
+        csrf = csrfOf(init);
+        return new Response(null, { status: 204 });
+      },
+    });
+    renderSettings();
+
+    const row = await connectionRow("Claude Code");
+    await user.click(
+      within(row).getByRole("button", { name: "Revoke Claude Code for ada.lovelace@example.com" }),
+    );
+    const dialog = await screen.findByRole("alertdialog");
+    await user.click(within(dialog).getByRole("button", { name: "Revoke" }));
+
+    expect(
+      await within(connectionsPanel()).findByText("Revoked Claude Code for ada.lovelace@example.com."),
+    ).toBeInTheDocument();
+    expect(sent.filter((s) => s.method === "POST")).toEqual([
+      { method: "POST", url: "/api/connections/7/revoke", body: undefined },
+    ]);
+    expect(csrf).toBe("csrf-test-token");
+    await waitFor(() => expect(within(connectionsPanel()).queryByText("Claude Code")).toBeNull());
+    expect(gets).toBe(2);
+    expect(screen.getByRole("heading", { name: "MCP connections · everyone" })).toHaveFocus();
+  });
+
+  it("keeps Revoke disabled until the list refetch after the revoke lands", async () => {
+    const user = userEvent.setup();
+    let gets = 0;
+    let land: (res: Response) => void = () => {};
+    const sent = serve({
+      "GET /api/connections": () => {
+        gets += 1;
+        if (gets === 1) {
+          return json(200, connections());
+        }
+        return new Promise<Response>((resolve) => {
+          land = resolve;
+        });
+      },
+      "POST /api/connections/7/revoke": () => new Response(null, { status: 204 }),
+    });
+    renderSettings();
+
+    const row = await connectionRow("Claude Code");
+    const revoke = within(row).getByRole("button", {
+      name: "Revoke Claude Code for ada.lovelace@example.com",
+    });
+    await user.click(revoke);
+    await user.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Revoke" }),
+    );
+    expect(
+      await within(connectionsPanel()).findByText("Revoked Claude Code for ada.lovelace@example.com."),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(gets).toBe(2));
+    expect(revoke).toBeDisabled();
+
+    await act(async () => {
+      land(json(200, connections({ connections: connections().connections.slice(1) })));
+    });
+    await waitFor(() => expect(within(connectionsPanel()).queryByText("Claude Code")).toBeNull());
+    expect(sent.filter((s) => s.method === "POST")).toHaveLength(1);
+  });
+
+  it("sends one POST for two confirms in the same tick", async () => {
+    const sent = serve({ "POST /api/connections/7/revoke": () => never() });
+    renderSettings();
+
+    const row = await connectionRow("Claude Code");
+    fireEvent.click(
+      within(row).getByRole("button", { name: "Revoke Claude Code for ada.lovelace@example.com" }),
+    );
+    const confirm = within(await screen.findByRole("alertdialog")).getByRole("button", {
+      name: "Revoke",
+    });
+    // One act, so React does not re-render between the clicks: only the
+    // panel's own guard stops the second one.
+    act(() => {
+      fireEvent.click(confirm);
+      fireEvent.click(confirm);
+    });
+
+    await waitFor(() => expect(sent.filter((s) => s.method === "POST")).toHaveLength(1));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(sent.filter((s) => s.method === "POST")).toHaveLength(1);
+  });
+
+  it("shows a refused revoke", async () => {
+    const user = userEvent.setup();
+    serve({
+      "POST /api/connections/7/revoke": () => errorBody(404, "not_found", "connection not found"),
+    });
+    renderSettings();
+
+    const row = await connectionRow("Claude Code");
+    await user.click(
+      within(row).getByRole("button", { name: "Revoke Claude Code for ada.lovelace@example.com" }),
+    );
+    await user.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Revoke" }),
+    );
+
+    expect(await within(connectionsPanel()).findByRole("alert")).toHaveTextContent(
+      "Could not revoke Claude Code for ada.lovelace@example.com: connection not found",
+    );
+  });
+
+  it("shows a load error with Retry", async () => {
+    const user = userEvent.setup();
+    let gets = 0;
+    serve({
+      "GET /api/connections": () => {
+        gets += 1;
+        // The query retries a 5xx once by itself; both tries fail.
+        return gets <= 2
+          ? errorBody(500, "internal", "storage failed (test)")
+          : json(200, connections());
+      },
+    });
+    renderSettings(member);
+
+    // A 5xx is retried once, a second later, before the error shows.
+    const alert = await within(connectionsPanel()).findByRole("alert", {}, { timeout: 4000 });
+    expect(alert).toHaveTextContent("Could not load the connections");
+    expect(alert).toHaveTextContent("storage failed (test)");
+    await user.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await connectionRow("Claude Code")).toBeInTheDocument();
+  });
+
+  it("keeps the list and says it may be out of date when the refetch after a revoke fails", async () => {
+    const user = userEvent.setup();
+    let gets = 0;
+    serve({
+      "GET /api/connections": () => {
+        gets += 1;
+        // The refetch and its one retry both fail.
+        return gets === 1 ? json(200, connections()) : errorBody(500, "internal", "storage failed (test)");
+      },
+      "POST /api/connections/7/revoke": () => new Response(null, { status: 204 }),
+    });
+    renderSettings();
+
+    const row = await connectionRow("Claude Code");
+    expect(
+      within(connectionsPanel()).queryByText("Could not refresh the list; it may be out of date."),
+    ).toBeNull();
+    await user.click(
+      within(row).getByRole("button", { name: "Revoke Claude Code for ada.lovelace@example.com" }),
+    );
+    await user.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Revoke" }),
+    );
+
+    expect(
+      await within(connectionsPanel()).findByText(
+        "Could not refresh the list; it may be out of date.",
+        {},
+        { timeout: 4000 },
+      ),
+    ).toBeInTheDocument();
+    expect(gets).toBe(3);
+    expect(within(connectionsPanel()).getByText("Claude Code")).toBeInTheDocument();
+  });
+});
+
+/** The API keys panel. */
+function keysPanel() {
+  return screen.getByRole("region", { name: /API keys/ });
+}
+
+/** The row of a key in the API keys panel. */
+async function keyRow(name: string) {
+  const label = await within(keysPanel()).findByText(name);
+  const li = label.closest("li");
+  if (li === null) {
+    throw new Error(`no row for ${name}`);
+  }
+  return li;
+}
+
+/** openCreate opens the create dialog and returns it. */
+async function openCreate(user: ReturnType<typeof userEvent.setup>) {
+  await keyRow("ci-docs-sync");
+  await user.click(within(keysPanel()).getByRole("button", { name: "Create key" }));
+  return screen.findByRole("dialog", { name: "Create an API key" });
+}
+
+describe("Settings API keys", () => {
+  it("titles the panel for an admin and shows each key's name, owner, prefix, last use and expiry", async () => {
+    serve();
+    renderSettings();
+
+    expect(await screen.findByRole("heading", { name: "API keys · everyone" })).toBeInTheDocument();
+    const used = await keyRow("ci-docs-sync");
+    expect(used).toHaveTextContent("ada.lovelace@example.com · last used 24 Nov 2026 10:00");
+    expect(within(used).getByText("oc_c19d…")).toBeInTheDocument();
+    expect(used).toHaveTextContent("Expires 31 Jan 2027 10:00");
+    expect(within(used).getByRole("button", { name: "Revoke key ci-docs-sync" })).toHaveAccessibleDescription(
+      "ada.lovelace@example.com oc_c19d…",
+    );
+
+    const unused = await keyRow("notebook-search");
+    expect(unused).toHaveTextContent("grace.hopper@example.com · never used");
+    expect(within(unused).getByText("oc_88e2…")).toBeInTheDocument();
+  });
+
+  it("titles the panel for a member and says what keys can do", async () => {
+    serve();
+    renderSettings(member);
+
+    expect(await screen.findByRole("heading", { name: "Your API keys" })).toBeInTheDocument();
+    const panel = keysPanel();
+    expect(panel).toHaveTextContent(
+      "Keys read documents only (docs:read) and expire within 365 days. Send one as Authorization: Bearer or x-api-key.",
+    );
+  });
+
+  it("says when there is no live key", async () => {
+    serve({ "GET /api/keys": () => json(200, apiKeys({ keys: [] })) });
+    renderSettings(member);
+
+    expect(await within(keysPanel()).findByText("No live keys")).toBeInTheDocument();
+  });
+
+  it("asks before revoking a key, then revokes it with the CSRF token", async () => {
+    const user = userEvent.setup();
+    let csrf: string | null = null;
+    const sent = serve({
+      "POST /api/keys/3/revoke": (_body, init) => {
+        csrf = csrfOf(init);
+        return new Response(null, { status: 204 });
+      },
+    });
+    renderSettings();
+
+    const row = await keyRow("ci-docs-sync");
+    await user.click(within(row).getByRole("button", { name: "Revoke key ci-docs-sync" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Revoke key ci-docs-sync?" });
+    expect(dialog).toHaveTextContent("ada.lovelace@example.com");
+    expect(dialog).toHaveTextContent("(oc_c19d…)");
+    await user.click(within(dialog).getByRole("button", { name: "Revoke" }));
+
+    expect(await within(keysPanel()).findByText("Revoked key ci-docs-sync.")).toBeInTheDocument();
+    expect(sent.filter((s) => s.method === "POST")).toEqual([
+      { method: "POST", url: "/api/keys/3/revoke", body: undefined },
+    ]);
+    expect(csrf).toBe("csrf-test-token");
+  });
+
+  it("creates a key, shows it once with Copy key, and Done clears it from the page and every cache", async () => {
+    const user = userEvent.setup();
+    let csrf: string | null = null;
+    let gets = 0;
+    const sent = serve({
+      "GET /api/keys": () => {
+        gets += 1;
+        return json(200, apiKeys());
+      },
+      "POST /api/keys": (_body, init) => {
+        csrf = csrfOf(init);
+        return json(201, {
+          ...apiKey({
+            id: 5,
+            name: "notebook",
+            prefix: newKey.slice(0, 7),
+            last_used_at: null,
+            expires_at: "2027-12-01T03:00:00Z",
+          }),
+          key: newKey,
+        });
+      },
+    });
+    renderSettings(member);
+
+    const create = within(keysPanel()).getByRole("button", { name: "Create key" });
+    const form = await openCreate(user);
+    expect(form).toHaveAttribute("aria-modal", "true");
+    const name = within(form).getByLabelText("Name");
+    expect(name).toHaveFocus();
+    const expiry = within(form).getByLabelText("Expires in");
+    expect(
+      within(expiry)
+        .getAllByRole("option")
+        .map((o) => o.textContent),
+    ).toEqual(["30 days", "90 days", "180 days", "365 days"]);
+    await user.type(name, "notebook");
+    await user.selectOptions(expiry, "365");
+    await user.click(within(form).getByRole("button", { name: "Create key" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Copy your new key now" });
+    expect(within(dialog).getByText(newKey)).toBeInTheDocument();
+    expect(dialog).toHaveTextContent("It will not be shown again");
+    expect(dialog).toHaveTextContent("notebook");
+    expect(dialog).toHaveTextContent("01 Dec 2027 10:00");
+    expect(sent.filter((s) => s.method === "POST")).toEqual([
+      { method: "POST", url: "/api/keys", body: { name: "notebook", expires_in_days: 365 } },
+    ]);
+    expect(csrf).toBe("csrf-test-token");
+    // Shown, the key is still in no cache: it lives only in the panel's state.
+    expect(cachedText()).not.toContain(newKeySecret);
+    expect(queryClient.getMutationCache().getAll()).toHaveLength(0);
+    expect(document.title).not.toContain(newKeySecret);
+    expect(window.location.href).not.toContain(newKeySecret);
+    await waitFor(() => expect(gets).toBe(2));
+
+    const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+    const copy = within(dialog).getByRole("button", { name: "Copy key" });
+    expect(copy).toHaveFocus();
+    await user.click(copy);
+    expect(writeText).toHaveBeenCalledWith(newKey);
+    expect(await within(dialog).findByText("Copied.")).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Done" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.body.innerHTML).not.toContain(newKeySecret);
+    expect(cachedText()).not.toContain(newKeySecret);
+    expect(queryCacheText()).not.toContain(newKeySecret);
+    expect(create).toHaveFocus();
+  });
+
+  it("selects the key when it could not be copied", async () => {
+    const user = userEvent.setup();
+    serve({ "POST /api/keys": () => json(201, { ...apiKey({ id: 5 }), key: newKey }) });
+    renderSettings(member);
+    const writeText = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockRejectedValue(new Error("denied (test)"));
+
+    const form = await openCreate(user);
+    await user.type(within(form).getByLabelText("Name"), "x");
+    await user.click(within(form).getByRole("button", { name: "Create key" }));
+    const dialog = await screen.findByRole("dialog", { name: "Copy your new key now" });
+    await user.click(within(dialog).getByRole("button", { name: "Copy key" }));
+
+    expect(
+      await within(dialog).findByText("Could not copy. The key is selected: copy it with Ctrl+C or Cmd+C."),
+    ).toBeInTheDocument();
+    expect(writeText).toHaveBeenCalledWith(newKey);
+    expect(window.getSelection()?.toString()).toBe(newKey);
+  });
+
+  it("empties and refills the copy status on every click, so a second copy is announced", async () => {
+    const user = userEvent.setup();
+    serve({ "POST /api/keys": () => json(201, { ...apiKey({ id: 5 }), key: newKey }) });
+    renderSettings(member);
+    vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+
+    const form = await openCreate(user);
+    await user.type(within(form).getByLabelText("Name"), "x");
+    await user.click(within(form).getByRole("button", { name: "Create key" }));
+    const dialog = await screen.findByRole("dialog", { name: "Copy your new key now" });
+    const copy = within(dialog).getByRole("button", { name: "Copy key" });
+    await user.click(copy);
+    const first = await within(dialog).findByText("Copied.");
+
+    await user.click(copy);
+    const second = await within(dialog).findByText("Copied.");
+    expect(second).not.toBe(first);
+    expect(first).not.toBeInTheDocument();
+  });
+
+  it("keeps Tab inside the create dialog and Cancel sends nothing", async () => {
+    const user = userEvent.setup();
+    const sent = serve();
+    renderSettings(member);
+
+    const page = (await keyRow("ci-docs-sync")).closest("body > *");
+    const form = await openCreate(user);
+    expect(page).toHaveAttribute("inert");
+    const name = within(form).getByLabelText("Name");
+    const cancel = within(form).getByRole("button", { name: "Cancel" });
+    const submit = within(form).getByRole("button", { name: "Create key" });
+    expect(name).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(submit).toHaveFocus();
+    await user.tab();
+    expect(name).toHaveFocus();
+
+    await user.click(cancel);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(page).not.toHaveAttribute("inert");
+    expect(within(keysPanel()).getByRole("button", { name: "Create key" })).toHaveFocus();
+    expect(sent.filter((s) => s.method === "POST")).toHaveLength(0);
+  });
+
+  it("asks for a name before sending anything", async () => {
+    const user = userEvent.setup();
+    const sent = serve();
+    renderSettings(member);
+
+    const form = await openCreate(user);
+    const name = within(form).getByLabelText("Name");
+    await user.type(name, "   ");
+    await user.click(within(form).getByRole("button", { name: "Create key" }));
+
+    expect(name).toHaveAccessibleDescription(/Enter a name/);
+    expect(name).toHaveAttribute("aria-invalid", "true");
+    expect(name).toHaveFocus();
+    expect(sent.filter((s) => s.method === "POST")).toHaveLength(0);
+  });
+
+  it("shows the server's message for a 409 and keeps the form", async () => {
+    const user = userEvent.setup();
+    serve({
+      "POST /api/keys": () =>
+        errorBody(
+          409,
+          "duplicate",
+          "you already have 20 live API keys, the most allowed; revoke one first",
+        ),
+    });
+    renderSettings(member);
+
+    const form = await openCreate(user);
+    await user.type(within(form).getByLabelText("Name"), "one more");
+    await user.click(within(form).getByRole("button", { name: "Create key" }));
+
+    expect(await within(form).findByRole("alert")).toHaveTextContent(
+      "Could not create the key: you already have 20 live API keys, the most allowed; revoke one first",
+    );
+    expect(screen.queryByRole("dialog", { name: "Copy your new key now" })).toBeNull();
+    expect(within(form).getByLabelText("Name")).toHaveValue("one more");
+  });
+
+  it("shows the server's reason for a refused name", async () => {
+    const user = userEvent.setup();
+    const reason =
+      "a key name must be 1 to 100 characters without control, format, line separator or paragraph separator characters";
+    serve({ "POST /api/keys": () => errorBody(400, "bad_request", reason) });
+    renderSettings(member);
+
+    const form = await openCreate(user);
+    await user.type(within(form).getByLabelText("Name"), "x");
+    await user.click(within(form).getByRole("button", { name: "Create key" }));
+
+    expect(await within(form).findByRole("alert")).toHaveTextContent(
+      `Could not create the key: ${reason}`,
+    );
+    expect(within(form).getByRole("alert")).not.toHaveTextContent(/revoke it/);
+  });
+
+  it("refuses a name over 100 characters before sending anything", async () => {
+    const user = userEvent.setup();
+    const sent = serve();
+    renderSettings(member);
+
+    const form = await openCreate(user);
+    const name = within(form).getByLabelText("Name");
+    fireEvent.change(name, { target: { value: "é".repeat(101) } });
+    await user.click(within(form).getByRole("button", { name: "Create key" }));
+
+    expect(name).toHaveAccessibleDescription(/Use at most 100 characters/);
+    expect(sent.filter((s) => s.method === "POST")).toHaveLength(0);
+  });
+
+  it("says a create that got no answer may have made a key", async () => {
+    const user = userEvent.setup();
+    serve({
+      "POST /api/keys": () => {
+        throw new TypeError("network down (test)");
+      },
+    });
+    renderSettings(member);
+
+    const form = await openCreate(user);
+    await user.type(within(form).getByLabelText("Name"), "x");
+    await user.click(within(form).getByRole("button", { name: "Create key" }));
+
+    expect(await within(form).findByRole("alert")).toHaveTextContent(
+      "Could not create the key: The server could not be reached. If a new key shows in the list, revoke it and create another.",
+    );
+  });
+
+  it("says a create answered by a 500 may have made a key", async () => {
+    const user = userEvent.setup();
+    serve({ "POST /api/keys": () => errorBody(500, "internal", "storage failed (test)") });
+    renderSettings(member);
+
+    const form = await openCreate(user);
+    await user.type(within(form).getByLabelText("Name"), "x");
+    await user.click(within(form).getByRole("button", { name: "Create key" }));
+
+    expect(await within(form).findByRole("alert")).toHaveTextContent(
+      "Could not create the key: storage failed (test). If a new key shows in the list, revoke it and create another.",
+    );
+    expect(screen.queryByRole("dialog", { name: "Copy your new key now" })).toBeNull();
+  });
+
+  it.each([
+    ["an empty body", () => new Response(null, { status: 201 })],
+    ["a body without the key", () => json(201, apiKey({ id: 5 }))],
+  ])("says a 2xx create with %s may have made a key, and shows no key dialog", async (_what, answer) => {
+    const user = userEvent.setup();
+    serve({ "POST /api/keys": answer });
+    renderSettings(member);
+
+    const form = await openCreate(user);
+    await user.type(within(form).getByLabelText("Name"), "x");
+    await user.click(within(form).getByRole("button", { name: "Create key" }));
+
+    expect(await within(form).findByRole("alert")).toHaveTextContent(
+      "Could not create the key: The server answered without the key. If a new key shows in the list, revoke it and create another.",
+    );
+    expect(screen.queryByRole("dialog", { name: "Copy your new key now" })).toBeNull();
+    expect(within(form).getByLabelText("Name")).toHaveValue("x");
+  });
+
+  it("sends one POST for two submits in the same tick", async () => {
+    const user = userEvent.setup();
+    const sent = serve({ "POST /api/keys": () => never() });
+    renderSettings(member);
+
+    const form = await openCreate(user);
+    await user.type(within(form).getByLabelText("Name"), "x");
+    const submit = within(form).getByRole("button", { name: "Create key" });
+    // One act, so React does not re-render between the clicks: only the
+    // panel's own guard stops the second one.
+    act(() => {
+      fireEvent.click(submit);
+      fireEvent.click(submit);
+    });
+
+    await waitFor(() => expect(sent.filter((s) => s.method === "POST")).toHaveLength(1));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(sent.filter((s) => s.method === "POST")).toHaveLength(1);
+    expect(submit).toHaveAttribute("aria-disabled", "true");
+    expect(within(form).getByRole("button", { name: "Cancel" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
+  it("leaves no key in the page or the caches when the answer arrives after the panel has gone", async () => {
+    const user = userEvent.setup();
+    let answer: (res: Response) => void = () => {};
+    serve({
+      "POST /api/keys": () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve;
+        }),
+    });
+    const errors = vi.spyOn(console, "error");
+    const view = renderSettings(member);
+
+    const form = await openCreate(user);
+    await user.type(within(form).getByLabelText("Name"), "x");
+    await user.click(within(form).getByRole("button", { name: "Create key" }));
+    view.unmount();
+    await act(async () => {
+      answer(json(201, { ...apiKey({ id: 5 }), key: newKey }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    expect(document.body.innerHTML).not.toContain(newKeySecret);
+    expect(cachedText()).not.toContain(newKeySecret);
+    expect(errors).not.toHaveBeenCalled();
+  });
+
+  it("keeps the key dialog open on Escape", async () => {
+    const user = userEvent.setup();
+    serve({ "POST /api/keys": () => json(201, { ...apiKey({ id: 5 }), key: newKey }) });
+    renderSettings(member);
+
+    const form = await openCreate(user);
+    await user.type(within(form).getByLabelText("Name"), "x");
+    await user.click(within(form).getByRole("button", { name: "Create key" }));
+    const dialog = await screen.findByRole("dialog", { name: "Copy your new key now" });
+    await user.keyboard("{Escape}");
+
+    expect(dialog).toBeInTheDocument();
+    expect(within(dialog).getByText(newKey)).toBeInTheDocument();
+  });
+
+  it("ignores Escape and Cancel while the create is in flight", async () => {
+    const user = userEvent.setup();
+    let answer: (res: Response) => void = () => {};
+    serve({
+      "POST /api/keys": () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve;
+        }),
+    });
+    renderSettings(member);
+
+    const form = await openCreate(user);
+    await user.type(within(form).getByLabelText("Name"), "x");
+    await user.click(within(form).getByRole("button", { name: "Create key" }));
+    // aria-disabled, not disabled: the clicked button keeps focus, so the
+    // dialog still hears the keyboard.
+    expect(within(form).getByRole("button", { name: "Creating…" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    await user.click(within(form).getByRole("button", { name: "Cancel" }));
+    expect(form).toBeInTheDocument();
+
+    await act(async () => {
+      answer(json(201, { ...apiKey({ id: 5 }), key: newKey }));
+    });
+    const dialog = await screen.findByRole("dialog", { name: "Copy your new key now" });
+    expect(within(dialog).getByText(newKey)).toBeInTheDocument();
+  });
+
+  it("brings Tab, Shift+Tab and Escape back into the create dialog after a click beside it", async () => {
+    const user = userEvent.setup();
+    serve();
+    renderSettings(member);
+
+    const form = await openCreate(user);
+    const overlay = form.parentElement;
+    if (overlay === null) {
+      throw new Error("no overlay");
+    }
+    await user.click(overlay);
+    expect(document.activeElement).toBe(document.body);
+    // Tab and Shift+Tab from <body> land inside the dialog, not just Escape.
+    await user.tab();
+    expect(within(form).getByLabelText("Name")).toHaveFocus();
+    await user.click(overlay);
+    await user.tab({ shift: true });
+    expect(within(form).getByRole("button", { name: "Create key" })).toHaveFocus();
+    await user.click(overlay);
+    await user.keyboard("{Escape}");
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(within(keysPanel()).getByRole("button", { name: "Create key" })).toHaveFocus();
+  });
+
+  it("clears the name's error once the name is edited", async () => {
+    const user = userEvent.setup();
+    serve();
+    renderSettings(member);
+
+    const form = await openCreate(user);
+    const name = within(form).getByLabelText("Name");
+    await user.click(within(form).getByRole("button", { name: "Create key" }));
+    expect(name).toHaveAccessibleDescription(/Enter a name/);
+
+    await user.type(name, "x");
+    expect(name).not.toHaveAttribute("aria-invalid");
+    expect(name).not.toHaveAccessibleDescription(/Enter a name/);
+  });
+
+  it("accepts a name of 100 characters outside the Basic Multilingual Plane", async () => {
+    const user = userEvent.setup();
+    const sent = serve({ "POST /api/keys": () => never() });
+    renderSettings(member);
+
+    const form = await openCreate(user);
+    const name = "\u{1F511}".repeat(100);
+    fireEvent.change(within(form).getByLabelText("Name"), { target: { value: name } });
+    await user.click(within(form).getByRole("button", { name: "Create key" }));
+
+    await waitFor(() =>
+      expect(sent.filter((s) => s.method === "POST")).toEqual([
+        { method: "POST", url: "/api/keys", body: { name, expires_in_days: 90 } },
+      ]),
+    );
+  });
+
+  it("writes UTC after the expiry while the list has not loaded", async () => {
+    const user = userEvent.setup();
+    serve({
+      "GET /api/keys": () => never(),
+      "POST /api/keys": () =>
+        json(201, { ...apiKey({ id: 5, expires_at: "2027-12-01T03:00:00Z" }), key: newKey }),
+    });
+    renderSettings(member);
+
+    await user.click(within(keysPanel()).getByRole("button", { name: "Create key" }));
+    const form = await screen.findByRole("dialog", { name: "Create an API key" });
+    await user.type(within(form).getByLabelText("Name"), "x");
+    await user.click(within(form).getByRole("button", { name: "Create key" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Copy your new key now" });
+    expect(dialog).toHaveTextContent("01 Dec 2027 03:00 UTC");
+  });
+
+  it("refreshes the list after a key revoke and moves focus to the panel's title", async () => {
+    const user = userEvent.setup();
+    let gets = 0;
+    serve({
+      "GET /api/keys": () => {
+        gets += 1;
+        return json(200, gets === 1 ? apiKeys() : apiKeys({ keys: apiKeys().keys.slice(1) }));
+      },
+      "POST /api/keys/3/revoke": () => new Response(null, { status: 204 }),
+    });
+    renderSettings();
+
+    const row = await keyRow("ci-docs-sync");
+    await user.click(within(row).getByRole("button", { name: "Revoke key ci-docs-sync" }));
+    await user.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Revoke" }),
+    );
+
+    await waitFor(() => expect(within(keysPanel()).queryByText("ci-docs-sync")).toBeNull());
+    expect(gets).toBe(2);
+    expect(screen.getByRole("heading", { name: "API keys · everyone" })).toHaveFocus();
+  });
+
+  it("keeps a key's Revoke disabled until the list refetch after the revoke lands", async () => {
+    const user = userEvent.setup();
+    let gets = 0;
+    let land: (res: Response) => void = () => {};
+    const sent = serve({
+      "GET /api/keys": () => {
+        gets += 1;
+        if (gets === 1) {
+          return json(200, apiKeys());
+        }
+        return new Promise<Response>((resolve) => {
+          land = resolve;
+        });
+      },
+      "POST /api/keys/3/revoke": () => new Response(null, { status: 204 }),
+    });
+    renderSettings();
+
+    const row = await keyRow("ci-docs-sync");
+    const revoke = within(row).getByRole("button", { name: "Revoke key ci-docs-sync" });
+    await user.click(revoke);
+    await user.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Revoke" }),
+    );
+    expect(await within(keysPanel()).findByText("Revoked key ci-docs-sync.")).toBeInTheDocument();
+    await waitFor(() => expect(gets).toBe(2));
+    expect(revoke).toBeDisabled();
+
+    await act(async () => {
+      land(json(200, apiKeys({ keys: apiKeys().keys.slice(1) })));
+    });
+    await waitFor(() => expect(within(keysPanel()).queryByText("ci-docs-sync")).toBeNull());
+    expect(sent.filter((s) => s.method === "POST")).toHaveLength(1);
+  });
+
+  it("returns focus to the key's Revoke button on Cancel", async () => {
+    const user = userEvent.setup();
+    const sent = serve();
+    renderSettings();
+
+    const row = await keyRow("notebook-search");
+    const revoke = within(row).getByRole("button", { name: "Revoke key notebook-search" });
+    await user.click(revoke);
+    await user.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Cancel" }),
+    );
+
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(revoke).toHaveFocus();
+    expect(sent.filter((s) => s.method === "POST")).toHaveLength(0);
+  });
+
+  it("sends one POST for two key revoke confirms in the same tick", async () => {
+    const sent = serve({ "POST /api/keys/3/revoke": () => never() });
+    renderSettings();
+
+    const row = await keyRow("ci-docs-sync");
+    fireEvent.click(within(row).getByRole("button", { name: "Revoke key ci-docs-sync" }));
+    const confirm = within(await screen.findByRole("alertdialog")).getByRole("button", {
+      name: "Revoke",
+    });
+    // One act, so React does not re-render between the clicks: only the
+    // panel's own guard stops the second one.
+    act(() => {
+      fireEvent.click(confirm);
+      fireEvent.click(confirm);
+    });
+
+    await waitFor(() => expect(sent.filter((s) => s.method === "POST")).toHaveLength(1));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(sent.filter((s) => s.method === "POST")).toHaveLength(1);
+  });
+
+  it("shows a refused key revoke", async () => {
+    const user = userEvent.setup();
+    serve({ "POST /api/keys/3/revoke": () => errorBody(404, "not_found", "key not found") });
+    renderSettings();
+
+    const row = await keyRow("ci-docs-sync");
+    await user.click(within(row).getByRole("button", { name: "Revoke key ci-docs-sync" }));
+    await user.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Revoke" }),
+    );
+
+    expect(await within(keysPanel()).findByRole("alert")).toHaveTextContent(
+      "Could not revoke key ci-docs-sync: key not found",
+    );
+  });
+
+  it("shows a load error with Retry", async () => {
+    const user = userEvent.setup();
+    let gets = 0;
+    serve({
+      "GET /api/keys": () => {
+        gets += 1;
+        // The query retries a 5xx once by itself; both tries fail.
+        return gets <= 2 ? errorBody(500, "internal", "storage failed (test)") : json(200, apiKeys());
+      },
+    });
+    renderSettings(member);
+
+    // A 5xx is retried once, a second later, before the error shows.
+    const alert = await within(keysPanel()).findByRole("alert", {}, { timeout: 4000 });
+    expect(alert).toHaveTextContent("Could not load the keys");
+    expect(alert).toHaveTextContent("storage failed (test)");
+    await user.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await keyRow("ci-docs-sync")).toBeInTheDocument();
+  });
+
+  it("keeps the list and says it may be out of date when the refetch after a revoke fails", async () => {
+    const user = userEvent.setup();
+    let gets = 0;
+    serve({
+      "GET /api/keys": () => {
+        gets += 1;
+        // The refetch and its one retry both fail.
+        return gets === 1 ? json(200, apiKeys()) : errorBody(500, "internal", "storage failed (test)");
+      },
+      "POST /api/keys/3/revoke": () => new Response(null, { status: 204 }),
+    });
+    renderSettings();
+
+    const row = await keyRow("ci-docs-sync");
+    expect(
+      within(keysPanel()).queryByText("Could not refresh the list; it may be out of date."),
+    ).toBeNull();
+    await user.click(within(row).getByRole("button", { name: "Revoke key ci-docs-sync" }));
+    await user.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Revoke" }),
+    );
+
+    expect(
+      await within(keysPanel()).findByText(
+        "Could not refresh the list; it may be out of date.",
+        {},
+        { timeout: 4000 },
+      ),
+    ).toBeInTheDocument();
+    expect(gets).toBe(3);
+    expect(within(keysPanel()).getByText("ci-docs-sync")).toBeInTheDocument();
   });
 });

@@ -3,8 +3,9 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { DocumentJSON, DocumentsResponse, SearchHit, SearchResponse } from "../api/types";
+import type { DocumentJSON, DocumentsResponse, Me, SearchHit, SearchResponse } from "../api/types";
 import { meQueryKey, queryClient } from "../app/queryClient";
+import { UserProvider } from "../auth/UserContext";
 import { pollInterval, pollMs } from "../knowledge/api";
 import { json, mockFetch, never, noContent, testMe } from "../test/fetch";
 import { Knowledge } from "./Knowledge";
@@ -97,11 +98,11 @@ function file(name: string, size = 10): File {
 }
 
 /**
- * renderKnowledge renders the screen at path for the signed-in test person,
+ * renderKnowledge renders the screen at path for the signed-in person user,
  * in a memory router (the search card reads and sets ?q=).
  */
-function renderKnowledge(path = "/knowledge") {
-  queryClient.setQueryData(meQueryKey, testMe);
+function renderKnowledge(path = "/knowledge", user: Me = testMe) {
+  queryClient.setQueryData(meQueryKey, user);
   const router = createMemoryRouter([{ path: "/knowledge", element: <Knowledge /> }], {
     initialEntries: [path],
   });
@@ -109,7 +110,9 @@ function renderKnowledge(path = "/knowledge") {
     router,
     ...render(
       <QueryClientProvider client={queryClient}>
-        <RouterProvider router={router} />
+        <UserProvider value={{ user, signOut: async () => {} }}>
+          <RouterProvider router={router} />
+        </UserProvider>
       </QueryClientProvider>,
     ),
   };
@@ -127,8 +130,16 @@ function dropZone(): HTMLElement {
 
 /** The status line shared by uploads, replaces and deletes. */
 function status(): HTMLElement {
-  return screen.getByRole("status");
+  return within(screen.getByRole("region", { name: "Add documents" })).getByRole("status");
 }
+
+/** The "Use from Claude" panel. */
+function claudePanel(): HTMLElement {
+  return screen.getByRole("region", { name: "Use from Claude" });
+}
+
+/** command is the claude mcp add command for testMe's PUBLIC_URL. */
+const command = "claude mcp add --transport http ops-copilot https://ops.example.test/mcp";
 
 /** The row of the table that shows name. */
 function row(name: string): HTMLElement {
@@ -306,6 +317,87 @@ describe("Knowledge list", () => {
     );
     expect(container.querySelector("b")).toBeNull();
     expect(screen.getByRole("button", { name: "Replace <b>x</b>.md" })).toBeInTheDocument();
+  });
+});
+
+describe("Knowledge use from Claude", () => {
+  it("shows Online, the claude mcp add command, the two tools and a link to Settings", () => {
+    serve(never);
+    renderKnowledge();
+
+    const panel = claudePanel();
+    expect(within(panel).getByText("Online")).toHaveClass("pill", "p-success");
+    expect(within(panel).getByText(command, { selector: "pre" })).toHaveClass("code-block");
+    expect(panel).toHaveTextContent(
+      "They can search and read these documents with search_docs and get_doc, and nothing else.",
+    );
+    expect(within(panel).getByText("search_docs")).toHaveClass("mono");
+    expect(within(panel).getByText("get_doc")).toHaveClass("mono");
+    expect(
+      within(panel).getByRole("link", { name: "Manage your connections and API keys" }),
+    ).toHaveAttribute("href", "/settings");
+  });
+
+  it("builds the command from PUBLIC_URL and renders it as text", () => {
+    serve(never);
+    const { container } = renderKnowledge("/knowledge", {
+      ...testMe,
+      publicUrl: "https://<b>ops</b>.example.test:8443",
+    });
+
+    expect(
+      within(claudePanel()).getByText(
+        "claude mcp add --transport http ops-copilot https://<b>ops</b>.example.test:8443/mcp",
+      ),
+    ).toBeInTheDocument();
+    expect(container.querySelector("b")).toBeNull();
+  });
+
+  it("copies the command and says so", async () => {
+    const user = userEvent.setup();
+    serve(never);
+    renderKnowledge();
+
+    const panel = claudePanel();
+    expect(within(panel).getByRole("status")).toBeEmptyDOMElement();
+    await user.click(within(panel).getByRole("button", { name: "Copy command" }));
+
+    expect(await navigator.clipboard.readText()).toBe(command);
+    expect(within(panel).getByRole("status")).toHaveTextContent("Copied.");
+  });
+
+  it("empties and refills the status on every click, so a second copy is announced", async () => {
+    const user = userEvent.setup();
+    serve(never);
+    renderKnowledge();
+
+    const panel = claudePanel();
+    const copy = within(panel).getByRole("button", { name: "Copy command" });
+    await user.click(copy);
+    const first = within(panel).getByText("Copied.");
+
+    await user.click(copy);
+    const second = within(panel).getByText("Copied.");
+    expect(second).not.toBe(first);
+    expect(first).not.toBeInTheDocument();
+  });
+
+  it("selects the command when it cannot be copied", async () => {
+    const user = userEvent.setup();
+    serve(never);
+    renderKnowledge();
+    const writeText = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockRejectedValue(new Error("denied (test)"));
+
+    const panel = claudePanel();
+    await user.click(within(panel).getByRole("button", { name: "Copy command" }));
+
+    expect(writeText).toHaveBeenCalledWith(command);
+    expect(within(panel).getByRole("status")).toHaveTextContent(
+      "Could not copy. The command is selected: copy it with Ctrl+C or Cmd+C.",
+    );
+    expect(window.getSelection()?.toString()).toBe(command);
   });
 });
 

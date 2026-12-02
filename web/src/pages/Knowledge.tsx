@@ -2,6 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
 import { ApiError, errorText } from "../api/client";
 import type { DocumentJSON, DocumentState, DocumentsResponse } from "../api/types";
+import { useUser } from "../auth/UserContext";
 import {
   checkFile,
   deleteDocument,
@@ -16,6 +17,7 @@ import {
 import { DocumentsCard } from "../knowledge/DocumentsCard";
 import { SearchCard } from "../knowledge/SearchCard";
 import { UploadCard } from "../knowledge/UploadCard";
+import { UseFromClaude } from "../knowledge/UseFromClaude";
 
 /** Line is one message of the status line. */
 type Line = { id: number; text: string; error: boolean };
@@ -42,8 +44,9 @@ function cancelDrag(e: DragEvent) {
 }
 
 /**
- * Knowledge is the Knowledge screen (UC-02, UC-03): the upload card, the
- * "Try a search" card (its query in ?q=) and the documents table. Files
+ * Knowledge is the Knowledge screen (UC-02, UC-03, UC-09): the upload card
+ * beside the "Use from Claude" card (ADR 0014 decision 11), the "Try a
+ * search" card (its query in ?q=) and the documents table. Files
  * upload one after another; every result, and every replace or delete
  * result, goes to one status line. A new action clears the
  * line unless an upload queue is still running. The queue stops when the
@@ -51,6 +54,7 @@ function cancelDrag(e: DragEvent) {
  * document become indexed, the shown search runs again.
  */
 export function Knowledge() {
+  const { user } = useUser();
   const queryClient = useQueryClient();
   const documents = useDocuments();
   const [lines, setLines] = useState<Line[]>([]);
@@ -242,16 +246,19 @@ export function Knowledge() {
   const data = documents.data;
   return (
     <div className="oc-kn" onDragOver={cancelDrag} onDrop={cancelDrag}>
-      <UploadCard usage={data?.usage} onFiles={onFiles}>
-        <div className="small oc-kn-status" role="status" aria-atomic="false">
-          {current !== null && <p className="muted">{current}</p>}
-          {lines.map((line) => (
-            <p key={line.id} className={line.error ? "bad-fg" : undefined}>
-              {line.text}
-            </p>
-          ))}
-        </div>
-      </UploadCard>
+      <div className="cols-1-1">
+        <UploadCard usage={data?.usage} onFiles={onFiles}>
+          <div className="small oc-kn-status" role="status" aria-atomic="false">
+            {current !== null && <p className="muted">{current}</p>}
+            {lines.map((line) => (
+              <p key={line.id} className={line.error ? "bad-fg" : undefined}>
+                {line.text}
+              </p>
+            ))}
+          </div>
+        </UploadCard>
+        <UseFromClaude publicUrl={user.publicUrl} />
+      </div>
       <SearchCard />
       <DocumentsCard
         documents={data?.documents}

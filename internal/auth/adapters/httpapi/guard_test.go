@@ -280,6 +280,12 @@ func TestGuardEscapedSlashIsOneSegment(t *testing.T) {
 	}
 }
 
+// testPublicURL is the PUBLIC_URL the GET /api/me test configures.
+const testPublicURL = "https://ops.example.test"
+
+// TestMe checks GET /api/me: the person, their role and CSRF token, and
+// PUBLIC_URL for the Knowledge page's "Use from Claude" panel (ADR 0014
+// decision 11).
 func TestMe(t *testing.T) {
 	t.Parallel()
 
@@ -288,7 +294,7 @@ func TestMe(t *testing.T) {
 	}{{memberEmail, "member"}, {adminEmail, "admin"}} {
 		t.Run(tt.role, func(t *testing.T) {
 			t.Parallel()
-			e := newEnv(t)
+			e := newEnv(t, func(o *httpapi.Options) { o.PublicURL = testPublicURL })
 			id := e.session(tt.email)
 			resp := e.do(request(http.MethodGet, "/api/me", sessionC(id)))
 			if resp.StatusCode != http.StatusOK {
@@ -304,6 +310,7 @@ func TestMe(t *testing.T) {
 			}
 			want := map[string]string{
 				"email": tt.email, "name": memberName, "role": tt.role, "csrfToken": auth.CSRFToken(id),
+				"publicUrl": testPublicURL,
 			}
 			if len(got) != len(want) {
 				t.Errorf("body = %v, want %v", got, want)

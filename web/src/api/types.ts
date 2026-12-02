@@ -6,13 +6,15 @@
 /** Role is the role ADMIN_EMAILS gives a person, computed on every request. */
 export type Role = "admin" | "member";
 
-/** Me is the answer of GET /api/me: the signed-in person and the CSRF token. */
+/** Me is the answer of GET /api/me: the signed-in person, the CSRF token and PUBLIC_URL. */
 export type Me = {
   email: string;
   name: string;
   role: Role;
   /** csrfToken goes in the X-CSRF-Token header of every non-GET /api request (ADR 0007 §5). */
   csrfToken: string;
+  /** publicUrl is PUBLIC_URL, the external origin the claude mcp add command names (ADR 0014 decision 11). */
+  publicUrl: string;
 };
 
 /** SigninResult is the answer of GET /oauth/google/result (ADR 0007 §2). */
@@ -210,3 +212,66 @@ export type WebhooksResponse = {
  * in the Webhooks panel's state while the dialog shows it.
  */
 export type WebhookURLResponse = { url: string };
+
+// ---------- MCP connections and API keys (ADR 0014 decisions 8, 9, 11) ----------
+
+/**
+ * McpConnection is one live connection of GET /api/connections (ADR 0014
+ * decision 9): an app that connected to /mcp through the OAuth server.
+ */
+export type McpConnection = {
+  id: number;
+  /** app is the name the client registered, "" when it gave none; shown as text only. */
+  app: string;
+  /** redirect_host is the host[:port] of the app's redirect URI. */
+  redirect_host: string;
+  /** loopback says the redirect goes to this machine (a local app such as Claude Code). */
+  loopback: boolean;
+  /** email is the person who connected the app. */
+  email: string;
+  /** created_at, last_used_at and expires_at are RFC 3339 times in UTC; last_used_at is null when never used. */
+  created_at: string;
+  last_used_at: string | null;
+  expires_at: string;
+};
+
+/** ConnectionsResponse is the answer of GET /api/connections: own, or everyone's for an admin. */
+export type ConnectionsResponse = {
+  connections: McpConnection[];
+  /** display_tz is the IANA zone times are shown in (DISPLAY_TZ, ADR 0001 §2). */
+  display_tz: string;
+};
+
+/** ApiKey is one live key of GET /api/keys (ADR 0014 decision 8): never the key itself. */
+export type ApiKey = {
+  id: number;
+  name: string;
+  /** owner is the email of the person who created the key. */
+  owner: string;
+  /** prefix is "oc_" and the next 4 characters of the key (ADR 0004 §1). */
+  prefix: string;
+  /** scope is always "docs:read" (ADR 0002 §13). */
+  scope: string;
+  /** created_at, last_used_at and expires_at are RFC 3339 times in UTC; last_used_at is null when never used. */
+  created_at: string;
+  last_used_at: string | null;
+  expires_at: string;
+};
+
+/** ApiKeysResponse is the answer of GET /api/keys: own, or everyone's for an admin. */
+export type ApiKeysResponse = {
+  keys: ApiKey[];
+  /** display_tz is the IANA zone times are shown in (DISPLAY_TZ, ADR 0001 §2). */
+  display_tz: string;
+};
+
+/** CreateKeyBody is the body of POST /api/keys; expires_in_days is 1–365. */
+export type CreateKeyBody = { name: string; expires_in_days: number };
+
+/**
+ * CreatedApiKey is the answer of POST /api/keys: the new key's list fields
+ * and the full key, returned this once. It is kept only in the API keys
+ * panel's state while the dialog shows it, never in a query or mutation
+ * cache (ADR 0014 decision 11).
+ */
+export type CreatedApiKey = ApiKey & { key: string };

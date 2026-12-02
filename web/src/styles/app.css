@@ -94,6 +94,11 @@ body { margin: 0; }
 .oc-kn-docs-title:focus { outline: none; }
 .oc-kn-refresh { margin: 0; padding: 10px 20px 0; }
 .oc-kn-upload { display: flex; flex-direction: column; gap: 12px; }
+.oc-kn-mcp { display: flex; flex-direction: column; gap: 10px; }
+/* One line that wraps, so what is shown is what Copy copies. */
+.oc-kn-cmd { white-space: pre-wrap; overflow-wrap: anywhere; }
+.oc-kn-copied p { margin: 0; }
+.oc-kn-mcp-link { align-self: flex-start; }
 .oc-kn-note { margin: 0; }
 .oc-drop-over { border-color: var(--brand-blue, #295CA9); background: rgba(229, 236, 246, 0.85); }
 .oc-kn-status { display: flex; flex-direction: column; gap: 4px; }
@@ -125,7 +130,7 @@ body { margin: 0; }
 /* An empty role="status" region stays in the accessibility tree, so what is
    later put in it is announced; it is taken out of the layout (and a flex
    gap) the way .sr is, never removed from that tree. */
-.oc-pj-status:empty, .oc-st-status:empty, .oc-st-copied:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+.oc-pj-status:empty, .oc-st-status:empty, .oc-st-copied:empty, .oc-kn-copied:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
 /* ---------- Projects (design/ui/Projects.dc.html) ---------- */
 .oc-pj-list { list-style: none; margin: 0; padding: 0; }
@@ -146,6 +151,15 @@ body { margin: 0; }
 .field > .oc-pj-err { color: var(--danger-fg, #B91C1C); font-weight: 500; overflow-wrap: anywhere; }
 
 /* ---------- Settings (design/ui/Settings.dc.html) ---------- */
+.oc-st { display: flex; flex-direction: column; gap: var(--space-5, 20px); }
+/* Focused by script after a revoke, since the row is gone; it is not a control. */
+.oc-st-title:focus { outline: none; }
+/* App names and key names come from people and clients: long ones wrap. */
+.oc-st-app, .oc-st-person, .oc-st-key-name { overflow-wrap: anywhere; }
+.oc-st-app { min-width: 160px; }
+.oc-st-key { flex-wrap: wrap; }
+.oc-st-key-name { min-width: 0; flex-basis: 160px; }
+.oc-st-dialog-title { overflow-wrap: anywhere; }
 .oc-st-list { list-style: none; margin: 0; padding: 0; }
 .oc-st-hint { display: block; overflow-wrap: anywhere; }
 .oc-st-skel { display: flex; flex-direction: column; gap: 10px; }
