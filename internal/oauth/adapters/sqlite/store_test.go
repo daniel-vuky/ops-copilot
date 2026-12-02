@@ -1124,7 +1124,10 @@ func TestWritesOutsideWriteFail(t *testing.T) {
 			_, err := st.CreateConnection(ctx, newConnection(newCode("b", f.client, testNow)))
 			return err
 		},
-		"RevokeConnection":   func() error { return st.RevokeConnection(ctx, f.conn, testNow) },
+		"RevokeConnection": func() error { return st.RevokeConnection(ctx, f.conn, testNow) },
+		"SetConnectionLastUsed": func() error {
+			return st.SetConnectionLastUsed(ctx, f.conn, testNow, testNow.Add(-time.Minute))
+		},
 		"InsertToken":        func() error { return st.InsertToken(ctx, newToken("b", f.conn, oauth.KindAccess)) },
 		"RotateRefresh":      func() error { _, err := st.RotateRefresh(ctx, f.code.Hash, testNow); return err },
 		"DeleteAccessTokens": func() error { return st.DeleteAccessTokens(ctx, f.conn) },
@@ -1166,6 +1169,9 @@ func TestZeroTimesRefused(t *testing.T) {
 			return err
 		},
 		"RevokeConnection": func(ctx context.Context) error { return st.RevokeConnection(ctx, f.conn, zero) },
+		"SetConnectionLastUsed": func(ctx context.Context) error {
+			return st.SetConnectionLastUsed(ctx, f.conn, zero, zero)
+		},
 		"RotateRefresh": func(ctx context.Context) error {
 			_, err := st.RotateRefresh(ctx, f.code.Hash, zero)
 			return err
@@ -1248,6 +1254,152 @@ func TestNULRefused(t *testing.T) {
 	for table, want := range map[string]int{"oauth_clients": 1, "oauth_codes": 0, "oauth_connections": 0} {
 		if n := count(t, db, table); n != want {
 			t.Errorf("%s = %d, want %d", table, n, want)
+		}
+	}
+}
+
+// connectionOf creates a client named name with redirect, a code of email
+// created at, and the connection made from it, expiring at expires, and
+// returns the connection's id.
+func connectionOf(t *testing.T, db *platformsqlite.DB, st *Store, name, redirect, email string,
+	at, expires time.Time) int64 {
+	t.Helper()
+	c := publicClient(name, at)
+	c.RedirectURIs = []string{redirect}
+	client := insertClient(t, db, st, c)
+	code := newCode(name, client, at)
+	code.RedirectURI = redirect
+	code.Email = email
+	insertCode(t, db, st, code)
+	conn := newConnection(code)
+	conn.ExpiresAt = expires
+	return createConnection(t, db, st, conn)
+}
+
+// TestListConnections: only live connections are listed (not revoked, not
+// expired at now), the newest first, for one person or for everyone, with
+// the client's name and the redirect URI's host and loopback flag (ADR
+// 0014 decision 9).
+func TestListConnections(t *testing.T) {
+	t.Parallel()
+	db, st := openStore(t)
+	const (
+		ana = "ana@example.test"
+		bo  = "bo@example.test"
+	)
+	month := 30 * 24 * time.Hour
+	anaLoop := connectionOf(t, db, st, "Claude Code", "http://127.0.0.1:33418/callback", ana,
+		testNow.Add(-2*time.Hour), testNow.Add(month))
+	boWeb := connectionOf(t, db, st, "claude.ai", "https://claude.example.test/api/callback", bo,
+		testNow.Add(-time.Hour), testNow.Add(month))
+	revoked := connectionOf(t, db, st, "revoked", "https://r.example.test/cb", ana,
+		testNow.Add(-3*time.Hour), testNow.Add(month))
+	mustWrite(t, db, func(ctx context.Context) error { return st.RevokeConnection(ctx, revoked, testNow) })
+	connectionOf(t, db, st, "expired now", "https://e.example.test/cb", ana,
+		testNow.Add(-month), testNow)
+	connectionOf(t, db, st, "expired", "https://f.example.test/cb", bo,
+		testNow.Add(-month-time.Hour), testNow.Add(-time.Hour))
+	used := testNow.Add(-time.Minute)
+	mustWrite(t, db, func(ctx context.Context) error {
+		return st.SetConnectionLastUsed(ctx, boWeb, used, used.Add(-time.Minute))
+	})
+
+	wantAna := oauth.ConnectionView{
+		ID: anaLoop, App: "Claude Code", RedirectHost: "127.0.0.1:33418", Loopback: true, Email: ana,
+		CreatedAt: testNow.Add(-2 * time.Hour), ExpiresAt: testNow.Add(month),
+	}
+	wantBo := oauth.ConnectionView{
+		ID: boWeb, App: "claude.ai", RedirectHost: "claude.example.test", Email: bo,
+		CreatedAt: testNow.Add(-time.Hour), ExpiresAt: testNow.Add(month), LastUsedAt: &used,
+	}
+	tests := []struct {
+		name  string
+		email string
+		want  []oauth.ConnectionView
+	}{
+		{"own", ana, []oauth.ConnectionView{wantAna}},
+		{"other person", bo, []oauth.ConnectionView{wantBo}},
+		{"everyone, newest first", "", []oauth.ConnectionView{wantBo, wantAna}},
+		{"nobody", "cy@example.test", nil},
+	}
+	for _, tt := range tests {
+		got, err := st.ListConnections(t.Context(), tt.email, testNow)
+		if err != nil {
+			t.Fatalf("%s: ListConnections: %v", tt.name, err)
+		}
+		if len(got) != len(tt.want) {
+			t.Fatalf("%s: ListConnections = %+v, want %+v", tt.name, got, tt.want)
+		}
+		for i := range got {
+			assertView(t, got[i], tt.want[i])
+		}
+	}
+}
+
+func assertView(t *testing.T, got, want oauth.ConnectionView) {
+	t.Helper()
+	if got.ID != want.ID || got.App != want.App || got.RedirectHost != want.RedirectHost ||
+		got.Loopback != want.Loopback || got.Email != want.Email {
+		t.Errorf("view = %+v, want %+v", got, want)
+	}
+	assertTime(t, "CreatedAt", got.CreatedAt, want.CreatedAt)
+	assertTime(t, "ExpiresAt", got.ExpiresAt, want.ExpiresAt)
+	assertTimePtr(t, "LastUsedAt", got.LastUsedAt, want.LastUsedAt)
+}
+
+// TestSetConnectionLastUsed: the stamp is written only when the stored one
+// is unset or not after notAfter, which keeps the once-a-minute bound of
+// store.LastUsed across restarts, and never on a revoked connection (ADR
+// 0014 decision 5).
+func TestSetConnectionLastUsed(t *testing.T) {
+	t.Parallel()
+	db, st := openStore(t)
+	a, b := newFixture(t, db, st, "a"), newFixture(t, db, st, "b")
+	set := func(id int64, at time.Time) {
+		t.Helper()
+		mustWrite(t, db, func(ctx context.Context) error {
+			return st.SetConnectionLastUsed(ctx, id, at, at.Add(-time.Minute))
+		})
+	}
+	lastUsed := func(id int64) *time.Time {
+		t.Helper()
+		c, ok, err := st.ConnectionByID(t.Context(), id)
+		if err != nil || !ok {
+			t.Fatalf("ConnectionByID(%d) = %v, %v", id, ok, err)
+		}
+		return c.LastUsedAt
+	}
+
+	set(a.conn, testNow)
+	assertTimePtr(t, "first stamp", lastUsed(a.conn), ptr(testNow))
+	set(a.conn, testNow.Add(59*time.Second))
+	assertTimePtr(t, "stamp within the minute", lastUsed(a.conn), ptr(testNow))
+	set(a.conn, testNow.Add(time.Minute))
+	assertTimePtr(t, "stamp a minute later", lastUsed(a.conn), ptr(testNow.Add(time.Minute)))
+	assertTimePtr(t, "other connection", lastUsed(b.conn), nil)
+
+	mustWrite(t, db, func(ctx context.Context) error { return st.RevokeConnection(ctx, b.conn, testNow) })
+	set(b.conn, testNow.Add(time.Hour))
+	assertTimePtr(t, "revoked connection", lastUsed(b.conn), nil)
+
+	set(999, testNow) // an unknown id changes nothing and is not an error
+}
+
+// TestListConnectionsTiebreak: connections made at the same time are
+// listed by id, the higher first.
+func TestListConnectionsTiebreak(t *testing.T) {
+	t.Parallel()
+	db, st := openStore(t)
+	month := 30 * 24 * time.Hour
+	first := connectionOf(t, db, st, "first", "https://a.example.test/cb", "ana@example.test", testNow, testNow.Add(month))
+	second := connectionOf(t, db, st, "second", "https://b.example.test/cb", "ana@example.test", testNow, testNow.Add(month))
+	for _, email := range []string{"ana@example.test", ""} {
+		got, err := st.ListConnections(t.Context(), email, testNow)
+		if err != nil {
+			t.Fatalf("ListConnections(%q): %v", email, err)
+		}
+		if len(got) != 2 || got[0].ID != second || got[1].ID != first {
+			t.Errorf("ListConnections(%q) ids = %+v, want %d then %d", email, got, second, first)
 		}
 	}
 }

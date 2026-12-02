@@ -7,11 +7,12 @@ import (
 
 // Repository keeps the clients, codes, connections and tokens of ADR 0011
 // §3. InsertClient, InsertCode, UseCode, CreateConnection,
-// RevokeConnection, InsertToken, RotateRefresh, DeleteAccessTokens,
-// MarkCompleted, DeleteStaleClients and DeleteExpiredCodes must run inside
-// a store.Transactor Write, with that Write's ctx (ADR 0005 §2). The reads
-// run inside a Write too when given its ctx, and then see its uncommitted
-// rows. A read that finds nothing returns false and no error.
+// RevokeConnection, SetConnectionLastUsed, InsertToken, RotateRefresh,
+// DeleteAccessTokens, MarkCompleted, DeleteStaleClients and
+// DeleteExpiredCodes must run inside a store.Transactor Write, with that
+// Write's ctx (ADR 0005 §2). The reads run inside a Write too when given
+// its ctx, and then see its uncommitted rows. A read that finds nothing
+// returns false and no error.
 type Repository interface {
 	// InsertClient stores c as a new client, inside the cap of ADR 0011 §9
 	// (500 in production): when maxIncomplete or more clients without
@@ -52,6 +53,19 @@ type Repository interface {
 	// time, and deletes every token of the connection. The caller drops its
 	// grace entries. An unknown id changes nothing and is not an error.
 	RevokeConnection(ctx context.Context, id int64, at time.Time) error
+	// ListConnections returns the live connections at now (not revoked,
+	// ExpiresAt after now) of the person email, or of everyone when email
+	// is "", newest first (CreatedAt, then id, descending), as Settings
+	// lists them (ADR 0014 decision 9). App is the client's name, and
+	// RedirectHost and Loopback are RedirectDisplay of the connection's
+	// redirect URI.
+	ListConnections(ctx context.Context, email string, now time.Time) ([]ConnectionView, error)
+	// SetConnectionLastUsed sets the LastUsedAt of connection id to at,
+	// only if the connection is not revoked and its LastUsedAt is unset or
+	// not after notAfter: the guard of store.LastUsed that keeps the
+	// once-a-minute bound across restarts (ADR 0014 decision 5). An unknown
+	// id changes nothing and is not an error.
+	SetConnectionLastUsed(ctx context.Context, id int64, at, notAfter time.Time) error
 
 	// InsertToken stores t. It refuses zero times.
 	InsertToken(ctx context.Context, t Token) error
