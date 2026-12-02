@@ -4,7 +4,7 @@ Date: 2026-11-30
 
 ## Status
 
-Accepted
+Amended by [0014](0014-set-conventions-for-the-public-mcp-endpoint-and-api-keys.md)
 
 Amends [0008](0008-set-conventions-for-documents.md) §4, §5, §7 and §8. Clarifies [0001](0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) §9. Applies [0006](0006-set-conventions-for-the-job-scheduler.md) §3 and §4.
 
