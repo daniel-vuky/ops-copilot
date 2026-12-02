@@ -1,8 +1,10 @@
 package sqlite
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -323,12 +325,13 @@ func cursorString(c *knowledge.TextCursor) string {
 	return fmt.Sprintf("%+v", *c)
 }
 
-// checkRead compares parts and next with want and wantNext.
+// checkRead compares parts and next with want and wantNext. A part's
+// Headings are nil when it holds none.
 func checkRead(t *testing.T, what string, parts []knowledge.TextPart, next *knowledge.TextCursor,
 	want []knowledge.TextPart, wantNext *knowledge.TextCursor,
 ) {
 	t.Helper()
-	if !slices.Equal(parts, want) || cursorString(next) != cursorString(wantNext) {
+	if !reflect.DeepEqual(parts, want) || cursorString(next) != cursorString(wantNext) {
 		t.Errorf("%s = %+v, next %s; want %+v, next %s", what, parts, cursorString(next), want, cursorString(wantNext))
 	}
 }
@@ -525,5 +528,103 @@ func TestReadTextCutAtPageStart(t *testing.T) {
 				t.Errorf("reads gave %q, want %q", got.String(), tt.first+tt.second)
 			}
 		})
+	}
+}
+
+// TestReadTextHeadings checks that each part carries the headings that
+// start inside it and the title of the section open at its start (ADR 0014
+// decision 6, amending ADR 0010 §7).
+func TestReadTextHeadings(t *testing.T) {
+	t.Parallel()
+	one := knowledge.Heading{Offset: 0, Level: 1, Title: "One"}
+	two := knowledge.Heading{Offset: 1000, Level: 2, Title: "Two"}
+	three := knowledge.Heading{Offset: 5000, Level: 2, Title: "Three"}
+	text := []byte(strings.Repeat("x", 6000))
+	copy(text[0:], "# One\n")
+	copy(text[1000:], "## Two\n")
+	copy(text[5000:], "## Three\n")
+	// Page 2 has a heading at its length, which lies in no part (ADR 0010
+	// §1); page 3 has one at offset 0; page 4 has none.
+	four := knowledge.Heading{Offset: 2, Level: 1, Title: "Four"}
+	end := knowledge.Heading{Offset: 4, Level: 1, Title: "End"}
+	five := knowledge.Heading{Offset: 0, Level: 1, Title: "Five"}
+	r := pagesDoc(t,
+		knowledge.Page{Number: 1, Text: string(text), Headings: []knowledge.Heading{one, two, three}},
+		knowledge.Page{Number: 2, Title: "P2", Text: "abcd", Headings: []knowledge.Heading{four, end}},
+		knowledge.Page{Number: 3, Text: "efg", Headings: []knowledge.Heading{five}},
+		knowledge.Page{Number: 4, Text: "hij"},
+	)
+	// Page 3's part starts at its heading at 0, which is in its headings
+	// and its open section; page 4's part has neither.
+	page3 := knowledge.TextPart{Page: 3, Offset: 0, Text: "efg", Headings: []knowledge.Heading{five}, OpenSection: "Five"}
+	page4 := knowledge.TextPart{Page: 4, Offset: 0, Text: "hij"}
+	cases := []struct {
+		name     string
+		from     knowledge.TextCursor
+		maxBytes int
+		want     []knowledge.TextPart
+		wantNext *knowledge.TextCursor
+	}{
+		{"start", knowledge.TextCursor{Page: 1}, 3000, []knowledge.TextPart{{
+			Page: 1, Offset: 0, Text: string(text[:3000]),
+			Headings: []knowledge.Heading{one, two}, OpenSection: "One",
+		}}, &knowledge.TextCursor{Page: 1, Offset: 3000}},
+		{"inside a section", knowledge.TextCursor{Page: 1, Offset: 2000}, 4000, []knowledge.TextPart{{
+			Page: 1, Offset: 2000, Text: string(text[2000:]),
+			Headings: []knowledge.Heading{three}, OpenSection: "Two",
+		}}, &knowledge.TextCursor{Page: 2}},
+		{"at a heading", knowledge.TextCursor{Page: 1, Offset: 1000}, 100, []knowledge.TextPart{{
+			Page: 1, Offset: 1000, Text: string(text[1000:1100]),
+			Headings: []knowledge.Heading{two}, OpenSection: "Two",
+		}}, &knowledge.TextCursor{Page: 1, Offset: 1100}},
+		{"heading at the last byte", knowledge.TextCursor{Page: 1}, 1001, []knowledge.TextPart{{
+			Page: 1, Offset: 0, Text: string(text[:1001]),
+			Headings: []knowledge.Heading{one, two}, OpenSection: "One",
+		}}, &knowledge.TextCursor{Page: 1, Offset: 1001}},
+		{"ends before a heading", knowledge.TextCursor{Page: 1, Offset: 1}, 999, []knowledge.TextPart{{
+			Page: 1, Offset: 1, Text: string(text[1:1000]), OpenSection: "One",
+		}}, &knowledge.TextCursor{Page: 1, Offset: 1000}},
+		{"across pages", knowledge.TextCursor{Page: 1, Offset: 5999}, 1024, []knowledge.TextPart{
+			{Page: 1, Offset: 5999, Text: string(text[5999:]), OpenSection: "Three"},
+			{Page: 2, Title: "P2", Offset: 0, Text: "abcd", Headings: []knowledge.Heading{four}},
+			page3, page4,
+		}, nil},
+		{"starts at a page end", knowledge.TextCursor{Page: 1, Offset: 6000}, 1024, []knowledge.TextPart{
+			{Page: 2, Title: "P2", Offset: 0, Text: "abcd", Headings: []knowledge.Heading{four}},
+			page3, page4,
+		}, nil},
+		{"after the last heading but the one at the end", knowledge.TextCursor{Page: 2, Offset: 3}, 1024,
+			[]knowledge.TextPart{
+				{Page: 2, Title: "P2", Offset: 3, Text: "d", OpenSection: "Four"},
+				page3, page4,
+			}, nil},
+	}
+	for _, tt := range cases {
+		parts, next := readText(t, r, hashOf(1), tt.from, tt.maxBytes)
+		checkRead(t, tt.name, parts, next, tt.want, tt.wantNext)
+	}
+}
+
+// TestReadTextBadHeadings checks that stored headings that do not decode
+// fail the read rather than return a part without them.
+func TestReadTextBadHeadings(t *testing.T) {
+	t.Parallel()
+	db, r := openDocs(t)
+	searchDoc(t, db, r, hashOf(1), "a.md", knowledge.TypeMarkdown,
+		[]knowledge.Page{{Number: 1, Text: "abc"}}, nil, knowledge.StateExtracted)
+	err := write(t, db, func(ctx context.Context) error {
+		q, err := db.WriteTx(ctx)
+		if err != nil {
+			return err
+		}
+		_, err = q.ExecContext(ctx, `UPDATE document_pages SET headings = '{"offset":0}' WHERE hash = ?`, hashOf(1))
+		return err
+	})
+	if err != nil {
+		t.Fatalf("set headings: %v", err)
+	}
+	parts, next, err := r.ReadText(t.Context(), hashOf(1), knowledge.TextCursor{}, 1024)
+	if err == nil || errors.Is(err, knowledge.ErrBadRequest) || parts != nil || next != nil {
+		t.Errorf("ReadText = %v, %s, %v; want an error that is not ErrBadRequest", parts, cursorString(next), err)
 	}
 }
