@@ -24,11 +24,16 @@ var allowedThirdParty = map[string]bool{
 	"golang.org/x/text/unicode/norm": true,
 }
 
+// mcpSDK is the module path of the MCP SDK, which only adapters and cmd
+// tests may import (ADR 0014 decision 1).
+const mcpSDK = "github.com/modelcontextprotocol/go-sdk"
+
 // Reasons reported in a violation.
 const (
 	reasonAdapter      = "domain package imports an adapter package"
 	reasonThirdParty   = "domain package imports a third-party package"
 	reasonWebNotStdlib = "web package imports a non-standard-library package"
+	reasonMCPSDK       = "the MCP SDK is imported outside an adapter or a cmd test"
 )
 
 // violation is one import that breaks the rule.
@@ -51,8 +56,12 @@ var skipPaths = map[string]bool{
 }
 
 // checkImports walks the internal, cmd and web trees of fsys and returns
-// every import of a domain package that breaks the rule, in walk (lexical)
-// order. module is the module path from go.mod.
+// every import that breaks the rules, in walk (lexical) order. module is
+// the module path from go.mod. Test files are never checked. Under internal
+// and cmd, files in an adapters directory may import anything; every other
+// file there may not import the MCP SDK (ADR 0014 decision 1). Domain
+// packages under internal are held to importViolation too; cmd, which
+// wires adapters, is not. Files under web are held to webImportViolation.
 func checkImports(fsys fs.FS, module string) ([]violation, error) {
 	var out []violation
 	fset := token.NewFileSet()
@@ -81,7 +90,7 @@ func checkImports(fsys fs.FS, module string) ([]violation, error) {
 				return fmt.Errorf("parse %s: %w", p, err)
 			}
 			web := root == "web"
-			if root == "cmd" || (!web && hasSegment(path.Dir(p), "adapters")) {
+			if !web && hasSegment(path.Dir(p), "adapters") {
 				return nil
 			}
 
@@ -90,9 +99,14 @@ func checkImports(fsys fs.FS, module string) ([]violation, error) {
 				if err != nil {
 					return fmt.Errorf("%s: import %s: %w", p, spec.Path.Value, err)
 				}
-				reason := importViolation(imp, module)
-				if web {
+				var reason string
+				switch {
+				case web:
 					reason = webImportViolation(imp, module)
+				case imp == mcpSDK || strings.HasPrefix(imp, mcpSDK+"/"):
+					reason = reasonMCPSDK
+				case root != "cmd":
+					reason = importViolation(imp, module)
 				}
 				if reason != "" {
 					out = append(out, violation{File: p, Import: imp, Reason: reason})
@@ -162,7 +176,8 @@ func hasSegment(p, seg string) bool {
 }
 
 // TestRepositoryFollowsImportRule checks the real repository: no domain
-// package imports an adapter or a third-party package.
+// package imports an adapter or a third-party package, and no file outside
+// an adapter or a cmd test imports the MCP SDK.
 func TestRepositoryFollowsImportRule(t *testing.T) {
 	t.Parallel()
 
@@ -204,6 +219,12 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		"cmd/app/main.go": goFile("main",
 			module+"/internal/billing/adapters/sql",
 		),
+		// The MCP SDK only in adapters and cmd tests (ADR 0014 decision 1).
+		"cmd/app/mcp.go":                    goFile("main", "github.com/modelcontextprotocol/go-sdk/mcp"),
+		"cmd/app/mcp_test.go":               goFile("main", "github.com/modelcontextprotocol/go-sdk/mcp"),
+		"cmd/app/lookalike.go":              goFile("main", "github.com/modelcontextprotocol/go-sdk-extra"),
+		"internal/docs/tools.go":            goFile("docs", "github.com/modelcontextprotocol/go-sdk"),
+		"internal/docs/adapters/sdk/sdk.go": goFile("sdk", "github.com/modelcontextprotocol/go-sdk/mcp"),
 		"internal/billing/ok.go": goFile("billing",
 			"fmt",
 			module+"/internal/platform/clock",
@@ -246,6 +267,8 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		{"adapters segment at end", "internal/billing/domain.go", module + "/internal/billing/adapters", reasonAdapter},
 		{"vendor sdk", "internal/billing/domain.go", "github.com/vendor/sdk", reasonThirdParty},
 		{"x/text outside norm", "internal/billing/title.go", "golang.org/x/text/cases", reasonThirdParty},
+		{"MCP SDK in a domain package", "internal/docs/tools.go", "github.com/modelcontextprotocol/go-sdk", reasonMCPSDK},
+		{"MCP SDK in a cmd file", "cmd/app/mcp.go", "github.com/modelcontextprotocol/go-sdk/mcp", reasonMCPSDK},
 		{"web adapter not exempt", "web/adapters/x/x.go", "github.com/vendor/sdk", reasonWebNotStdlib},
 		{"web module package", "web/embed.go", module + "/internal/platform/clock", reasonWebNotStdlib},
 		{"web vendor sdk", "web/embed.go", "github.com/vendor/sdk", reasonWebNotStdlib},

@@ -12,6 +12,11 @@
 # Both images run as 65532:65532, so a host can switch image without
 # re-owning /data. Base images are pinned by OCI index digest; bump the
 # digest and the tag comment together.
+#
+# MCPGODEBUG must be unset or valid wherever either image runs (ADR 0014
+# decision 1): the MCP SDK reads it at package init, before the binary
+# validates its configuration, and panics on a malformed value. Neither image
+# sets it; the extract child gets only GOMEMLIMIT.
 
 # Required: the toolchain image tag (make print-image). No default, so a build
 # outside make fails instead of using some other toolchain.

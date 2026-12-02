@@ -33,7 +33,7 @@ func testSPAFS() fstest.MapFS {
 
 // newSPARouter returns a router whose UI is SPAHandler over testSPAFS.
 func newSPARouter() *Router {
-	return NewRouter(nil, nil, SPAHandler(testSPAFS()), nil)
+	return NewRouter(nil, nil, SPAHandler(testSPAFS()), nil, nil)
 }
 
 func TestSPADeepLinksServeIndex(t *testing.T) {
@@ -230,7 +230,7 @@ func TestSPAMissingIndexIs500(t *testing.T) {
 func TestSPANilFSServesPlaceholder(t *testing.T) {
 	t.Parallel()
 
-	r := NewRouter(nil, nil, SPAHandler(nil), nil)
+	r := NewRouter(nil, nil, SPAHandler(nil), nil, nil)
 	rec := serve(r, http.MethodGet, "/investigations/1", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)

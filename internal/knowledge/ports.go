@@ -103,7 +103,9 @@ type Repository interface {
 	// so a read sees one snapshot. The zero cursor starts at the first
 	// stored page; an offset equal to its page's length continues with the
 	// next stored page. It returns the parts, each labelled with its page,
-	// title and offset, and the start of the next read, or nil at the end.
+	// title and offset and carrying the headings that start inside it and
+	// the section open at its start (ADR 0014 decision 6), and the start of
+	// the next read, or nil at the end.
 	// A hash with no pages gives an empty slice and nil. A cursor whose
 	// page has no stored row, or whose offset is negative, past the end of
 	// its page or inside a character, any other cursor with a page below

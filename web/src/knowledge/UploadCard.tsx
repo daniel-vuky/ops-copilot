@@ -15,8 +15,8 @@ export type UploadCardProps = {
 
 /**
  * UploadCard is the "Add documents" card (design/ui/Knowledge.dc.html): the
- * usage, and a drop zone around a visually hidden file input. It spans the
- * full width, since "Use from Claude" is not built yet.
+ * usage, and a drop zone around a visually hidden file input. It sits
+ * beside the "Use from Claude" card.
  */
 export function UploadCard({ usage, onFiles, children }: UploadCardProps) {
   const [over, setOver] = useState(false);

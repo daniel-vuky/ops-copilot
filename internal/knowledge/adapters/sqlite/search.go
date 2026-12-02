@@ -1,9 +1,11 @@
 package sqlite
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -98,14 +100,23 @@ func snippetSegments(s string) []knowledge.Segment {
 }
 
 // readTextQuery loads the stored pages of hash from a page number on, in
-// order, as one statement, so a read sees one snapshot (ADR 0010 §7).
-const readTextQuery = "SELECT page, title, text FROM document_pages WHERE hash = ? AND page >= ? ORDER BY page"
+// order, with their headings, as one statement, so a read sees one
+// snapshot (ADR 0010 §7, ADR 0014 decision 6).
+const readTextQuery = "SELECT page, title, text, headings FROM document_pages WHERE hash = ? AND page >= ? ORDER BY page"
 
 // ReadText implements knowledge.Repository (ADR 0010 §7). One statement
 // reads the pages in order from the start page on, and the loop stops
 // stepping it once the budget is spent. When the budget ends exactly at
 // the end of a page, the next row is stepped to learn its number, so that
 // row is loaded too.
+//
+// Each part carries its headings and the section open at its start (ADR
+// 0014 decision 6, amending ADR 0010 §7), so the headings of every page a
+// part comes from are decoded on each read. ADR 0014's consequences accept
+// that cost: get_doc reads are bounded by the 4 tool calls in flight (ADR
+// 0014 decision 3), and the UI's reads are outside that limit, as before.
+// A heading whose offset equals its page's length (ADR 0010 §1) lies in no
+// part.
 func (r *Documents) ReadText(ctx context.Context, hash string, from knowledge.TextCursor, maxBytes int,
 ) ([]knowledge.TextPart, *knowledge.TextCursor, error) {
 	if maxBytes < utf8.UTFMax {
@@ -133,11 +144,12 @@ func (r *Documents) ReadText(ctx context.Context, hash string, from knowledge.Te
 	first := true
 	for rows.Next() {
 		var (
-			number int
-			title  sql.NullString
-			text   string
+			number   int
+			title    sql.NullString
+			text     string
+			headings sql.NullString
 		)
-		if err := rows.Scan(&number, &title, &text); err != nil {
+		if err := rows.Scan(&number, &title, &text, &headings); err != nil {
 			return nil, nil, fmt.Errorf("documents store: read text: %w", err)
 		}
 		if budget == 0 {
@@ -155,7 +167,15 @@ func (r *Documents) ReadText(ctx context.Context, hash string, from knowledge.Te
 		rest := text[offset:]
 		n := cutAt(rest, budget)
 		if n > 0 {
-			parts = append(parts, knowledge.TextPart{Page: number, Title: title.String, Offset: offset, Text: rest[:n]})
+			hs, err := decodeHeadings(headings)
+			if err != nil {
+				return nil, nil, fmt.Errorf("documents store: read text: page %d: %w", number, err)
+			}
+			in, open := partHeadings(hs, offset, offset+n)
+			parts = append(parts, knowledge.TextPart{
+				Page: number, Title: title.String, Offset: offset, Text: rest[:n],
+				Headings: in, OpenSection: open,
+			})
 			budget -= n
 		}
 		if n < len(rest) {
@@ -171,6 +191,32 @@ func (r *Documents) ReadText(ctx context.Context, hash string, from knowledge.Te
 			from.Page, knowledge.ErrBadRequest)
 	}
 	return parts, nil, nil
+}
+
+// partHeadings returns the headings of hs, a page's headings in the order
+// of their offsets (ADR 0010 §1), whose offset lies in [start, end), or nil
+// when there are none, and the title of the last heading at or before
+// start, or "" (ADR 0014 decision 6). A heading at start is in both. The
+// headings returned are a copy, so a part does not keep all of a page's
+// headings alive.
+func partHeadings(hs []knowledge.Heading, start, end int) ([]knowledge.Heading, string) {
+	lo, _ := slices.BinarySearchFunc(hs, start, compareOffset)     // the first heading at or past start
+	hi, _ := slices.BinarySearchFunc(hs, end, compareOffset)       // the first heading at or past end
+	past, _ := slices.BinarySearchFunc(hs, start+1, compareOffset) // the first heading past start
+	open := ""
+	if past > 0 {
+		open = hs[past-1].Title
+	}
+	if lo >= hi {
+		return nil, open
+	}
+	return slices.Clone(hs[lo:hi]), open
+}
+
+// compareOffset orders a heading against a byte offset for a binary
+// search that finds the first heading at or past that offset.
+func compareOffset(h knowledge.Heading, offset int) int {
+	return cmp.Compare(h.Offset, offset)
 }
 
 // checkStart refuses a start whose page, the first row read (number), is

@@ -213,6 +213,70 @@ func (s *Store) RevokeConnection(ctx context.Context, id int64, at time.Time) er
 	return nil
 }
 
+// ListConnections implements oauth.Repository. For one person it reads
+// through oauth_connections_email (ADR 0011 §3). The redirect URI is read
+// only to derive RedirectHost and Loopback; it is not returned.
+func (s *Store) ListConnections(ctx context.Context, email string, now time.Time) ([]oauth.ConnectionView, error) {
+	if now.IsZero() {
+		return nil, errors.New("oauth store: list connections: now must be set")
+	}
+	query := `SELECT c.id, cl.name, c.redirect_uri, c.email, c.created_at, c.expires_at, c.last_used_at
+		FROM oauth_connections c JOIN oauth_clients cl ON cl.id = c.client_row_id
+		WHERE c.revoked_at IS NULL AND c.expires_at > ?`
+	args := []any{now}
+	if email != "" {
+		query += " AND c.email = ?"
+		args = append(args, email)
+	}
+	query += " ORDER BY c.created_at DESC, c.id DESC"
+	rows, err := s.db.Querier(ctx).QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("oauth store: list connections: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var views []oauth.ConnectionView
+	for rows.Next() {
+		var (
+			v                oauth.ConnectionView
+			redirect         string
+			created, expires int64
+			lastUsed         sql.NullInt64
+		)
+		if err := rows.Scan(&v.ID, &v.App, &redirect, &v.Email, &created, &expires, &lastUsed); err != nil {
+			return nil, fmt.Errorf("oauth store: list connections: %w", err)
+		}
+		v.RedirectHost, v.Loopback = oauth.RedirectDisplay(redirect)
+		v.CreatedAt = fromMilli(created)
+		v.ExpiresAt = fromMilli(expires)
+		v.LastUsedAt = fromNullMilli(lastUsed)
+		views = append(views, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("oauth store: list connections: %w", err)
+	}
+	return views, nil
+}
+
+// SetConnectionLastUsed implements oauth.Repository with the guarded
+// UPDATE of store.LastUsed, which keeps the once-a-minute bound across
+// restarts (ADR 0014 decision 5, as ADR 0012 §7 stamps webhook tokens).
+func (s *Store) SetConnectionLastUsed(ctx context.Context, id int64, at, notAfter time.Time) error {
+	if at.IsZero() || notAfter.IsZero() {
+		return errors.New("oauth store: set connection last used: at and notAfter must be set")
+	}
+	q, err := s.db.WriteTx(ctx)
+	if err != nil {
+		return fmt.Errorf("oauth store: set connection last used: %w", err)
+	}
+	_, err = q.ExecContext(ctx, `UPDATE oauth_connections SET last_used_at = ?
+		WHERE id = ? AND revoked_at IS NULL AND (last_used_at IS NULL OR last_used_at <= ?)`,
+		at, id, notAfter)
+	if err != nil {
+		return fmt.Errorf("oauth store: set connection last used: %w", err)
+	}
+	return nil
+}
+
 // InsertToken implements oauth.Repository. The schema refuses a hash that
 // is not 32 bytes or is already used, an unknown connection, an unknown
 // kind, a rotated access token and an ExpiresAt not after CreatedAt.

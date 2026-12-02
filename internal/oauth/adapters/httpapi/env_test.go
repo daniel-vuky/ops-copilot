@@ -181,8 +181,15 @@ type env struct {
 	logs     *syncBuffer
 }
 
-// newEnv builds an env; opts change the Options Register is given.
+// newEnv builds an env whose allowlist admits memberEmail only; opts
+// change the Options Register is given.
 func newEnv(t *testing.T, opts ...func(*oauthhttp.Options)) *env {
+	t.Helper()
+	return newEnvAllowing(t, auth.NewAllowlist([]string{memberEmail}, nil, nil), opts...)
+}
+
+// newEnvAllowing builds an env whose services check allow.
+func newEnvAllowing(t *testing.T, allow auth.Allowlist, opts ...func(*oauthhttp.Options)) *env {
 	t.Helper()
 	db, err := platformsqlite.Open(t.Context(), platformsqlite.Options{
 		Dir:        t.TempDir(),
@@ -211,7 +218,6 @@ func newEnv(t *testing.T, opts ...func(*oauthhttp.Options)) *env {
 		logs:     &syncBuffer{},
 	}
 	logger := slog.New(slog.NewJSONHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	allow := auth.NewAllowlist([]string{memberEmail}, nil, nil)
 	e.svc = oauth.NewService(oauth.ServiceDeps{
 		Repo: e.store, Tx: db, Clock: e.clock, Allowlist: allow, PublicURL: testPublicURL, Logger: logger,
 	})
@@ -227,7 +233,7 @@ func newEnv(t *testing.T, opts ...func(*oauthhttp.Options)) *env {
 	for _, f := range opts {
 		f(&o)
 	}
-	e.router = httpserver.NewRouter(logger, nil, nil, signIn.API())
+	e.router = httpserver.NewRouter(logger, nil, nil, signIn.API(), nil)
 	signIn.RegisterOAuth(e.router)
 	oauthhttp.Register(e.router, e.svc, e.authSvc, signIn, o)
 	return e

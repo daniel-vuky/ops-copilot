@@ -175,7 +175,7 @@ func startOAuthBodyServer(t *testing.T, l BodyLimits) (*bodyServer, <-chan formR
 			w.WriteHeader(http.StatusBadRequest)
 		}
 	})
-	router := NewRouter(logging.New(io.Discard, slog.LevelDebug), nil, nil, nil)
+	router := NewRouter(logging.New(io.Discard, slog.LevelDebug), nil, nil, nil, nil)
 	router.Handle("POST /oauth/test", l.Wrap(stub))
 	bs.srv = httptest.NewUnstartedServer(router)
 	bs.srv.Config.ErrorLog = log.New(io.Discard, "", 0)

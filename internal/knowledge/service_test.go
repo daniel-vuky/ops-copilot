@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -1489,7 +1490,7 @@ func TestServiceText(t *testing.T) {
 		t.Fatalf("Text: %v", err)
 	}
 	want := []knowledge.TextPart{{Page: 1, Offset: 0, Text: "one"}, {Page: 2, Offset: 0, Text: "two"}}
-	if !slices.Equal(parts, want) || next != nil {
+	if !reflect.DeepEqual(parts, want) || next != nil {
 		t.Errorf("Text = %+v, %v; want %+v, nil", parts, next, want)
 	}
 
@@ -1499,7 +1500,7 @@ func TestServiceText(t *testing.T) {
 		t.Fatalf("Text with a budget: %v", err)
 	}
 	want = []knowledge.TextPart{{Page: 1, Offset: 1, Text: "ne"}, {Page: 2, Offset: 0, Text: "tw"}}
-	if !slices.Equal(parts, want) || next == nil || *next != (knowledge.TextCursor{Page: 2, Offset: 2}) {
+	if !reflect.DeepEqual(parts, want) || next == nil || *next != (knowledge.TextCursor{Page: 2, Offset: 2}) {
 		t.Errorf("Text = %+v, %v; want %+v, {2 2}", parts, next, want)
 	}
 

@@ -40,26 +40,33 @@ type Options struct {
 	// a 16 KiB limit and no drain.
 	BodyBase    time.Duration
 	BodyMinRate int64
+	// DisplayTZ is DISPLAY_TZ, returned beside the items of GET
+	// /api/connections so Settings shows their times in that zone (ADR
+	// 0001 §2, ADR 0014 decision 9).
+	DisplayTZ string
 }
 
 // Register mounts the OAuth server's routes on r (ADR 0011 §2): the three
 // metadata documents under /.well-known/, POST /oauth/register, POST
 // /oauth/token and POST /oauth/revoke, and the browser routes GET
 // /oauth/authorize, GET /oauth/consent/signin, GET and POST /oauth/consent,
-// POST /oauth/signout and GET /oauth/assets/consent.css. svc is the
-// server's domain; sessions and signIn are web sign-in (ADR 0007), whose
-// session the consent pages read and whose sign-in the detour starts (ADR
-// 0011 §6). A nil svc mounts nothing. Call it before the server starts.
+// POST /oauth/signout and GET /oauth/assets/consent.css. It also mounts the
+// connections API of ADR 0014 decision 9 behind the /api guard of signIn
+// (registerConnectionRoutes). svc is the server's domain; sessions and
+// signIn are web sign-in (ADR 0007), whose session the consent pages read
+// and whose sign-in the detour starts (ADR 0011 §6). A nil svc mounts
+// nothing. Call it before the server starts.
 //
 // Register panics when sessions or signIn is nil, or when opts.PublicURL
 // is not the issuer of svc (opts.PublicURL + "/mcp" must be
 // svc.Resource()), so the metadata never names another origin than the
 // iss the domain sends (ADR 0011 §18).
 //
-// Every route sets Cache-Control: no-store and answers a method it does
-// not serve, HEAD included, with a JSON 405 and an Allow header. The POST
-// routes run behind httpserver.OAuthBodyLimits(opts.BodyBase,
-// opts.BodyMinRate).
+// Every /oauth/* and /.well-known/* route sets Cache-Control: no-store and
+// answers a method it does not serve, HEAD included, with a JSON 405 and
+// an Allow header. Their POST routes run behind
+// httpserver.OAuthBodyLimits(opts.BodyBase, opts.BodyMinRate). The /api
+// routes follow the guard and the /api body policy (ADR 0007 §6, ADR 0009).
 func Register(r *httpserver.Router, svc *oauth.Service, sessions *auth.Service, signIn *authhttp.Handlers, opts Options) {
 	if svc == nil {
 		return
@@ -85,6 +92,7 @@ func Register(r *httpserver.Router, svc *oauth.Service, sessions *auth.Service, 
 	limits := httpserver.OAuthBodyLimits(opts.BodyBase, opts.BodyMinRate)
 	registerBrowserRoutes(r, newBrowser(svc, sessions, signIn, opts), limits)
 	registerJSONRoutes(r, newJSONAPI(svc, opts), limits)
+	registerConnectionRoutes(signIn, svc, opts.DisplayTZ)
 }
 
 // registerBrowserRoutes mounts the routes a browser visits: the

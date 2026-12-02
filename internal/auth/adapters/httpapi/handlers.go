@@ -52,6 +52,10 @@ type Options struct {
 	Logger *slog.Logger
 	// Clock drives the callback limiter; nil means clock.System.
 	Clock clock.Clock
+	// PublicURL is PUBLIC_URL, the external origin. GET /api/me returns it
+	// so the Knowledge page can show the claude mcp add command (ADR 0014
+	// decision 11).
+	PublicURL string
 }
 
 // Handlers serves web sign-in and the guarded /api routes over an
@@ -60,6 +64,7 @@ type Handlers struct {
 	svc           *auth.Service
 	logger        *slog.Logger
 	trustedHeader string
+	publicURL     string
 	limiter       *httpserver.RateLimiter
 	// mux is the inner /api mux, reached only through the guard.
 	mux *http.ServeMux
@@ -78,6 +83,7 @@ func New(svc *auth.Service, opts Options) *Handlers {
 		svc:           svc,
 		logger:        opts.Logger,
 		trustedHeader: opts.TrustedIPHeader,
+		publicURL:     opts.PublicURL,
 		limiter:       httpserver.NewRateLimiter(callbackLimit, callbackWindow, maxTrackedAddrs, opts.Clock),
 		mux:           http.NewServeMux(),
 	}

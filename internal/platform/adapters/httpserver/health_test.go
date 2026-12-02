@@ -30,7 +30,7 @@ func TestHealthzFollowsReadiness(t *testing.T) {
 	t.Parallel()
 
 	var rd Readiness
-	r := NewRouter(logging.New(io.Discard, slog.LevelDebug), &rd, nil, nil)
+	r := NewRouter(logging.New(io.Discard, slog.LevelDebug), &rd, nil, nil, nil)
 
 	// No Authorization header or cookie is sent: /healthz needs no auth.
 	rec := serve(r, http.MethodGet, "/healthz", nil)
@@ -51,7 +51,7 @@ func TestHealthzFollowsReadiness(t *testing.T) {
 func TestNewRouterNilReadinessIsNotReady(t *testing.T) {
 	t.Parallel()
 
-	r := NewRouter(nil, nil, nil, nil)
+	r := NewRouter(nil, nil, nil, nil, nil)
 	if rec := serve(r, http.MethodGet, "/healthz", nil); rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("GET /healthz with nil Readiness = %d, want 503", rec.Code)
 	}

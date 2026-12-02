@@ -329,7 +329,7 @@ func TestBrowserRoutesHeaders(t *testing.T) {
 // A nil Service mounts nothing: the /oauth/ fallback answers.
 func TestRegisterNilService(t *testing.T) {
 	t.Parallel()
-	router := httpserver.NewRouter(nil, nil, nil, nil)
+	router := httpserver.NewRouter(nil, nil, nil, nil, nil)
 	oauthhttp.Register(router, nil, nil, nil, oauthhttp.Options{})
 	e := &env{t: t, router: router}
 	for _, path := range []string{authorizePath, consentPath, signInPath, cssPath,

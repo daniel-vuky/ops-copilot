@@ -52,6 +52,7 @@ export const testMe: Me = {
   name: "Ada Lovelace",
   role: "admin",
   csrfToken: "csrf-test-token",
+  publicUrl: "https://ops.example.test",
 };
 
 /** never is a response that never arrives (a request still in flight). */

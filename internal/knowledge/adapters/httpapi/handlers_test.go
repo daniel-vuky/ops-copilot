@@ -223,7 +223,7 @@ func newEnv(t *testing.T, maxFile, maxTotal int64) *env {
 		db:       db,
 		repo:     repo,
 		sessions: sessions,
-		router:   httpserver.NewRouter(logger, nil, nil, signIn.API()),
+		router:   httpserver.NewRouter(logger, nil, nil, signIn.API(), nil),
 		logs:     logs,
 		maxFile:  maxFile,
 		svc:      svc,
@@ -912,7 +912,7 @@ const stalledMessage = "the upload took too long or stopped arriving; try again"
 // limits as the binary wires it (ADR 0009 §1), and returns its address.
 func (e *env) listen(limits httpserver.BodyLimits) string {
 	e.t.Helper()
-	srv := httptest.NewServer(httpserver.NewRouter(e.logger, nil, nil, limits.Wrap(e.api)))
+	srv := httptest.NewServer(httpserver.NewRouter(e.logger, nil, nil, limits.Wrap(e.api), nil))
 	e.t.Cleanup(srv.Close)
 	return srv.Listener.Addr().String()
 }

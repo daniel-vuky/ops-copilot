@@ -169,7 +169,9 @@ type TextCursor struct {
 	Offset int
 }
 
-// TextPart is a run of one page's text returned by a read (ADR 0010 §7).
+// TextPart is a run of one page's text returned by a read (ADR 0010 §7),
+// with the headings around it (ADR 0014 decision 6, amending ADR 0010 §7).
+// The UI ignores the headings.
 type TextPart struct {
 	// Page and Title are the page's number and title ("" when it has
 	// none).
@@ -178,6 +180,17 @@ type TextPart struct {
 	// Offset is the byte offset of Text in the page's text.
 	Offset int
 	Text   string
+	// Headings are the page's headings whose offset lies in
+	// [Offset, Offset+len(Text)), in order, with their offsets in the page
+	// as Heading holds them; nil when there are none. A heading at Offset
+	// is included. A heading whose offset equals the page's length (ADR
+	// 0010 §1) lies in no part.
+	Headings []Heading
+	// OpenSection is the title of the last heading of the page at or
+	// before Offset, the section open at the part's start, or "" when
+	// there is none. A heading at Offset is both in Headings and the open
+	// section.
+	OpenSection string
 }
 
 // Usage is the library's size against its limits, in bytes.

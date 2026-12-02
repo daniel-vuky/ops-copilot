@@ -1,6 +1,12 @@
 // Package config loads and validates the process configuration from
 // environment variables (ADR 0001 §2). It reports every bad variable at once
 // and never echoes a raw value in an error.
+//
+// One variable is outside Load: MCPGODEBUG, read by the MCP SDK that serves
+// /mcp. It must be unset or valid in every environment (ADR 0014 decision
+// 1), because the SDK reads it at package init, before run starts, and
+// panics on a malformed value; Load cannot check it. The extract child is
+// safe by its fixed environment (only GOMEMLIMIT, see childproc.go).
 package config
 
 import (

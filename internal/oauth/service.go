@@ -41,6 +41,9 @@ type Service struct {
 	allowlist auth.Allowlist
 	publicURL string
 	log       *slog.Logger
+	// lastUsed throttles the last-used stamps of connections to one a
+	// minute each (ADR 0014 decision 5).
+	lastUsed *store.LastUsed
 
 	// requests are the pending authorization requests (ADR 0011 §4). The
 	// zero value is ready, so NewService does not build it.
@@ -65,6 +68,7 @@ func NewService(d ServiceDeps) *Service {
 		allowlist: d.Allowlist,
 		publicURL: d.PublicURL,
 		log:       d.Logger,
+		lastUsed:  store.NewLastUsed(d.Clock, touchEvery),
 	}
 }
 

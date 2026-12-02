@@ -63,7 +63,7 @@ describe("styles", () => {
     // A live region with display: none leaves the accessibility tree, so the
     // first message put in it may not be announced.
     const css = readFileSync(appCSS, "utf8");
-    for (const cls of ["oc-pj-status", "oc-st-status", "oc-st-copied"]) {
+    for (const cls of ["oc-pj-status", "oc-st-status", "oc-st-copied", "oc-kn-copied"]) {
       const rules = css.match(new RegExp(`[^}]*\\.${cls}[^{]*\\{[^}]*\\}`, "g")) ?? [];
       expect(rules.length).toBeGreaterThan(0);
       for (const rule of rules) {

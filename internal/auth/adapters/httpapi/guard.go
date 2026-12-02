@@ -119,15 +119,19 @@ func safeMethod(method string) bool {
 	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
 }
 
-// meBody is the JSON of GET /api/me.
+// meBody is the JSON of GET /api/me. PublicURL is PUBLIC_URL, from which
+// the Knowledge page builds the claude mcp add command (ADR 0014 decision
+// 11).
 type meBody struct {
 	Email     string `json:"email"`
 	Name      string `json:"name"`
 	Role      string `json:"role"`
 	CSRFToken string `json:"csrfToken"`
+	PublicURL string `json:"publicUrl"`
 }
 
-// me answers GET /api/me with the signed-in person and their CSRF token.
+// me answers GET /api/me with the signed-in person, their CSRF token and
+// PUBLIC_URL.
 func (h *Handlers) me(w http.ResponseWriter, r *http.Request) {
 	p, ok := auth.PrincipalFrom(r.Context())
 	if !ok {
@@ -139,6 +143,7 @@ func (h *Handlers) me(w http.ResponseWriter, r *http.Request) {
 		Name:      p.Name,
 		Role:      p.Role.String(),
 		CSRFToken: auth.CSRFToken(SessionValue(r)),
+		PublicURL: h.publicURL,
 	})
 }
 

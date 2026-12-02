@@ -532,8 +532,9 @@ func (s *Service) Document(ctx context.Context, id int64) (Document, error) {
 
 // Text reads the text of document id in parts, from the start from, at
 // most min(maxBytes, MaxTextPart) bytes (ADR 0010 §7). The zero cursor
-// starts at the first stored page. It returns the parts and the start of
-// the next read, or nil at the end.
+// starts at the first stored page. It returns the parts, with their
+// headings and open section (ADR 0014 decision 6), and the start of the
+// next read, or nil at the end.
 //
 // Only a live document in StateExtracted or StateIndexed holds text: for
 // any other, deleted ones included, Text returns an empty slice and nil

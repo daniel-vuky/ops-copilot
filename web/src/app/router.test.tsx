@@ -132,7 +132,12 @@ describe("routes", () => {
     expect(await screen.findByText("New Relic")).toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 2, name: "Webhooks" })).toBeInTheDocument();
     expect(screen.queryByText("This screen is not built yet.")).toBeNull();
-    expect(calls.map((c) => c.url).sort()).toEqual(["/api/projects/1", "/api/webhooks"]);
+    expect(calls.map((c) => c.url).sort()).toEqual([
+      "/api/connections",
+      "/api/keys",
+      "/api/projects/1",
+      "/api/webhooks",
+    ]);
   });
 
   it("/knowledge/documents/:documentId renders the document page in the shell", () => {
