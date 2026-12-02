@@ -31,7 +31,7 @@ func newTestRouter(t *testing.T, ready bool, ui http.Handler) (*Router, *bytes.B
 	var buf bytes.Buffer
 	rd := &Readiness{}
 	rd.SetReady(ready)
-	return NewRouter(logging.New(&buf, slog.LevelDebug), rd, ui, nil), &buf
+	return NewRouter(logging.New(&buf, slog.LevelDebug), rd, ui, nil, nil), &buf
 }
 
 // serve sends one request through h and returns the recorded response.
@@ -250,7 +250,7 @@ func TestAPINoStore(t *testing.T) {
 	r, _ := newTestRouter(t, true, nil)
 	mounted := NewRouter(nil, nil, nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "api")
-	}))
+	}), nil)
 
 	tests := []struct {
 		name, target string
@@ -297,7 +297,7 @@ func TestAPIHandlerMounted(t *testing.T) {
 		w.Header().Set("X-Seen-Path", r.URL.Path)
 		_, _ = io.WriteString(w, "api")
 	})
-	r := NewRouter(nil, nil, nil, api)
+	r := NewRouter(nil, nil, nil, api, nil)
 
 	tests := []struct {
 		method, target string
@@ -353,11 +353,147 @@ func TestAPIHandlerMounted(t *testing.T) {
 	}
 }
 
+func TestRouterMCPHandler(t *testing.T) {
+	t.Parallel()
+
+	// The stub reports the path it saw, so the test can check the router
+	// passes the exact path through.
+	mcp := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Seen-Path", r.URL.Path)
+		_, _ = io.WriteString(w, "mcp")
+	})
+	mounted := NewRouter(logging.New(io.Discard, slog.LevelDebug), nil, nil, nil, mcp)
+	unmounted := NewRouter(logging.New(io.Discard, slog.LevelDebug), nil, nil, nil, nil)
+
+	// A non-nil handler serves the exact path /mcp for every method
+	// (ADR 0014 decision 2), OPTIONS included, so the handler alone decides
+	// that /mcp sends no CORS header.
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete, http.MethodOptions} {
+		t.Run("mounted "+method+" /mcp", func(t *testing.T) {
+			t.Parallel()
+
+			rec := serve(mounted, method, "/mcp", nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+			if got := body(t, rec); got != "mcp" {
+				t.Errorf("body = %q, want %q", got, "mcp")
+			}
+			if got := rec.Header().Get("X-Seen-Path"); got != "/mcp" {
+				t.Errorf("path seen by mcp = %q, want /mcp", got)
+			}
+		})
+	}
+
+	// Paths under /mcp/ never reach the handler: they answer exactly as they
+	// do without one.
+	for _, tt := range []struct{ method, target string }{
+		{http.MethodGet, "/mcp/x"},
+		{http.MethodPost, "/mcp/x"},
+		{http.MethodGet, "/mcp/"},
+	} {
+		t.Run("mounted "+tt.method+" "+tt.target, func(t *testing.T) {
+			t.Parallel()
+
+			rec := serve(mounted, tt.method, tt.target, nil)
+			want := serve(unmounted, tt.method, tt.target, nil)
+			got, wantBody := body(t, rec), body(t, want)
+			if got == "mcp" || rec.Header().Get("X-Seen-Path") != "" {
+				t.Fatalf("%s %s reached the mcp handler", tt.method, tt.target)
+			}
+			if rec.Code != want.Code || got != wantBody {
+				t.Errorf("%s %s = %d %q, want %d %q (as without a handler)", tt.method, tt.target, rec.Code, got, want.Code, wantBody)
+			}
+		})
+	}
+
+	// With nil, /mcp keeps the JSON 404 for every method.
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+		t.Run("nil "+method+" /mcp", func(t *testing.T) {
+			t.Parallel()
+
+			rec := serve(unmounted, method, "/mcp", nil)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("status = %d, want 404", rec.Code)
+			}
+			if got := rec.Header().Get("Content-Type"); got != jsonType {
+				t.Errorf("Content-Type = %q, want %q", got, jsonType)
+			}
+			if got := body(t, rec); got != notFoundBody {
+				t.Errorf("body = %q, want %q", got, notFoundBody)
+			}
+		})
+	}
+
+	// A panic in the mounted handler answers the JSON 500, as on /api.
+	t.Run("mounted panic is JSON", func(t *testing.T) {
+		t.Parallel()
+
+		boom := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("boom") })
+		r := NewRouter(logging.New(io.Discard, slog.LevelDebug), nil, nil, nil, boom)
+		rec := serve(r, http.MethodPost, "/mcp", nil)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+		if got := rec.Header().Get("Content-Type"); got != jsonType {
+			t.Errorf("Content-Type = %q, want %q", got, jsonType)
+		}
+		if got := body(t, rec); got != internalBody {
+			t.Errorf("body = %q, want %q", got, internalBody)
+		}
+	})
+}
+
+func TestHandleRefusesMCPPatterns(t *testing.T) {
+	t.Parallel()
+
+	// Every pattern whose cleaned path is /mcp is refused, whatever the
+	// method or host, so nothing serves /mcp outside the handler given to
+	// NewRouter (ADR 0014 decision 2).
+	for _, pattern := range []string{
+		"/mcp",
+		"/mcp/",
+		"GET /mcp",
+		"POST /mcp",
+		"OPTIONS /mcp",
+		"DELETE\t/mcp",
+		"example.com/mcp",
+		"POST example.com/mcp",
+		"/%6dcp",
+		"/x/../mcp",
+		"//mcp",
+	} {
+		t.Run(pattern, func(t *testing.T) {
+			t.Parallel()
+
+			r, _ := newTestRouter(t, true, nil)
+			v := handlePanic(r, pattern)
+			msg, ok := v.(string)
+			if !ok || !strings.Contains(msg, "ADR 0014 decision 2") {
+				t.Errorf("Handle(%q) panicked with %v, want a message naming ADR 0014 decision 2", pattern, v)
+			}
+		})
+	}
+
+	// Paths under /mcp/ and look-alikes still register: they belong to the UI
+	// or to no route, never to the mcp handler.
+	for _, pattern := range []string{"/mcp/x", "GET /mcp/{id}", "/mcpx", "/MCP", "POST /oauth/mcp"} {
+		t.Run("allowed "+pattern, func(t *testing.T) {
+			t.Parallel()
+
+			r, _ := newTestRouter(t, true, nil)
+			if v := handlePanic(r, pattern); v != nil {
+				t.Errorf("Handle(%q) panicked: %v", pattern, v)
+			}
+		})
+	}
+}
+
 func TestAPIPanicIsJSON(t *testing.T) {
 	t.Parallel()
 
 	api := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("boom") })
-	r := NewRouter(logging.New(io.Discard, slog.LevelDebug), nil, nil, api)
+	r := NewRouter(logging.New(io.Discard, slog.LevelDebug), nil, nil, api, nil)
 
 	rec := serve(r, http.MethodGet, "/api/x", nil)
 	if rec.Code != http.StatusInternalServerError || body(t, rec) != internalBody {

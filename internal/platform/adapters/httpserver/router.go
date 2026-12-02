@@ -17,6 +17,7 @@ import (
 const (
 	healthzPattern = "GET /healthz"
 	apiPattern     = "/api/"
+	mcpPattern     = "/mcp"
 	uiPattern      = "/"
 )
 
@@ -42,7 +43,7 @@ func isHookRoute(pattern string) bool {
 // machinePrefixes are the fallback patterns of the machine-facing routes. Any
 // path they match and no more specific handler serves gets a JSON 404.
 // "/mcp" is exact, so "/mcp/x" belongs to the UI.
-var machinePrefixes = []string{apiPattern, "/mcp", "/oauth/", "/.well-known/", hooksPrefix}
+var machinePrefixes = []string{apiPattern, mcpPattern, "/oauth/", "/.well-known/", hooksPrefix}
 
 // hooksPrefix is the fallback pattern of the webhook routes. Every path under
 // it that no hook route serves gets WriteHookNotFound (ADR 0012 §7, §9).
@@ -62,8 +63,11 @@ type Router struct {
 // placeholder page); api serves every path under /api/ (nil means the JSON 404
 // of the other machine-facing routes). The caller wraps api in the single
 // /api guard (ADR 0007 §6); the router adds only the common middleware.
+// mcp serves the exact path /mcp for every method, in place of its JSON 404
+// (ADR 0014 decision 2); nil keeps the 404. It never serves a path under
+// /mcp/. The caller wraps mcp in the /mcp middleware.
 // The UI handler only answers GET and HEAD.
-func NewRouter(logger *slog.Logger, ready *Readiness, ui, api http.Handler) *Router {
+func NewRouter(logger *slog.Logger, ready *Readiness, ui, api, mcp http.Handler) *Router {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -80,6 +84,8 @@ func NewRouter(logger *slog.Logger, ready *Readiness, ui, api http.Handler) *Rou
 		switch {
 		case p == apiPattern && api != nil:
 			mux.Handle(p, api)
+		case p == mcpPattern && mcp != nil:
+			mux.Handle(p, mcp)
 		case p == hooksPrefix:
 			mux.Handle(p, http.HandlerFunc(hookNotFound))
 		default:
@@ -104,11 +110,17 @@ func NewRouter(logger *slog.Logger, ready *Readiness, ui, api http.Handler) *Rou
 // (ADR 0007 §6), so Handle panics for a pattern whose path, after the
 // optional method and host, is /api or under /api/ (escapes decoded, the path
 // cleaned), and for one whose first path segment is a wildcard, which could
-// match "api". Like http.ServeMux.Handle, it also panics when pattern
+// match "api". It also panics for a pattern whose path, cleaned the same
+// way, is /mcp, whatever its method or host: only the mcp handler passed to
+// NewRouter serves /mcp, behind its credential middleware (ADR 0014
+// decision 2). Like http.ServeMux.Handle, it also panics when pattern
 // conflicts with one already registered; call it before the server starts.
 func (r *Router) Handle(pattern string, h http.Handler) {
 	if mayMatchAPI(pattern) {
 		panic(fmt.Sprintf("httpserver: pattern %q could serve /api outside its guard (ADR 0007 §6); mount /api routes through the api handler", pattern))
+	}
+	if p, ok := cleanPatternPath(pattern); ok && p == mcpPattern {
+		panic(fmt.Sprintf("httpserver: pattern %q would serve /mcp outside its handler (ADR 0014 decision 2); pass the /mcp handler to NewRouter", pattern))
 	}
 	r.mux.Handle(pattern, h)
 }
@@ -123,24 +135,34 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 // /api or under /api/, or its first segment is a wildcard other than {$}.
 // A pattern with no path is left to http.ServeMux, which rejects it.
 func mayMatchAPI(pattern string) bool {
+	p, ok := cleanPatternPath(pattern)
+	if !ok {
+		return false
+	}
+	if isAPIPath(p) {
+		return true
+	}
+	first, _, _ := strings.Cut(strings.TrimPrefix(p, "/"), "/")
+	return strings.HasPrefix(first, "{") && first != "{$}"
+}
+
+// cleanPatternPath returns the path of the http.ServeMux pattern
+// "[METHOD ][HOST]/PATH", unescaped and cleaned, and false when the pattern
+// has no path.
+func cleanPatternPath(pattern string) (string, bool) {
 	rest := pattern
 	if i := strings.IndexAny(rest, " \t"); i >= 0 {
 		rest = strings.TrimLeft(rest[i:], " \t")
 	}
 	i := strings.IndexByte(rest, '/')
 	if i < 0 {
-		return false
+		return "", false
 	}
 	p := rest[i:]
 	if u, err := url.PathUnescape(p); err == nil {
 		p = u
 	}
-	p = path.Clean(p)
-	if isAPIPath(p) {
-		return true
-	}
-	first, _, _ := strings.Cut(strings.TrimPrefix(p, "/"), "/")
-	return strings.HasPrefix(first, "{") && first != "{$}"
+	return path.Clean(p), true
 }
 
 // isAPIPath reports whether the cleaned path p is /api or under /api/.

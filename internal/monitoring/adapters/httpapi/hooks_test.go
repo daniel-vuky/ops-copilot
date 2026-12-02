@@ -177,7 +177,7 @@ func newEnv(t *testing.T, withNewRelic bool) *env {
 		e.newRelic = rotate(monitoring.SourceNewRelic, "")
 	}
 
-	e.router = httpserver.NewRouter(slog.New(slog.DiscardHandler), nil, nil, nil)
+	e.router = httpserver.NewRouter(slog.New(slog.DiscardHandler), nil, nil, nil, nil)
 	httpapi.RegisterHooks(e.router, svc)
 	return e
 }
@@ -459,7 +459,7 @@ func TestRegisterHooksPanicsWithoutService(t *testing.T) {
 			t.Error("RegisterHooks(nil service) did not panic")
 		}
 	}()
-	httpapi.RegisterHooks(httpserver.NewRouter(slog.New(slog.DiscardHandler), nil, nil, nil), nil)
+	httpapi.RegisterHooks(httpserver.NewRouter(slog.New(slog.DiscardHandler), nil, nil, nil, nil), nil)
 }
 
 // Compile-time checks that the fakes implement the ports.
