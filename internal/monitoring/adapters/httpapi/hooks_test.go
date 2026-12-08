@@ -830,7 +830,58 @@ func TestHookRetryable(t *testing.T) {
 				status, h.Get("Retry-After"), h.Get("Cache-Control"))
 		}
 		wantRefusal(t, e.logs.String(), monitoring.SourceAzure, "stalled", "")
+		// Touch runs on the stalled path too.
+		select {
+		case id := <-e.repo.marked:
+			if id != e.ids[e.azure] {
+				t.Errorf("MarkUsed(%d), want the azure token's row %d", id, e.ids[e.azure])
+			}
+		case <-time.After(waitLong):
+			t.Error("the stalled request was not stamped")
+		}
 	})
+}
+
+func TestHookUnreadableBody(t *testing.T) {
+	t.Parallel()
+
+	e := newEnvWith(t, envOptions{})
+	// A chunk size that is not hex breaks the chunked encoding.
+	a := sendRaw(t, e.srv.Listener.Addr().String(), "POST "+e.target(monitoring.SourceAzure)+
+		" HTTP/1.1\r\nHost: ops.example.test\r\nContent-Type: application/json\r\n"+
+		"Transfer-Encoding: chunked\r\n\r\nzz\r\n")
+	wantAnswer(t, "a broken chunked body", a, http.StatusBadRequest)
+	wantRefusal(t, e.logs.String(), monitoring.SourceAzure, "unreadable", "")
+	if invs, evs := e.inv.stored(); len(invs) != 0 || evs != 0 {
+		t.Errorf("stored %d investigations and %d events, want none", len(invs), evs)
+	}
+}
+
+// sendRaw writes req as given on a raw connection to addr and returns the
+// answer.
+func sendRaw(t *testing.T, addr, req string) answer {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(time.Now().Add(waitLong)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	if _, err := io.WriteString(conn, req); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response body: %v", err)
+	}
+	return answer{resp: resp, body: b}
 }
 
 func TestHookIngestDeadline(t *testing.T) {
@@ -984,6 +1035,32 @@ func TestHookSlots(t *testing.T) {
 	}
 	wantRefusal(t, e.logs.String(), monitoring.SourceAzure, "busy", "")
 
+	for _, s := range wait() {
+		if s != http.StatusAccepted {
+			t.Errorf("a blocked ingest answered %d, want 202", s)
+		}
+	}
+}
+
+func TestHookNoSlotStopsReading(t *testing.T) {
+	t.Parallel()
+
+	// A request refused for want of a slot never reads its body: without
+	// the read deadline of now, net/http would wait after the handler for
+	// the declared body a client never sends (ADR 0015 §11).
+	parse, entered, release := blockingParser(t)
+	e := newEnvWith(t, envOptions{
+		withNewRelic: true,
+		timings:      &timings{slotWait: shortWait, ingestTimeout: waitLong, bodyBase: httpserver.DefaultBodyBase},
+		parsers:      map[monitoring.Source]monitoring.Parser{monitoring.SourceNewRelic: parse},
+	})
+	wait := fillSlots(t, e, entered, release)
+
+	status, h := sendStalledBody(t, e.srv.Listener.Addr().String(), http.MethodPost,
+		e.target(monitoring.SourceAzure), 1000, "")
+	if status != http.StatusServiceUnavailable || h.Get("Retry-After") != "60" {
+		t.Errorf("status %d, Retry-After %q; want 503 and 60", status, h.Get("Retry-After"))
+	}
 	for _, s := range wait() {
 		if s != http.StatusAccepted {
 			t.Errorf("a blocked ingest answered %d, want 202", s)

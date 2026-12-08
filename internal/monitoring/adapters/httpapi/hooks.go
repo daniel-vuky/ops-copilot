@@ -48,6 +48,7 @@ const (
 	reasonFilter     = "filter"
 	reasonDeadline   = "deadline"
 	reasonWriterBusy = "writer_busy"
+	reasonCanceled   = "canceled"
 	reasonStore      = "store"
 )
 
@@ -206,10 +207,14 @@ func refusalReason(err error) string {
 	switch {
 	case errors.Is(err, secretfilter.ErrInternal):
 		return reasonFilter
+	case errors.Is(err, store.ErrWriterBusy):
+		// Before the deadline: a writer still busy at the ingest deadline
+		// returns both, and the busy writer is the cause.
+		return reasonWriterBusy
 	case errors.Is(err, context.DeadlineExceeded):
 		return reasonDeadline
-	case errors.Is(err, store.ErrWriterBusy):
-		return reasonWriterBusy
+	case errors.Is(err, context.Canceled):
+		return reasonCanceled
 	default:
 		return reasonStore
 	}

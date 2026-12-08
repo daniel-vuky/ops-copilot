@@ -5,9 +5,9 @@
 // the public HTTP port, with the embedded OAuth server, the project and
 // webhook routes, the hook routes that ingest alerts into investigations,
 // the API key routes, the document tools on /mcp and the embedded SPA for
-// every UI path, beside the job scheduler until SIGINT or SIGTERM. "ops-copilot version" prints its version. "ops-copilot extract
-// <type> <max text bytes>" is the document extraction child of ADR 0008
-// §5.
+// every UI path, beside the job scheduler until SIGINT or SIGTERM.
+// "ops-copilot version" prints its version. "ops-copilot extract <type>
+// <max text bytes>" is the document extraction child of ADR 0008 §5.
 package main
 
 import (
