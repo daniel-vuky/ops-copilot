@@ -83,6 +83,7 @@ describe("routes", () => {
                 resource_group_count: 0,
                 repository_count: 0,
                 recipient_count: 0,
+                alert_count: 0,
               },
             ],
           })

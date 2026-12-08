@@ -40,16 +40,18 @@ var (
 	recipients     = list{table: "project_recipients", column: "email", field: projects.FieldRecipients}
 )
 
-// summaryQuery lists the projects with their lists' counts from grouped
-// subqueries (ADR 0012 §1): "Unassigned" first, then by name with the
-// column's NOCASE collation, then by id.
+// summaryQuery lists the projects with their lists' counts and their
+// investigations' count from grouped subqueries (ADR 0012 §1, ADR 0015
+// §13): "Unassigned" first, then by name with the column's NOCASE
+// collation, then by id.
 const summaryQuery = `SELECT p.id, p.name, p.builtin,
-	coalesce(a.n, 0), coalesce(g.n, 0), coalesce(r.n, 0), coalesce(e.n, 0)
+	coalesce(a.n, 0), coalesce(g.n, 0), coalesce(r.n, 0), coalesce(e.n, 0), coalesce(i.n, 0)
 FROM projects p
 LEFT JOIN (SELECT project_id, count(*) AS n FROM project_newrelic_apps GROUP BY project_id) a ON a.project_id = p.id
 LEFT JOIN (SELECT project_id, count(*) AS n FROM project_resource_groups GROUP BY project_id) g ON g.project_id = p.id
 LEFT JOIN (SELECT project_id, count(*) AS n FROM project_repositories GROUP BY project_id) r ON r.project_id = p.id
 LEFT JOIN (SELECT project_id, count(*) AS n FROM project_recipients GROUP BY project_id) e ON e.project_id = p.id
+LEFT JOIN (SELECT project_id, count(*) AS n FROM investigations GROUP BY project_id) i ON i.project_id = p.id
 ORDER BY p.builtin DESC, p.name, p.id`
 
 // Store implements projects.Repository. Writes use the write transaction
@@ -75,7 +77,7 @@ func (s *Store) List(ctx context.Context) ([]projects.Summary, error) {
 	for rows.Next() {
 		var p projects.Summary
 		err := rows.Scan(&p.ID, &p.Name, &p.Builtin,
-			&p.NewRelicApps, &p.ResourceGroups, &p.Repositories, &p.Recipients)
+			&p.NewRelicApps, &p.ResourceGroups, &p.Repositories, &p.Recipients, &p.AlertCount)
 		if err != nil {
 			return nil, fmt.Errorf("projects store: list: %w", err)
 		}
@@ -136,6 +138,36 @@ func readProject(ctx context.Context, q platformsqlite.Querier, id int64) (proje
 		*l.dst = values
 	}
 	return p, true, nil
+}
+
+// FindOwner implements projects.Repository with one lookup on the unique
+// NOCASE index of the kind's table (ADR 0012 §1, ADR 0015 §10). It runs in
+// the caller's Write when ctx carries one, else on the reader pool.
+func (s *Store) FindOwner(ctx context.Context, kind projects.ResourceKind, name string) (int64, bool, error) {
+	var l list
+	switch kind {
+	case projects.KindNewRelicApp:
+		l = newRelicApps
+	case projects.KindResourceGroup:
+		l = resourceGroups
+	default:
+		return 0, false, fmt.Errorf("projects store: find owner: unknown resource kind %d", kind)
+	}
+	var id int64
+	err := s.db.Querier(ctx).QueryRowContext(ctx, findOwnerQuery(l), name).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("projects store: find owner: %w", err)
+	}
+	return id, true, nil
+}
+
+// findOwnerQuery is the lookup of FindOwner on l: one search of the
+// unique NOCASE index of its name column.
+func findOwnerQuery(l list) string {
+	return "SELECT project_id FROM " + l.table + " WHERE " + l.column + " = ?"
 }
 
 // Insert implements projects.Repository.

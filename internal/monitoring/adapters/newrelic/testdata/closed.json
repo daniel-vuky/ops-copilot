@@ -1,0 +1,17 @@
+{
+  "id": "9f1c2b7e-4d3a-4e8b-9c6d-1a2b3c4d5e6f",
+  "issueUrl": "https://alerts.example.com/issues/9f1c2b7e-4d3a-4e8b-9c6d-1a2b3c4d5e6f",
+  "title": "High error rate on checkout",
+  "priority": "HIGH",
+  "impactedEntities": ["checkout-api"],
+  "totalIncidents": 1,
+  "state": "CLOSED",
+  "trigger": "STATE_CHANGE",
+  "isCorrelated": false,
+  "createdAt": 1796688000000,
+  "updatedAt": 1796688900000,
+  "sources": ["newrelic"],
+  "alertPolicyNames": ["Checkout policy"],
+  "alertConditionNames": ["Error rate above 5%"],
+  "workflowName": "Ops Copilot"
+}

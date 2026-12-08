@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/daniel-vuky/ops-copilot/internal/auth"
+	"github.com/daniel-vuky/ops-copilot/internal/investigations"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/clock"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/store"
 )
@@ -103,8 +105,19 @@ type ServiceDeps struct {
 	// normalises it; webhook URLs start with it (ADR 0012 §6).
 	PublicURL string
 	// Logger receives failures that callers do not see, such as a missed
-	// last-used stamp; nil means slog.Default(). No token ever reaches it.
+	// last-used stamp, and the line of each accepted alert; nil means
+	// slog.Default(). No token and no payload text but a dropped alert's
+	// incident_ref ever reaches it (ADR 0015 §12).
 	Logger *slog.Logger
+	// Investigations keeps the investigations Ingest opens and attaches
+	// events to (ADR 0015 §2). Ingest fails while it is nil.
+	Investigations investigations.Repository
+	// Projects matches an alert to its project when Ingest opens an
+	// investigation (ADR 0015 §10). Ingest fails while it is nil.
+	Projects AlertMatcher
+	// Parsers holds the payload parser of each source (ADR 0015 §1);
+	// NewService copies the map. Ingest fails for a source with none.
+	Parsers map[Source]Parser
 }
 
 // Service creates, rotates and checks the webhook tokens of ADR 0002 §14
@@ -113,7 +126,8 @@ type ServiceDeps struct {
 // accepted request is stamped with Touch, given the row id Authenticate
 // returned. A source whose token is unknown after a failed rotation
 // refuses every request until Load, or the next Status or CreateOrRotate,
-// reads its token again.
+// reads its token again. Ingest (ingest.go) records the alert events the
+// authenticated requests carry.
 type Service struct {
 	repo      Repository
 	tx        store.Transactor
@@ -125,6 +139,15 @@ type Service struct {
 	// sources has one entry per Source. It is built by NewService and
 	// never changes, so reads need no lock.
 	sources map[Source]*sourceState
+
+	investigations investigations.Repository
+	projects       AlertMatcher
+	// parsers is NewService's copy of ServiceDeps.Parsers; it never
+	// changes, so reads need no lock.
+	parsers map[Source]Parser
+	// filter is the secret filter every alert payload passes (ADR 0012
+	// §10): secretfilter.JSON with zero Options. Only tests replace it.
+	filter func([]byte) ([]byte, error)
 }
 
 // sourceState is the in-memory token of one source.
@@ -169,6 +192,11 @@ func NewService(d ServiceDeps) *Service {
 		log:       d.Logger,
 		lastUsed:  store.NewLastUsed(d.Clock, touchEvery),
 		sources:   sources,
+
+		investigations: d.Investigations,
+		projects:       d.Projects,
+		parsers:        maps.Clone(d.Parsers),
+		filter:         filterPayload,
 	}
 }
 

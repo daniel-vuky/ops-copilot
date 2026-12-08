@@ -1,0 +1,43 @@
+{
+  "schemaId": "azureMonitorCommonAlertSchema",
+  "data": {
+    "essentials": {
+      "alertId": "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.AlertsManagement/alerts/6c1e9a4d-3b2f-4c8e-a7d6-5e4f3a2b1c0d",
+      "alertRule": "CPU over 90%",
+      "severity": "Sev1",
+      "signalType": "Metric",
+      "monitorCondition": "Resolved",
+      "monitoringService": "Platform",
+      "alertTargetIDs": [
+        "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/rg-shop/providers/microsoft.compute/virtualmachines/vm-shop-01"
+      ],
+      "configurationItems": ["vm-shop-01"],
+      "originAlertId": "00000000-0000-0000-0000-000000000000_rg-shop_microsoft.insights_metricalerts_cpu-over-90_1234567890",
+      "firedDateTime": "2026-12-08T03:00:00.0000000Z",
+      "resolvedDateTime": "2026-12-08T03:20:00.0000000Z",
+      "description": "Average CPU of the shop VM is over 90%",
+      "essentialsVersion": "1.0",
+      "alertContextVersion": "1.0"
+    },
+    "alertContext": {
+      "properties": null,
+      "conditionType": "SingleResourceMultipleMetricCriteria",
+      "condition": {
+        "windowSize": "PT5M",
+        "allOf": [
+          {
+            "metricName": "Percentage CPU",
+            "metricNamespace": "Microsoft.Compute/virtualMachines",
+            "operator": "GreaterThan",
+            "threshold": "90",
+            "timeAggregation": "Average",
+            "dimensions": [],
+            "metricValue": 41.7
+          }
+        ],
+        "windowStartTime": "2026-12-08T03:15:00.000Z",
+        "windowEndTime": "2026-12-08T03:20:00.000Z"
+      }
+    }
+  }
+}

@@ -30,9 +30,9 @@ function plural(n: number, word: string) {
 
 /**
  * ProjectList is the Projects card (ADR 0012 §14): "Unassigned" first (the
- * server's order), then each project with its New Relic app and resource
- * group counts, and the "New project" button. Each row links to
- * ?project=<id>; names are always rendered as text.
+ * server's order) with its alert count (ADR 0015 §13), then each project
+ * with its New Relic app and resource group counts, and the "New project"
+ * button. Each row links to ?project=<id>; names are always rendered as text.
  */
 export function ProjectList({ projects, loadError, onRetry, selectedId, onNew }: ProjectListProps) {
   const titleId = useId();
@@ -83,6 +83,7 @@ export function ProjectList({ projects, loadError, onRetry, selectedId, onNew }:
                     )}
                   </span>
                 </span>
+                {p.builtin && <span className="tag">{plural(p.alert_count, "alert")}</span>}
               </Link>
             </li>
           );

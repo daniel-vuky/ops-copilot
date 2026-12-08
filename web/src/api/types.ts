@@ -147,6 +147,8 @@ export type ProjectSummary = {
   resource_group_count: number;
   repository_count: number;
   recipient_count: number;
+  /** alert_count is the number of investigations of the project (ADR 0015 §13). */
+  alert_count: number;
 };
 
 /** ProjectsResponse is the answer of GET /api/projects: "Unassigned" first, then by name. */

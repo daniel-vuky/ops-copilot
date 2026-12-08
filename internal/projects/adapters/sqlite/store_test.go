@@ -229,6 +229,127 @@ func TestListOrderAndCounts(t *testing.T) {
 	}
 }
 
+// insertInvestigation stores one investigation of project with raw SQL,
+// as the investigations store of UC-13 would; n makes its dedupe key
+// unique.
+func insertInvestigation(t *testing.T, db *platformsqlite.DB, project int64, n int) {
+	t.Helper()
+	err := execSQL(t, db, `INSERT INTO investigations
+		(project_id, source, dedupe_key, severity, title, incident_ref, opened_at, last_event_at)
+		VALUES (?, 'newrelic', printf('%064d', ?), 'high', 'High error rate', 'ref', 0, 0)`, project, n)
+	if err != nil {
+		t.Fatalf("insert investigation of project %d: %v", project, err)
+	}
+}
+
+func TestListAlertCount(t *testing.T) {
+	db, st := openStore(t)
+	shop := insert(t, db, st, projects.Core{Name: "Shop"}, testNow)
+	quiet := insert(t, db, st, projects.Core{Name: "Quiet"}, testNow)
+	insertInvestigation(t, db, projects.UnassignedID, 1)
+	insertInvestigation(t, db, projects.UnassignedID, 2)
+	insertInvestigation(t, db, shop, 3)
+
+	got, err := st.List(t.Context())
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	want := []projects.Summary{
+		{ID: projects.UnassignedID, Name: "Unassigned", Builtin: true, AlertCount: 2},
+		{ID: quiet, Name: "Quiet"},
+		{ID: shop, Name: "Shop", AlertCount: 1},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("List =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+func TestFindOwner(t *testing.T) {
+	db, st := openStore(t)
+	shop := insert(t, db, st, projects.Core{
+		Name: "Shop", NewRelicApps: []string{"checkout-api"}, ResourceGroups: []string{"rg-shop"},
+	}, testNow)
+
+	tests := []struct {
+		name   string
+		kind   projects.ResourceKind
+		value  string
+		wantID int64
+		wantOK bool
+	}{
+		{name: "app in another ASCII case", kind: projects.KindNewRelicApp, value: "CHECKOUT-API", wantID: shop, wantOK: true},
+		{name: "resource group", kind: projects.KindResourceGroup, value: "rg-shop", wantID: shop, wantOK: true},
+		{name: "group name as an app", kind: projects.KindNewRelicApp, value: "rg-shop"},
+		{name: "app name as a group", kind: projects.KindResourceGroup, value: "checkout-api"},
+		{name: "unknown app", kind: projects.KindNewRelicApp, value: "unknown"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			id, ok, err := st.FindOwner(t.Context(), tt.kind, tt.value)
+			if err != nil {
+				t.Fatalf("FindOwner: %v", err)
+			}
+			if id != tt.wantID || ok != tt.wantOK {
+				t.Errorf("FindOwner(%d, %q) = %d, %v, want %d, %v", tt.kind, tt.value, id, ok, tt.wantID, tt.wantOK)
+			}
+		})
+	}
+
+	t.Run("unknown kind", func(t *testing.T) {
+		if _, ok, err := st.FindOwner(t.Context(), projects.ResourceKind(9), "x"); err == nil || ok {
+			t.Errorf("FindOwner(9) = %v, %v, want an error", ok, err)
+		}
+	})
+
+	t.Run("one lookup on the unique name index", func(t *testing.T) {
+		for _, l := range []list{newRelicApps, resourceGroups} {
+			rows, err := db.Reader().QueryContext(t.Context(),
+				"EXPLAIN QUERY PLAN "+findOwnerQuery(l), "x")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var plan []string
+			for rows.Next() {
+				var id, parent, unused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+					t.Fatal(err)
+				}
+				plan = append(plan, detail)
+			}
+			if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+				t.Fatal(err)
+			}
+			want := "SEARCH " + l.table + " USING INDEX " + l.table + "_name (name=?)"
+			if !slices.Equal(plan, []string{want}) {
+				t.Errorf("plan = %q, want %q", plan, want)
+			}
+		}
+	})
+
+	t.Run("inside a Write sees its uncommitted rows", func(t *testing.T) {
+		var (
+			newID, found int64
+			ok           bool
+		)
+		err := write(t, db, func(ctx context.Context) error {
+			var err error
+			newID, err = st.Insert(ctx, projects.Core{Name: "Cart", NewRelicApps: []string{"cart-api"}}, testNow)
+			if err != nil {
+				return err
+			}
+			found, ok, err = st.FindOwner(ctx, projects.KindNewRelicApp, "cart-api")
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok || found != newID {
+			t.Errorf("FindOwner in the Write = %d, %v, want %d, true", found, ok, newID)
+		}
+	})
+}
+
 func TestDuplicateAcrossProjects(t *testing.T) {
 	db, st := openStore(t)
 	a := insert(t, db, st, projects.Core{

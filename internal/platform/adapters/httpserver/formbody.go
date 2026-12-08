@@ -41,7 +41,8 @@ const (
 	// 413.
 	BodyTooLarge
 	// BodyStalled means the body missed its read deadline (ADR 0009 §2);
-	// the caller answers 400.
+	// the caller answers 400, except the hook routes, which answer 503
+	// since a retry may pass (ADR 0015 §11).
 	BodyStalled
 	// BodyUnreadable means another read error, such as a broken chunked
 	// encoding or a closed connection; the caller answers 400.
@@ -75,7 +76,9 @@ func (e BodyError) String() string {
 // net/http then discards at most 256 KiB of the rest of the body under the
 // deadline the policy cut, and closes the connection when more is left.
 // Routes must therefore not add their own Connection: close or drain the
-// body themselves.
+// body themselves. The hook routes are the exception (ADR 0015 §11): their
+// 413 sets Connection: close, flushes, then sets the read deadline to now,
+// so the rest of the body is never read.
 func ReadSmallBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, BodyError) {
 	if r.ContentLength > limit {
 		return nil, BodyTooLarge

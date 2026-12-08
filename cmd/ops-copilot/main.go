@@ -3,11 +3,11 @@
 // DATA_DIR, requeues the jobs a previous run left running, sweeps the upload
 // folder of files no document uses, loads the webhook tokens, and serves
 // the public HTTP port, with the embedded OAuth server, the project and
-// webhook routes, the API key routes, the document tools on /mcp and the
-// embedded SPA for every UI path, beside the job scheduler until SIGINT or
-// SIGTERM. "ops-copilot version" prints its version. "ops-copilot extract
-// <type> <max text bytes>" is the document extraction child of ADR 0008
-// §5.
+// webhook routes, the hook routes that ingest alerts into investigations,
+// the API key routes, the document tools on /mcp and the embedded SPA for
+// every UI path, beside the job scheduler until SIGINT or SIGTERM.
+// "ops-copilot version" prints its version. "ops-copilot extract <type>
+// <max text bytes>" is the document extraction child of ADR 0008 §5.
 package main
 
 import (
@@ -33,6 +33,7 @@ import (
 	authsqlite "github.com/daniel-vuky/ops-copilot/internal/auth/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/docstools"
 	"github.com/daniel-vuky/ops-copilot/internal/docstools/adapters/mcpsdk"
+	invsqlite "github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/blobfs"
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/childproc"
@@ -40,7 +41,9 @@ import (
 	knowhttp "github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/httpapi"
 	knowsqlite "github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/monitoring"
+	"github.com/daniel-vuky/ops-copilot/internal/monitoring/adapters/azure"
 	monhttp "github.com/daniel-vuky/ops-copilot/internal/monitoring/adapters/httpapi"
+	"github.com/daniel-vuky/ops-copilot/internal/monitoring/adapters/newrelic"
 	monsqlite "github.com/daniel-vuky/ops-copilot/internal/monitoring/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/oauth"
 	oauthhttp "github.com/daniel-vuky/ops-copilot/internal/oauth/adapters/httpapi"
@@ -188,9 +191,12 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		logStartError(ctx, logger, err)
 		return exitError
 	}
+	// One projects service serves /api/projects and matches alerts to
+	// projects (ADR 0015 §10).
+	projSvc := newProjectsService(cfg, db, clock.System{})
 	// Loaded before the listener opens, so the hook routes never refuse a
 	// stored token (ADR 0012 §7).
-	hooks, err := monitoringDeps(ctx, cfg, db, clock.System{}, logger)
+	hooks, err := monitoringDeps(ctx, cfg, db, clock.System{}, logger, projSvc)
 	if err != nil {
 		logStartError(ctx, logger, err)
 		return exitError
@@ -224,7 +230,7 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		Knowledge:  docs,
 		OAuth:      oauthSvc,
 		APIKeys:    newAPIKeysService(cfg, db, clock.System{}, logger),
-		Projects:   newProjectsService(cfg, db, clock.System{}),
+		Projects:   projSvc,
 		Monitoring: hooks,
 		Stopping:   stopping,
 	})
@@ -450,17 +456,25 @@ func newProjectsService(cfg config.Config, db *sqlite.DB, clk clock.Clock) *proj
 
 // monitoringDeps returns the webhook service of ADR 0012 §5–§8 on db, with
 // cfg.PublicURL as the origin of its URLs, after loading the current token
-// of every source into memory (§7). Call it before the HTTP listener opens.
-// A load failure is a *startError.
+// of every source into memory (§7). Its alert ingest (ADR 0015 §1) stores
+// investigations on db, matches projects through projSvc and reads each
+// source's payload with its parser. Call it before the HTTP listener
+// opens. A load failure is a *startError.
 func monitoringDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, clk clock.Clock,
-	logger *slog.Logger,
+	logger *slog.Logger, projSvc *projects.Service,
 ) (*monitoring.Service, error) {
 	svc := monitoring.NewService(monitoring.ServiceDeps{
-		Repo:      monsqlite.NewStore(db),
-		Tx:        db,
-		Clock:     clk,
-		PublicURL: cfg.PublicURL,
-		Logger:    logger,
+		Repo:           monsqlite.NewStore(db),
+		Tx:             db,
+		Clock:          clk,
+		PublicURL:      cfg.PublicURL,
+		Logger:         logger,
+		Investigations: invsqlite.NewStore(db),
+		Projects:       projSvc,
+		Parsers: map[monitoring.Source]monitoring.Parser{
+			monitoring.SourceNewRelic: newrelic.Parse,
+			monitoring.SourceAzure:    azure.Parse,
+		},
 	})
 	if err := svc.Load(ctx); err != nil {
 		return nil, &startError{msg: "webhook token load failed", err: err}

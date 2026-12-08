@@ -53,7 +53,32 @@ type Summary struct {
 	ResourceGroups int
 	Repositories   int
 	Recipients     int
+	// AlertCount is the number of investigations of the project (ADR
+	// 0015 §13).
+	AlertCount int
 }
+
+// ResourceKind names the list of a project that an alert's resource names
+// are matched against (ADR 0015 §10).
+type ResourceKind int
+
+// The kinds of resource an alert names.
+const (
+	// KindNewRelicApp matches the New Relic apps of a project.
+	KindNewRelicApp ResourceKind = 1
+	// KindResourceGroup matches the Azure resource groups of a project.
+	KindResourceGroup ResourceKind = 2
+)
+
+// Bounds of the alert match (ADR 0015 §10).
+const (
+	// MaxMatchNames is the most resource names of one alert that are
+	// looked up, counted after skipped names.
+	MaxMatchNames = 100
+	// MaxMatchNameBytes is the most bytes of a trimmed resource name that
+	// is looked up; a longer one is skipped.
+	MaxMatchNameBytes = 1024
+)
 
 // Core is the section any member may write: the name, the New Relic apps
 // and the resource groups (ADR 0002 §3, ADR 0012 §4). Values are taken as
