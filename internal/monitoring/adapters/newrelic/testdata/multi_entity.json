@@ -1,0 +1,17 @@
+{
+  "id": "0b7d4e21-8a3c-4f5e-b6d7-2c3e4f5a6b7c",
+  "issueUrl": "https://alerts.example.com/issues/0b7d4e21-8a3c-4f5e-b6d7-2c3e4f5a6b7c",
+  "title": "Latency above threshold on three apps",
+  "priority": "CRITICAL",
+  "impactedEntities": ["unknown-app", "app-b", "app-a"],
+  "totalIncidents": 3,
+  "state": "ACTIVATED",
+  "trigger": "INCIDENT_ADDED",
+  "isCorrelated": true,
+  "createdAt": 1796691600000,
+  "updatedAt": 1796691660000,
+  "sources": ["newrelic"],
+  "alertPolicyNames": ["Latency policy"],
+  "alertConditionNames": ["Response time above 2 s"],
+  "workflowName": "Ops Copilot"
+}

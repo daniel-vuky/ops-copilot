@@ -1,0 +1,44 @@
+{
+  "schemaId": "azureMonitorCommonAlertSchema",
+  "data": {
+    "essentials": {
+      "alertId": "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.AlertsManagement/alerts/d2a7c5e3-1f4b-4a9c-8e6d-7b5c3a1f9e2d",
+      "alertRule": "Storage availability below 99%",
+      "severity": "Sev0",
+      "signalType": "Metric",
+      "monitorCondition": "Fired",
+      "monitoringService": "Platform",
+      "alertTargetIDs": [
+        "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/rg-unknown/providers/microsoft.storage/storageaccounts/stunknown01",
+        "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/rg-b/providers/microsoft.storage/storageaccounts/stb01",
+        "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/rg-a/providers/microsoft.storage/storageaccounts/sta01"
+      ],
+      "configurationItems": ["stunknown01", "stb01", "sta01"],
+      "originAlertId": "00000000-0000-0000-0000-000000000000_rg-a_microsoft.insights_metricalerts_storage-availability_9876543210",
+      "firedDateTime": "2026-12-08T04:00:00.0000000Z",
+      "description": "Availability of three storage accounts is below 99%",
+      "essentialsVersion": "1.0",
+      "alertContextVersion": "1.0"
+    },
+    "alertContext": {
+      "properties": null,
+      "conditionType": "MultipleResourceMultipleMetricCriteria",
+      "condition": {
+        "windowSize": "PT15M",
+        "allOf": [
+          {
+            "metricName": "Availability",
+            "metricNamespace": "Microsoft.Storage/storageAccounts",
+            "operator": "LessThan",
+            "threshold": "99",
+            "timeAggregation": "Average",
+            "dimensions": [],
+            "metricValue": 97.5
+          }
+        ],
+        "windowStartTime": "2026-12-08T03:45:00.000Z",
+        "windowEndTime": "2026-12-08T04:00:00.000Z"
+      }
+    }
+  }
+}
