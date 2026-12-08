@@ -21,7 +21,9 @@ var _ investigations.Repository = (*Store)(nil)
 const investigationColumns = `id, project_id, source, dedupe_key, severity, title, incident_ref,
 	opened_at, last_event_at, alert_resolved_at`
 
-// errNoInvestigation is returned by Attach for an id with no row.
+// errNoInvestigation is returned by Attach for an id with no row. The
+// event's foreign key normally refuses such an id first, at the insert;
+// this is the backstop if the UPDATE still matches no row.
 var errNoInvestigation = errors.New("no such investigation")
 
 // Store implements investigations.Repository. Writes use the write

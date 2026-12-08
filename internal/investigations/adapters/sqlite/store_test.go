@@ -158,6 +158,9 @@ func TestOpenAndGet(t *testing.T) {
 	if id <= 0 {
 		t.Fatalf("Open id = %d, want > 0", id)
 	}
+	if id == 77 {
+		t.Errorf("Open id = 77, want the store's own id, not inv.ID")
+	}
 
 	got := mustGet(t, s, id)
 	want.ID = id
