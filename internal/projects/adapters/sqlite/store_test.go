@@ -304,7 +304,7 @@ func TestFindOwner(t *testing.T) {
 	t.Run("one lookup on the unique name index", func(t *testing.T) {
 		for _, l := range []list{newRelicApps, resourceGroups} {
 			rows, err := db.Reader().QueryContext(t.Context(),
-				"EXPLAIN QUERY PLAN SELECT project_id FROM "+l.table+" WHERE "+l.column+" = ?", "x")
+				"EXPLAIN QUERY PLAN "+findOwnerQuery(l), "x")
 			if err != nil {
 				t.Fatal(err)
 			}

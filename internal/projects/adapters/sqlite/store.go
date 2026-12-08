@@ -154,8 +154,7 @@ func (s *Store) FindOwner(ctx context.Context, kind projects.ResourceKind, name 
 		return 0, false, fmt.Errorf("projects store: find owner: unknown resource kind %d", kind)
 	}
 	var id int64
-	err := s.db.Querier(ctx).QueryRowContext(ctx,
-		"SELECT project_id FROM "+l.table+" WHERE "+l.column+" = ?", name).Scan(&id)
+	err := s.db.Querier(ctx).QueryRowContext(ctx, findOwnerQuery(l), name).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
 	}
@@ -163,6 +162,12 @@ func (s *Store) FindOwner(ctx context.Context, kind projects.ResourceKind, name 
 		return 0, false, fmt.Errorf("projects store: find owner: %w", err)
 	}
 	return id, true, nil
+}
+
+// findOwnerQuery is the lookup of FindOwner on l: one search of the
+// unique NOCASE index of its name column.
+func findOwnerQuery(l list) string {
+	return "SELECT project_id FROM " + l.table + " WHERE " + l.column + " = ?"
 }
 
 // Insert implements projects.Repository.
