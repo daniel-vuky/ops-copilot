@@ -29,7 +29,7 @@ Where each project skill came from, so it can be updated or audited later. Unles
 | multi-stage-dockerfile | github/awesome-copilot | f10fdb8 | MIT |
 | docker-compose-patterns | docker/skills | caeee20 | Apache-2.0 |
 
-Local changes from upstream:
+Local changes:
 - `add-adr` recommends `Proposed` as the status of a new ADR (CLAUDE.md Rule 2: an ADR is `Proposed` until its Fable review is done).
 - `evals/` folders and `docker-compose-patterns/agents/` removed (authoring and test data, not used at runtime).
 - `allowed-tools` removed from the five `golang-*` skills. Upstream pre-approves `Bash(git:*)`, `WebFetch`, `Agent` and others while the skill is active; removing it keeps the session's normal permission prompts.
