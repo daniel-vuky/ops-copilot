@@ -27,6 +27,7 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/platform/clock"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/config"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/logging"
+	"github.com/daniel-vuky/ops-copilot/internal/projects"
 )
 
 // The values of the stack end-to-end tests (projects and webhooks). Only
@@ -45,6 +46,13 @@ const (
 	// it leaves a stray '%' that a later decode would read as an escape
 	// eating part of it (ADR 0013 §8).
 	stackHexToken = "ab12cd34EXAMPLEhexLEADINGwebhookTOKEN000000" //nolint:gosec // G101: synthetic test value, not a credential
+	// stackAlertBody is a synthetic alert payload both parsers accept: the
+	// New Relic members at the top level and the Azure common alert schema
+	// beside them, so one body serves both hook routes (ADR 0015 §4–§6).
+	stackAlertBody = `{"id":"e2e-incident-0001","priority":"HIGH","state":"ACTIVATED",` +
+		`"title":"Synthetic e2e alert","schemaId":"azureMonitorCommonAlertSchema",` +
+		`"data":{"essentials":{"alertId":"e2e-alert-0001","severity":"Sev2",` +
+		`"monitorCondition":"Fired","alertRule":"Synthetic e2e alert"}}}`
 )
 
 // stackConfig is the configuration of the stack end-to-end tests, with
@@ -113,7 +121,8 @@ func startStackE2E(t *testing.T) *stackE2E {
 	if err != nil {
 		t.Fatalf("knowledgeDeps: %v", err)
 	}
-	hooks, err := monitoringDeps(ctx, cfg, db, clk, logger)
+	projSvc := newProjectsService(cfg, db, clk)
+	hooks, err := monitoringDeps(ctx, cfg, db, clk, logger, projSvc)
 	if err != nil {
 		t.Fatalf("monitoringDeps: %v", err)
 	}
@@ -129,7 +138,7 @@ func startStackE2E(t *testing.T) *stackE2E {
 		Provider:   idp,
 		Knowledge:  docs,
 		OAuth:      oauthSvc,
-		Projects:   newProjectsService(cfg, db, clk),
+		Projects:   projSvc,
 		Monitoring: hooks,
 		Stopping:   stopping,
 	})
@@ -319,7 +328,7 @@ func (a rawAnswer) shape() string {
 }
 
 // rawRequest sends method target exactly as written, on a connection of its
-// own, with a small JSON body when method is POST or PUT, and returns the
+// own, with stackAlertBody when method is POST or PUT, and returns the
 // answer. target is not parsed or escaped by any client.
 func rawRequest(t *testing.T, addr, method, target string) rawAnswer {
 	t.Helper()
@@ -334,7 +343,7 @@ func rawRequest(t *testing.T, addr, method, target string) rawAnswer {
 	}
 	body := ""
 	if method == http.MethodPost || method == http.MethodPut {
-		body = `{"example":"alert"}`
+		body = stackAlertBody
 	}
 	req := fmt.Sprintf("%s %s HTTP/1.1\r\nHost: ops.example.test\r\nContent-Type: application/json\r\n"+
 		"Content-Length: %d\r\n\r\n%s", method, target, len(body), body)
@@ -354,13 +363,13 @@ func rawRequest(t *testing.T, addr, method, target string) rawAnswer {
 }
 
 // wantAccepted fails unless a is the answer of an authenticated hook
-// request before ingest exists: 503, Retry-After 60, Connection: close
-// (ADR 0012 §7).
+// request whose alert was ingested: 202 with an empty body and
+// Cache-Control: no-store (ADR 0015 §11).
 func wantAccepted(t *testing.T, what string, a rawAnswer) {
 	t.Helper()
-	if a.status != http.StatusServiceUnavailable || a.header.Get("Retry-After") != "60" || !a.closing {
-		t.Errorf("%s: status %d, Retry-After %q, close %v; want 503, 60 and Connection: close",
-			what, a.status, a.header.Get("Retry-After"), a.closing)
+	if a.status != http.StatusAccepted || len(a.body) != 0 || a.header.Get("Cache-Control") != "no-store" {
+		t.Errorf("%s: status %d, Cache-Control %q, body %q; want an empty 202 with no-store",
+			what, a.status, a.header.Get("Cache-Control"), a.body)
 	}
 }
 
@@ -398,7 +407,7 @@ type hookAnswer int
 const (
 	// answerHook404 is the router's hook 404, whatever the method.
 	answerHook404 hookAnswer = iota
-	// answerToken is the 503 for a POST when the token is its source's
+	// answerToken is the 202 for a POST when the token is its source's
 	// current one, and the hook 404 otherwise.
 	answerToken
 	// answerUI is the SPA: 405 for a POST, the page for a GET. The path
@@ -506,10 +515,11 @@ func checkHookPath(t *testing.T, addr, method string, hp hookPath, ref rawAnswer
 }
 
 // TestWebhooksEndToEnd drives the webhook URLs of ADR 0012 §5–§9 through the
-// whole stack: only an admin creates and rotates a URL; the hook answers
-// 503 with its token and the router's identical 404 without it, on another
-// method, the other source and malformed paths; a rotation stops the old
-// URL at once; and no log line of the whole run holds any token.
+// whole stack: only an admin creates and rotates a URL; the hook ingests
+// the alert and answers 202 with its token (ADR 0015 §11), and the
+// router's identical 404 without it, on another method, the other source
+// and malformed paths; a rotation stops the old URL at once; the alerts
+// land in "Unassigned"; and no log line of the whole run holds any token.
 func TestWebhooksEndToEnd(t *testing.T) {
 	if !auth.ValidToken(stackUnknownToken) {
 		t.Fatal("stackUnknownToken is not a well-formed token")
@@ -650,8 +660,31 @@ func TestWebhooksEndToEnd(t *testing.T) {
 		checkHookPath(t, s.addr, req[0], hookPath{req[1], answerUI}, ref, false)
 	}
 
+	// Every accepted POST carried the same alert per source, so the
+	// "Unassigned" project holds one investigation of each (ADR 0015 §8,
+	// §13).
+	res, body = admin.call(http.MethodGet, "/api/projects", nil)
+	admin.want("GET /api/projects", res, body, http.StatusOK, "")
+	type summary struct {
+		ID         int64 `json:"id"`
+		AlertCount int   `json:"alert_count"`
+	}
+	var list struct {
+		Projects []summary `json:"projects"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatalf("GET /api/projects: body %s: %v", body, err)
+	}
+	i := slices.IndexFunc(list.Projects, func(p summary) bool { return p.ID == projects.UnassignedID })
+	if i < 0 || list.Projects[i].AlertCount != 2 {
+		t.Errorf("GET /api/projects: %s; want Unassigned with alert_count 2", body)
+	}
+
 	logs := s.stopAndLogs()
 	assertNoToken(t, logs, "hex-leading near-miss token", stackHexToken)
+	if strings.Contains(logs, `"msg":"monitoring: alert refused"`) {
+		t.Error("a valid alert with a current token was refused")
+	}
 	assertNoToken(t, logs, "first azure token", azure)
 	assertNoToken(t, logs, "rotated azure token", rotated)
 	assertNoToken(t, logs, "newrelic token", newrelic)
@@ -660,6 +693,7 @@ func TestWebhooksEndToEnd(t *testing.T) {
 	for _, want := range []string{
 		`"path":"/hooks/azure/[redacted]"`, `"path":"/hooks/newrelic/[redacted]"`,
 		`"path":"/hooks/[redacted]"`, `"path":"/x/[redacted]"`, `"path":"/{/x/[redacted]"`,
+		`"msg":"monitoring: alert ingested"`, `"outcome":"opened"`, `"outcome":"attached"`,
 		`"msg":"shutting down"`,
 	} {
 		if !strings.Contains(logs, want) {
@@ -670,9 +704,9 @@ func TestWebhooksEndToEnd(t *testing.T) {
 
 // TestRunServesWebhooks checks the wiring in run: the webhook tokens are
 // loaded before the listener opens, so a URL created by an earlier run
-// works at once; the hook routes answer 503 with its token and 404 for
-// malformed paths; and no line run writes holds the token (ADR 0012 §7,
-// §9).
+// works at once; the hook routes ingest the alert and answer 202 with its
+// token (ADR 0015 §11) and 404 for malformed paths; and no line run
+// writes holds the token (ADR 0012 §7, §9).
 func TestRunServesWebhooks(t *testing.T) {
 	keepDefaultLogger(t)
 	dataDir := t.TempDir()
@@ -744,7 +778,8 @@ func TestMonitoringDepsLoadFailure(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("close store: %v", err)
 	}
-	svc, err := monitoringDeps(ctx, stackConfig(t.TempDir()), db, clock.System{}, discard)
+	cfg := stackConfig(t.TempDir())
+	svc, err := monitoringDeps(ctx, cfg, db, clock.System{}, discard, newProjectsService(cfg, db, clock.System{}))
 	var se *startError
 	if !errors.As(err, &se) || se.msg != "webhook token load failed" || se.err == nil {
 		t.Fatalf("monitoringDeps on a closed store = %v, %v; want the startError %q", svc, err, "webhook token load failed")
