@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/daniel-vuky/ops-copilot/internal/platform/clock"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/store"
@@ -56,6 +58,38 @@ func (s *Service) List(ctx context.Context) ([]Summary, error) {
 		return nil, fmt.Errorf("projects: list: %w", err)
 	}
 	return list, nil
+}
+
+// MatchAlert returns the project an alert of kind belongs to, from its
+// resource names in the alert's order (ADR 0015 §10, ADR 0004 §2). Each
+// name is trimmed with strings.TrimSpace; a name then empty, longer than
+// MaxMatchNameBytes or not valid UTF-8 is skipped. The first MaxMatchNames
+// remaining names are looked up one at a time, and the first that a
+// project owns decides; with no hit the alert belongs to UnassignedID.
+//
+// It opens no Write of its own: the caller runs it inside the Write that
+// opens the investigation, with that Write's ctx. Its error text never
+// holds a name.
+func (s *Service) MatchAlert(ctx context.Context, kind ResourceKind, names []string) (int64, error) {
+	tried := 0
+	for _, raw := range names {
+		if tried == MaxMatchNames {
+			break
+		}
+		name := strings.TrimSpace(raw)
+		if name == "" || len(name) > MaxMatchNameBytes || !utf8.ValidString(name) {
+			continue
+		}
+		tried++
+		id, ok, err := s.repo.FindOwner(ctx, kind, name)
+		if err != nil {
+			return 0, fmt.Errorf("projects: match alert: %w", err)
+		}
+		if ok {
+			return id, nil
+		}
+	}
+	return UnassignedID, nil
 }
 
 // Get returns project id with all its lists, or ErrNotFound.

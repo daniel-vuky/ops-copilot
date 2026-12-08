@@ -34,4 +34,9 @@ type Repository interface {
 	SetRepositories(ctx context.Context, id int64, repos []string, at time.Time) error
 	// SetRecipients replaces the report recipients of project id.
 	SetRecipients(ctx context.Context, id int64, emails []string, at time.Time) error
+	// FindOwner returns the id of the project whose New Relic apps
+	// (KindNewRelicApp) or resource groups (KindResourceGroup) hold name,
+	// ignoring ASCII case (ADR 0012 §1), or false and no error when none
+	// does. Any other kind is an error. Its error text never holds name.
+	FindOwner(ctx context.Context, kind ResourceKind, name string) (int64, bool, error)
 }

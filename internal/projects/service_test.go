@@ -3,6 +3,7 @@ package projects_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -390,4 +391,145 @@ func equalProject(a, b projects.Project) bool {
 		slices.Equal(a.NewRelicApps, b.NewRelicApps) && slices.Equal(a.ResourceGroups, b.ResourceGroups) &&
 		slices.Equal(a.Repositories, b.Repositories) && slices.Equal(a.Recipients, b.Recipients) &&
 		a.CreatedAt.Equal(b.CreatedAt) && a.UpdatedAt.Equal(b.UpdatedAt)
+}
+
+// lookup is one FindOwner call a fake repository saw.
+type lookup struct {
+	kind projects.ResourceKind
+	name string
+}
+
+// ownerRepo is a projects.Repository whose FindOwner answers from owners,
+// by exact name, and records every call; err, when set, is returned by
+// every call instead. Its other methods are not implemented.
+type ownerRepo struct {
+	projects.Repository
+	owners map[string]int64
+	err    error
+	calls  []lookup
+}
+
+func (r *ownerRepo) FindOwner(_ context.Context, kind projects.ResourceKind, name string) (int64, bool, error) {
+	r.calls = append(r.calls, lookup{kind: kind, name: name})
+	if r.err != nil {
+		return 0, false, r.err
+	}
+	id, ok := r.owners[name]
+	return id, ok, nil
+}
+
+// numbered returns n names "app-<first>" up to "app-<first+n-1>".
+func numbered(first, n int) []string {
+	out := make([]string, 0, n)
+	for i := range n {
+		out = append(out, fmt.Sprintf("app-%d", first+i))
+	}
+	return out
+}
+
+// lookups returns a FindOwner call of kind for each name.
+func lookups(kind projects.ResourceKind, names []string) []lookup {
+	out := make([]lookup, 0, len(names))
+	for _, n := range names {
+		out = append(out, lookup{kind: kind, name: n})
+	}
+	return out
+}
+
+func TestMatchAlert(t *testing.T) {
+	const shop = 7
+	long := strings.Repeat("a", projects.MaxMatchNameBytes)
+	tests := []struct {
+		name      string
+		kind      projects.ResourceKind
+		names     []string
+		wantID    int64
+		wantCalls []lookup
+	}{
+		{
+			name:      "first hit decides, trimmed, and stops the lookups",
+			kind:      projects.KindNewRelicApp,
+			names:     []string{" ", "unknown", "  Checkout-API  ", "rg"},
+			wantID:    shop,
+			wantCalls: lookups(projects.KindNewRelicApp, []string{"unknown", "Checkout-API"}),
+		},
+		{
+			name:      "kind is passed on",
+			kind:      projects.KindResourceGroup,
+			names:     []string{"rg-x", "Checkout-API"},
+			wantID:    shop,
+			wantCalls: lookups(projects.KindResourceGroup, []string{"rg-x", "Checkout-API"}),
+		},
+		{
+			name:   "empty, over 1,024 bytes and invalid UTF-8 make no call",
+			kind:   projects.KindNewRelicApp,
+			names:  []string{"", " \t\r\n", long + "a", " " + long + "b ", "bad\xffname", "\xc3"},
+			wantID: projects.UnassignedID,
+		},
+		{
+			name:      "1,024 bytes after trimming is tried",
+			kind:      projects.KindNewRelicApp,
+			names:     []string{"  " + long + "\t"},
+			wantID:    projects.UnassignedID,
+			wantCalls: lookups(projects.KindNewRelicApp, []string{long}),
+		},
+		{
+			name:      "only the first 100 names are tried",
+			kind:      projects.KindNewRelicApp,
+			names:     numbered(0, 150),
+			wantID:    projects.UnassignedID,
+			wantCalls: lookups(projects.KindNewRelicApp, numbered(0, projects.MaxMatchNames)),
+		},
+		{
+			name:      "skipped names do not count toward 100",
+			kind:      projects.KindNewRelicApp,
+			names:     append([]string{"", " ", "\xff"}, numbered(0, 150)...),
+			wantID:    projects.UnassignedID,
+			wantCalls: lookups(projects.KindNewRelicApp, numbered(0, projects.MaxMatchNames)),
+		},
+		{
+			name:      "an owned name past the first 100 is not tried",
+			kind:      projects.KindNewRelicApp,
+			names:     append(numbered(0, projects.MaxMatchNames), "Checkout-API"),
+			wantID:    projects.UnassignedID,
+			wantCalls: lookups(projects.KindNewRelicApp, numbered(0, projects.MaxMatchNames)),
+		},
+		{
+			name:   "nil names",
+			kind:   projects.KindNewRelicApp,
+			wantID: projects.UnassignedID,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &ownerRepo{owners: map[string]int64{"Checkout-API": shop}}
+			svc := projects.NewService(projects.ServiceDeps{Repo: repo})
+			id, err := svc.MatchAlert(t.Context(), tt.kind, tt.names)
+			if err != nil {
+				t.Fatalf("MatchAlert: %v", err)
+			}
+			if id != tt.wantID {
+				t.Errorf("MatchAlert = %d, want %d", id, tt.wantID)
+			}
+			if !slices.Equal(repo.calls, tt.wantCalls) {
+				t.Errorf("FindOwner calls = %+v, want %+v", repo.calls, tt.wantCalls)
+			}
+		})
+	}
+}
+
+func TestMatchAlertRepoError(t *testing.T) {
+	boom := errors.New("disk I/O error")
+	repo := &ownerRepo{err: boom}
+	svc := projects.NewService(projects.ServiceDeps{Repo: repo})
+	id, err := svc.MatchAlert(t.Context(), projects.KindNewRelicApp, []string{"secret-app", "other-app"})
+	if !errors.Is(err, boom) {
+		t.Fatalf("MatchAlert = %d, %v, want an error wrapping %v", id, err, boom)
+	}
+	if strings.Contains(err.Error(), "secret-app") {
+		t.Errorf("error text %q holds a resource name", err)
+	}
+	if len(repo.calls) != 1 {
+		t.Errorf("FindOwner called %d times, want 1", len(repo.calls))
+	}
 }

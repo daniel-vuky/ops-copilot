@@ -72,6 +72,7 @@ type summaryJSON struct {
 	ResourceGroupCount int    `json:"resource_group_count"`
 	RepositoryCount    int    `json:"repository_count"`
 	RecipientCount     int    `json:"recipient_count"`
+	AlertCount         int    `json:"alert_count"`
 }
 
 // listBody is the answer of GET /api/projects.
@@ -132,6 +133,7 @@ func (hs *handlers) list(w http.ResponseWriter, r *http.Request) {
 			ResourceGroupCount: s.ResourceGroups,
 			RepositoryCount:    s.Repositories,
 			RecipientCount:     s.Recipients,
+			AlertCount:         s.AlertCount,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)

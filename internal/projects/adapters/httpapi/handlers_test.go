@@ -2,6 +2,7 @@ package httpapi_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -192,6 +193,7 @@ type summaryJSON struct {
 	ResourceGroupCount int    `json:"resource_group_count"`
 	RepositoryCount    int    `json:"repository_count"`
 	RecipientCount     int    `json:"recipient_count"`
+	AlertCount         int    `json:"alert_count"`
 }
 
 // coreBody is the JSON of a create or core update; a nil list is sent as
@@ -273,6 +275,53 @@ func TestListUnassignedFirstWithCounts(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("projects = %+v, want %+v", got, want)
+	}
+}
+
+func TestListAlertCount(t *testing.T) {
+	e := newEnv(t)
+	shop := e.create("Shop", nil, nil)
+	for i, project := range []int64{projects.UnassignedID, projects.UnassignedID, shop.ID} {
+		err := e.db.Write(t.Context(), func(ctx context.Context) error {
+			q, err := e.db.WriteTx(ctx)
+			if err != nil {
+				return err
+			}
+			_, err = q.ExecContext(ctx, `INSERT INTO investigations
+				(project_id, source, dedupe_key, severity, title, incident_ref, opened_at, last_event_at)
+				VALUES (?, 'newrelic', printf('%064d', ?), 'high', 'High error rate', 'ref', 0, 0)`, project, i)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("insert investigation: %v", err)
+		}
+	}
+	e.create("Quiet", nil, nil)
+
+	res := e.do(&member, http.MethodGet, "/api/projects", "")
+	if res.status != http.StatusOK {
+		t.Fatalf("status = %d; body %s", res.status, res.body)
+	}
+	raw := decode[struct {
+		Projects []map[string]json.RawMessage `json:"projects"`
+	}](t, res).Projects
+	want := map[string]string{"Unassigned": "2", "Shop": "1", "Quiet": "0"}
+	if len(raw) != len(want) {
+		t.Fatalf("projects = %s", res.body)
+	}
+	for _, p := range raw {
+		var name string
+		if err := json.Unmarshal(p["name"], &name); err != nil {
+			t.Fatalf("name: %v; body %s", err, res.body)
+		}
+		got, ok := p["alert_count"]
+		if !ok {
+			t.Errorf("project %q has no alert_count; body %s", name, res.body)
+			continue
+		}
+		if string(got) != want[name] {
+			t.Errorf("project %q alert_count = %s, want %s", name, got, want[name])
+		}
 	}
 }
 
