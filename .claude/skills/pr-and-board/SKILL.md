@@ -52,11 +52,11 @@ gh pr create --base main --assignee daniel-vuky \
 | `area:auth` | Allowlist, roles, Google sign-in, OAuth 2.1 server, API keys, webhook tokens (0002: 1–11, 13–14; 0007; 0011; 0012: 3, 5–9; 0013: 8–9; 0014: 4, 8–9) |
 | `area:mcp` | Public `/mcp` docs tools (0002: 12; 0014: 1–7, 10) and the investigator's internal MCP endpoint (0003: 2–3) |
 | `area:knowledge` | Document upload, extraction, FTS5 search (0001: 9; 0008; 0010; 0014: 6) |
-| `area:monitoring` | Projects, severity, webhook ingest and dedupe (0001: 7, 8, 10; 0012: 1–4) |
+| `area:monitoring` | Projects, severity, webhook ingest and dedupe (0001: 7, 8, 10; 0012: 1–4; 0015: 1–12) |
 | `area:cve` | OSV scanning and stacks (0001: 11) |
 | `area:investigation` | Investigator modes, cli lockdown, secret filter, reports, budgets, runs (0003; 0012: 10–13; 0013: 1–7) |
 | `area:notify` | SMTP and Google Chat (0001: 12) |
-| `area:ui` | React SPA (0001: 13; 0012: 14–15; 0014: 11) |
+| `area:ui` | React SPA (0001: 13; 0012: 14–15; 0014: 11; 0015: 13) |
 | `area:platform` | Binary shape, HTTP, SQLite, backups, retention, scheduler (0001: 1–6) |
 | `area:delivery` | Toolchain, images, CI, install and updater (0001: 14–15) |
 | `adr` | Adds or changes an ADR (with `documentation`) |

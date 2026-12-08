@@ -4,7 +4,7 @@ Date: 2026-12-01
 
 ## Status
 
-Amended by [0013](0013-refine-the-secret-filter-rules-and-hook-path-redaction.md)
+Amended by [0013](0013-refine-the-secret-filter-rules-and-hook-path-redaction.md) and [0015](0015-set-conventions-for-alert-ingest.md)
 
 Clarifies [0001](0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) §7 and §10, [0002](0002-sign-in-with-google-and-an-embedded-oauth-server.md) §14, [0003](0003-investigate-through-a-locked-down-tool-surface.md) §5 and [0004](0004-settle-open-points-in-adrs-0001-0003.md) §2. Amends [0007](0007-set-conventions-for-web-sign-in-and-sessions.md) §6 (two optional members of the error envelope) and [0008](0008-set-conventions-for-documents.md) §3 (the meaning of `409 duplicate`). Applies [0006](0006-set-conventions-for-the-job-scheduler.md) §7, 0007 §1 and 0008 (error codes), and decides the `/hooks` bodies that [0009](0009-set-a-read-deadline-for-api-request-bodies-and-drain-refused-ones.md) §1 leaves to the route.
 
