@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/daniel-vuky/ops-copilot/internal/monitoring"
 )
@@ -158,7 +159,7 @@ func TestParseValid(t *testing.T) {
 			alert("inc-1", monitoring.SeverityHigh, monitoring.StateResolved, "Title", "app-1")},
 		{"state ClOsEd", payload(t, "state", "ClOsEd"),
 			alert("inc-1", monitoring.SeverityHigh, monitoring.StateResolved, "Title", "app-1")},
-		{"state with long s is not folded", payload(t, "state", "CLOſED"),
+		{"state with long s is not folded", payload(t, "state", "CLO\u017fED"),
 			alert("inc-1", monitoring.SeverityHigh, monitoring.StateFiring, "Title", "app-1")},
 		{"state CLOSED with space is firing", payload(t, "state", "CLOSED "),
 			alert("inc-1", monitoring.SeverityHigh, monitoring.StateFiring, "Title", "app-1")},
@@ -174,8 +175,8 @@ func TestParseValid(t *testing.T) {
 			alert("inc-1", monitoring.SeverityLow, monitoring.StateFiring, "Title", "app-1")},
 		{"id of 1024 bytes", payload(t, "id", id1024),
 			alert(id1024, monitoring.SeverityHigh, monitoring.StateFiring, "Title", "app-1")},
-		{"id byte for byte", payload(t, "id", "  Inc-É \t"),
-			alert("  Inc-É \t", monitoring.SeverityHigh, monitoring.StateFiring, "Title", "app-1")},
+		{"id byte for byte", payload(t, "id", "  Inc-\u00c9 \t"),
+			alert("  Inc-\u00c9 \t", monitoring.SeverityHigh, monitoring.StateFiring, "Title", "app-1")},
 		{"title absent", payload(t, "title", absent),
 			alert("inc-1", monitoring.SeverityHigh, monitoring.StateFiring, "", "app-1")},
 		{"title null", payload(t, "title", nil),
@@ -204,6 +205,12 @@ func TestParseValid(t *testing.T) {
 		{"member names are case-sensitive", []byte(
 			`{"id":"inc-1","priority":"LOW","state":"CLOSED","Title":"no","ImpactedEntities":["no"]}`),
 			alert("inc-1", monitoring.SeverityLow, monitoring.StateResolved, "")},
+		{"id with an invalid byte", []byte("{\"id\":\"a\xffb\",\"priority\":\"HIGH\",\"state\":\"ACTIVATED\"}"),
+			alert("a\ufffdb", monitoring.SeverityHigh, monitoring.StateFiring, "")},
+		{"id with a lone surrogate escape", []byte(`{"id":"a\ud800b","priority":"HIGH","state":"ACTIVATED"}`),
+			alert("a\ufffdb", monitoring.SeverityHigh, monitoring.StateFiring, "")},
+		{"repeated member, last counts", []byte(`{"id":"first","id":"second","priority":"HIGH","state":"ACTIVATED"}`),
+			alert("second", monitoring.SeverityHigh, monitoring.StateFiring, "")},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -256,7 +263,7 @@ func refusals(tb testing.TB, v string) []struct {
 		{"priority empty", payload(tb, "priority", ""), "priority"},
 		{"priority P1", payload(tb, "priority", "P1"), "priority"},
 		{"priority planted", payload(tb, "priority", v), "priority"},
-		{"priority with long s", payload(tb, "priority", "HIGHſ"), "priority"},
+		{"priority with long s", payload(tb, "priority", "HIGH\u017f"), "priority"},
 		{"priority with space", payload(tb, "priority", " HIGH"), "priority"},
 		{"state missing", payload(tb, "state", absent), "state"},
 		{"state null", payload(tb, "state", nil), "state"},
@@ -358,8 +365,8 @@ func TestEqualFoldASCII(t *testing.T) {
 		{"ClOsEd", "CLOSED", true},
 		{"", "", true},
 		{"CLOSED", "CLOSE", false},
-		{"CLOſED", "CLOSED", false},
-		{"KEY", "KEY", false},
+		{"CLO\u017fED", "CLOSED", false},
+		{"\u212aEY", "KEY", false},
 		{"@", "`", false},
 		{"[", "{", false},
 	}
@@ -399,6 +406,14 @@ func FuzzParse(f *testing.F) {
 		}
 		if got.State != monitoring.StateFiring && got.State != monitoring.StateResolved {
 			t.Errorf("accepted state %q", got.State)
+		}
+		if !utf8.ValidString(got.IncidentID) || !utf8.ValidString(got.Title) {
+			t.Error("accepted alert holds invalid UTF-8")
+		}
+		for _, r := range got.Resources {
+			if !utf8.ValidString(r) {
+				t.Error("accepted resource holds invalid UTF-8")
+			}
 		}
 	})
 }

@@ -125,13 +125,14 @@ func resourceGroups(raw json.RawMessage) []string {
 	return names
 }
 
-// resourceGroup returns segment 4 of an ARM id split at "/" when segment 1
-// is "subscriptions" and segment 3 is "resourceGroups", both ASCII case
-// ignored (ADR 0015 §5).
+// resourceGroup returns segment 4 of an ARM id split at "/" when segment 0
+// is empty, segment 1 is "subscriptions" and segment 3 is "resourceGroups",
+// both ASCII case ignored (ADR 0015 §5).
 func resourceGroup(id string) (string, bool) {
 	// At most 6 parts: segments 0 to 4, then the rest of the id.
 	seg := strings.SplitN(id, "/", 6)
-	if len(seg) < 5 || !equalFoldASCII(seg[1], segSubscriptions) || !equalFoldASCII(seg[3], segResourceGroups) {
+	if len(seg) < 5 || seg[0] != "" ||
+		!equalFoldASCII(seg[1], segSubscriptions) || !equalFoldASCII(seg[3], segResourceGroups) {
 		return "", false
 	}
 	return seg[4], true

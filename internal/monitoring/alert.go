@@ -42,7 +42,9 @@ const (
 // Alert is what a Parser reads from one alert payload (ADR 0015 §4–§6).
 type Alert struct {
 	// IncidentID is the source's incident id, byte for byte: never
-	// trimmed or case folded (ADR 0015 §8).
+	// trimmed or case folded (ADR 0015 §8). It is the decoded JSON string:
+	// encoding/json reads a byte that is not valid UTF-8, or a lone
+	// surrogate escape, as U+FFFD, so it is always valid UTF-8.
 	IncidentID string
 	Severity   Severity
 	State      State
@@ -57,8 +59,9 @@ type Alert struct {
 // in the order body, schemaId (Azure only), incident id, severity, state,
 // and the first failure is returned as an *InvalidPayloadError. Whenever
 // the body is a JSON object, IncidentID and Title are filled when those
-// members are JSON strings, even over a bound or alongside an error. A
-// Parser never returns text taken from raw in an error (ADR 0015 §12).
+// members are JSON strings, even over a bound or alongside an error.
+// When a member is repeated, the last one counts. A Parser never returns
+// text taken from raw in an error (ADR 0015 §12).
 type Parser func(raw []byte) (Alert, error)
 
 // ErrInvalidPayload matches every error a Parser returns: the payload is

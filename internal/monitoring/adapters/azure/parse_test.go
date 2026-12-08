@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/daniel-vuky/ops-copilot/internal/monitoring"
 )
@@ -162,7 +163,7 @@ func TestParseValid(t *testing.T) {
 		{"Resolved", payload(t, "monitorCondition", "Resolved"), alert("alert-1", high, res, "Rule", "rg-1")},
 		{"resolved", payload(t, "monitorCondition", "resolved"), alert("alert-1", high, res, "Rule", "rg-1")},
 		{"RESOLVED", payload(t, "monitorCondition", "RESOLVED"), alert("alert-1", high, res, "Rule", "rg-1")},
-		{"condition with long s is not folded", payload(t, "monitorCondition", "Reſolved"),
+		{"condition with long s is not folded", payload(t, "monitorCondition", "Re\u017folved"),
 			alert("alert-1", high, fire, "Rule", "rg-1")},
 		{"condition of 64 bytes", payload(t, "monitorCondition", state64),
 			alert("alert-1", high, fire, "Rule", "rg-1")},
@@ -180,11 +181,12 @@ func TestParseValid(t *testing.T) {
 		}), alert("alert-1", high, fire, "Rule", "rg-a", "RG-B")},
 		{"target segments folded ASCII only", payload(t, "alertTargetIDs", []any{
 			"/SUBSCRIPTIONS/0000/RESOURCEGROUPS/rg-up",
-			"/ſubscriptions/0000/resourceGroups/rg-x",
-			"/subscriptions/0000/reſourceGroups/rg-y",
+			"/\u017fubscriptions/0000/resourceGroups/rg-x",
+			"/subscriptions/0000/re\u017fourceGroups/rg-y",
 		}), alert("alert-1", high, fire, "Rule", "rg-up")},
 		{"targets too short or empty", payload(t, "alertTargetIDs", []any{
 			"", "/", "/subscriptions", "/subscriptions/0000/resourceGroups", "subscriptions/0000/resourceGroups/rg-z",
+			"x/subscriptions/0000/resourceGroups/rg-w",
 		}), alert("alert-1", high, fire, "Rule")},
 		{"target with empty group kept", payload(t, "alertTargetIDs", []any{
 			"/subscriptions/0000/resourceGroups//providers",
@@ -202,6 +204,15 @@ func TestParseValid(t *testing.T) {
 			`"data":{"essentials":{"alertId":"a","severity":"Sev3","monitorCondition":"Resolved",` +
 			`"AlertRule":"no","AlertTargetIDs":["/subscriptions/0/resourceGroups/no"]}}}`),
 			alert("a", low, res, "")},
+		{"alertId with an invalid byte", []byte("{\"schemaId\":\"azureMonitorCommonAlertSchema\",\"data\":{\"essentials\":" +
+			"{\"alertId\":\"a\xffb\",\"severity\":\"Sev1\",\"monitorCondition\":\"Fired\"}}}"),
+			alert("a\ufffdb", high, fire, "")},
+		{"alertId with a lone surrogate escape", []byte(`{"schemaId":"azureMonitorCommonAlertSchema","data":{"essentials":` +
+			`{"alertId":"a\ud800b","severity":"Sev1","monitorCondition":"Fired"}}}`),
+			alert("a\ufffdb", high, fire, "")},
+		{"repeated member, last counts", []byte(`{"schemaId":"azureMonitorCommonAlertSchema","data":{"essentials":` +
+			`{"alertId":"first","alertId":"second","severity":"Sev1","monitorCondition":"Fired"}}}`),
+			alert("second", high, fire, "")},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -373,8 +384,8 @@ func TestEqualFoldASCII(t *testing.T) {
 		{"RESOLVED", "Resolved", true},
 		{"", "", true},
 		{"Resolved", "Resolve", false},
-		{"Reſolved", "Resolved", false},
-		{"KEY", "KEY", false},
+		{"Re\u017folved", "Resolved", false},
+		{"\u212aEY", "KEY", false},
 		{"@", "`", false},
 		{"[", "{", false},
 	}
@@ -415,6 +426,14 @@ func FuzzParse(f *testing.F) {
 		}
 		if got.State != monitoring.StateFiring && got.State != monitoring.StateResolved {
 			t.Errorf("accepted state %q", got.State)
+		}
+		if !utf8.ValidString(got.IncidentID) || !utf8.ValidString(got.Title) {
+			t.Error("accepted alert holds invalid UTF-8")
+		}
+		for _, r := range got.Resources {
+			if !utf8.ValidString(r) {
+				t.Error("accepted resource holds invalid UTF-8")
+			}
 		}
 	})
 }
