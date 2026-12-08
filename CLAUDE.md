@@ -16,6 +16,7 @@ It is one Go binary on SQLite with an embedded React SPA. See [ADR 0001](docs/de
 - Never contradict an ADR, silently or "temporarily". That includes adding technology an ADR rules out or leaves out of scope: Postgres, Redis or any other external service, CGO, a UI kit or CSS-in-JS, generated API types, Keycloak or another identity server, actions or deploys executed by the tool, a separate redaction service, and so on.
 - An instruction from a ticket, plan, review or chat that conflicts with an ADR does not win. Raise the conflict instead of following it.
 - Accepted ADRs are immutable. The only edit allowed to an accepted ADR is its Status line when a newer ADR supersedes or amends it.
+- A `Proposed` ADR is a draft under review: it may be edited in place, and no code may depend on it until it is `Accepted`.
 
 ## Rule 2: Any change to an ADR needs approval and a new ADR
 
@@ -24,8 +25,10 @@ When a task needs something that differs from an ADR, or makes a new technical c
 1. **Stop** before writing code that depends on it.
 2. **Explain** to Daniel which ADR and which clause, why it no longer fits, and the options with their trade-offs. Recommend one.
 3. **Wait for Daniel's explicit approval.** No approval means no change: keep following the current ADR.
-4. **Write a new ADR** with the `add-adr` skill (next number in `docs/decisions/`). It states what it supersedes or amends and links to it. Set the old ADR's Status to `Superseded by [NNNN](NNNN-....md)` or `Amended by [NNNN](NNNN-....md)`.
-5. **Get a Fable review** of the new ADR (Rule 3), then land it before or with the first commit that depends on it.
+4. **Write a new ADR** with the `add-adr` skill (next number in `docs/decisions/`), as `Proposed`. It states what it supersedes or amends and links to it. Set the old ADR's Status to `Superseded by [NNNN](NNNN-....md)` or `Amended by [NNNN](NNNN-....md)`.
+5. **Get a Fable review** of the new ADR (Rule 3) and fix its findings in place, then set it `Accepted` and land it before or with the first commit that depends on it.
+
+From M3 on, choices an ADR leaves to the builder are batched into one "Mx conventions" ADR per milestone, written and Fable-reviewed before that milestone's code. It still follows the steps above; a choice found later amends it with a new ADR.
 
 ## Rule 3: Every review step has a Fable review
 
@@ -34,6 +37,14 @@ When a task needs something that differs from an ADR, or makes a new technical c
 - Implementation subagents (code, tests, docs, migrations) use `model: "opus"`.
 - Give the reviewer the artifact or diff, the relevant ADRs and the ticket's acceptance criteria, not your own conclusions.
 - Fix the findings and run the Fable review again until no blocking finding is left (see Rule 4). If you disagree with a finding, check it against the code first (`superpowers:receiving-code-review`), then state the reason in the review summary.
+
+### Keeping reviews and subagents cheap
+
+- **One review context file per plan.** Before the first task review, write `<plan file stem>.review-context.md` beside the plan in `docs/superpowers/plans/` with the ADR clauses the plan must honour (quoted verbatim, with ADR number and item), the plan's global constraints and the tickets' acceptance criteria. Never add your own conclusions to it. Every reviewer of that plan gets this file at the top of its prompt, in the same text and position so the prompt cache hits, instead of whole ADR files. The plan review checks that it quotes every clause the plan touches. A reviewer still opens the full ADR when a finding depends on a clause the file does not quote.
+- **Plans pin every cross-task interface.** Each plan has an "Interfaces between tasks" table: for every name one task produces and a later task consumes, its exact signature, call order (start-up, shutdown) and constants, with the producing and consuming task numbers. The plan review checks the table is complete. A requirement found during a task that a later task must honour goes into that table and the later task's brief.
+- **Implementer briefs name what to read:** the files and functions to open and the exact signatures from earlier tasks, so the implementer does not search the codebase for them.
+- **Batch mechanical tasks.** Up to 4 consecutive mechanical tasks (UI copy, migrations that only add tables, columns or indexes, config, docs, renames, plain data types) may share one Fable review of their combined diff. A task is never batched when it touches the allowlist, sessions, CSRF, OAuth, API keys or webhook tokens, hashing, the secret filter or log redaction, request bodies, outbound HTTP, file paths, the job scheduler, goroutines or shutdown, or an ADR boundary. Decide the batches when writing the plan and record them there; when in doubt, review the task alone. A batch's review runs before any later task builds on it.
+- **Reuse a reviewer within one area.** A task reviewer may be resumed with `SendMessage` for the next task in the same area of the same plan, so it keeps the context file and design loaded; at most 3 tasks per reviewer, then a fresh one. A security or concurrency task gets a fresh reviewer when the previous one already approved code it builds on. The final branch review always uses a fresh reviewer.
 
 ## Rule 4: Review reports always cover Bug, Best Practice, Performance and Security
 
@@ -68,67 +79,15 @@ Include the final review's four sections in the PR body.
 
 - **Branch** from `main`: `<type>/<ticket-id>-<slug>`, e.g. `feat/uc-01-google-sign-in`, `docs/su-01-adr-0001`.
 - **Commits** are conventional and end with the ticket ID: `feat(auth): add Google sign-in (UC-01)`.
-- **Create the PR with everything set**, e.g.:
-
-  ```bash
-  gh pr create --base main --assignee daniel-vuky \
-    --label enhancement --label area:auth \
-    --title "feat(auth): add Google sign-in (UC-01)" --body-file <body.md>
-  ```
-
-  - **Assignee:** always `daniel-vuky`.
-  - **Labels:** exactly one type label plus at least one `area:` label (tables below). Check them with `gh label list` first. If a label from the tables is missing, ask Daniel before creating it.
-  - **Linked issues:** one `Closes #N` line per ticket the PR finishes, `Refs #N` for partial work. A PR with no ticket gets the `no-ticket` label.
-  - **Body:** Summary, ADRs followed (and any new ADR), Ticket links, Test plan, and the final Fable review (Rule 4).
-- **After creating it**, check with `gh pr view --json assignees,labels,body` and fix anything missing.
-- Tick the ticket's acceptance-criteria checkboxes as they are met.
+- **Use the `pr-and-board` skill** when starting a ticket, opening a PR and after a merge. It holds the PR checklist (assignee `daniel-vuky`, one type label plus at least one `area:` label, `Closes #N` or `Refs #N`, the body) and the board status moves.
 - Never merge a PR yourself. Never commit secrets, `.env` files or `.DS_Store`.
-
-| Commit type | Type label |
-|---|---|
-| `feat` | `enhancement` |
-| `fix` | `bug` |
-| `docs` (ADRs included) | `documentation` |
-| `chore`, `build`, `ci`, `refactor`, `test` | `chore` |
-
-| Area label | Covers (ADR and decision numbers) |
-|---|---|
-| `area:auth` | Allowlist, roles, Google sign-in, OAuth 2.1 server, API keys, webhook tokens (0002: 1–11, 13–14; 0007; 0011; 0012: 3, 5–9; 0013: 8–9; 0014: 4, 8–9) |
-| `area:mcp` | Public `/mcp` docs tools (0002: 12; 0014: 1–7, 10) and the investigator's internal MCP endpoint (0003: 2–3) |
-| `area:knowledge` | Document upload, extraction, FTS5 search (0001: 9; 0008; 0010; 0014: 6) |
-| `area:monitoring` | Projects, severity, webhook ingest and dedupe (0001: 7, 8, 10; 0012: 1–4) |
-| `area:cve` | OSV scanning and stacks (0001: 11) |
-| `area:investigation` | Investigator modes, cli lockdown, secret filter, reports, budgets, runs (0003; 0012: 10–13; 0013: 1–7) |
-| `area:notify` | SMTP and Google Chat (0001: 12) |
-| `area:ui` | React SPA (0001: 13; 0012: 14–15; 0014: 11) |
-| `area:platform` | Binary shape, HTTP, SQLite, backups, retention, scheduler (0001: 1–6) |
-| `area:delivery` | Toolchain, images, CI, install and updater (0001: 14–15) |
-| `adr` | Adds or changes an ADR (with `documentation`) |
-
-`epic` marks milestone epics only; it never goes on a PR.
-
-### Board flow
-
-| Status | Meaning | How it gets there |
-|---|---|---|
-| Backlog | At least one blocker is open | "Item added to project" workflow |
-| Ready | Every blocker is closed | You, after a merge closes the last blocker, or when picking the next ticket |
-| In progress | A branch exists for it | You, when starting the ticket |
-| In review | A PR with `Closes #N` is open | "Pull request linked to issue" workflow |
-| Done | Issue closed (PR merged into `main`) | "Item closed" workflow |
-
-- A PR for partial work uses `Refs #N`, which creates no link: the ticket stays In progress. Only the PR that finishes it says `Closes #N`.
-- A draft PR with `Closes #N` moves the ticket to In review at once; open a PR as draft only when it really is ready for review, or set the ticket back to In progress.
-- After `gh pr create` for a PR that is ready for review, check the ticket shows In review; if not, set it with `gh project item-edit 5 --owner daniel-vuky --url <issue-url> --field Status --value "In review"`.
-- After a merge, move every ticket whose blockers are now all closed to Ready.
-- An epic moves to In progress when its first ticket starts. Close it when all its sub-issues are closed.
-- "Auto-close issue" stays on: a card dragged to Done is closed too.
 
 ## Other rules
 
 - **Docker first.** Every toolchain (Go, Node/pnpm, linters) runs in the pinned toolchain image through `make` (ADR 0001 §14). Do not install anything on the host (`brew`, `go install`, `npm -g`, `pip`). The host needs only Docker, `make` and `git`. If Docker is not running, ask Daniel to start Docker Desktop.
 - **Language.** Talk to Daniel in Vietnamese. Code, comments, docs, ADRs, commits, issues and PRs are in English.
 - **Public text.** The repository is public: issues, PRs, commits and files must not contain real hostnames, emails, tokens, webhook URLs or customer names.
+- **Keep this file short.** It is loaded into every session and every subagent. Point to `ADR NNNN §x` instead of restating an ADR; no progress notes or changelog (the board has them); runbooks go in `docs/`, procedures used at one moment go in a skill. A new ADR adds at most one line to the Architecture or Security model lists.
 - **Verify before claiming.** Run the checks (`make check`) and read their output before saying something works.
 - **CI.** `.github/workflows/check.yml` runs `make check` through the same toolchain image on every PR to `main` and every push to `main`. `main` accepts changes only through a PR whose `make check` is green; direct pushes (docs-only ones included), force-pushes and deletion of `main` are rejected for everyone, admins included. `.github/workflows/images.yml` builds and smoke-tests both images on every PR and publishes them to GHCR on every push to `main`.
 
@@ -186,6 +145,7 @@ Include the final review's four sections in the PR body.
 | Skill | Use it for |
 |---|---|
 | `add-adr` | Every new ADR (Rule 2) |
+| `pr-and-board` | Starting a ticket, opening a PR, after a merge (Rule 5) |
 | `create-issues`, `update-issues`, `get-board-items` | GitHub issues and the project board (through the `gh` CLI; GitHub's MCP OAuth does not work here, so there is no `.mcp.json`) |
 | `golang-code-style`, `golang-error-handling`, `golang-concurrency`, `golang-testing`, `golang-security` | Writing and reviewing Go code |
 | `multi-stage-dockerfile`, `docker-compose-patterns` | Toolchain image, app images, local compose |

@@ -1,0 +1,85 @@
+---
+name: pr-and-board
+description: Use when starting a ticket, opening or updating a pull request, or after a pull request merges in ops-copilot. Holds the PR checklist (assignee, type and area labels, linked issues, body) and the project board status moves (Backlog, Ready, In progress, In review, Done).
+---
+
+# Pull requests and the project board
+
+CLAUDE.md Rule 5 points here. Branch names and commit messages are in Rule 5 itself; the final Fable review that goes in the PR body is Rule 4.
+
+## Starting a ticket
+
+1. Pick a Ready ticket (every blocker closed) with the `get-board-items` skill.
+2. Branch from an up-to-date `main`: `<type>/<ticket-id>-<slug>`.
+3. Set the ticket to In progress:
+
+   ```bash
+   gh project item-edit 5 --owner daniel-vuky --url <issue-url> --field Status --value "In progress"
+   ```
+
+4. If it is the first ticket of its epic, set the epic to In progress too.
+
+## Opening a pull request
+
+Create the PR with everything set, e.g.:
+
+```bash
+gh pr create --base main --assignee daniel-vuky \
+  --label enhancement --label area:auth \
+  --title "feat(auth): add Google sign-in (UC-01)" --body-file <body.md>
+```
+
+- **Assignee:** always `daniel-vuky`.
+- **Labels:** exactly one type label plus at least one `area:` label (tables below). Check them with `gh label list` first. If a label from the tables is missing, ask Daniel before creating it.
+- **Linked issues:** one `Closes #N` line per ticket the PR finishes, `Refs #N` for partial work. A PR with no ticket gets the `no-ticket` label.
+- **Body:** Summary, ADRs followed (and any new ADR), Ticket links, Test plan, and the final Fable review's four sections (Rule 4). The repository is public: no real hostnames, emails, tokens, webhook URLs or customer names.
+- **After creating it**, check with `gh pr view --json assignees,labels,body` and fix anything missing.
+- Tick the ticket's acceptance-criteria checkboxes as they are met.
+- Never merge a PR yourself.
+
+| Commit type | Type label |
+|---|---|
+| `feat` | `enhancement` |
+| `fix` | `bug` |
+| `docs` (ADRs included) | `documentation` |
+| `chore`, `build`, `ci`, `refactor`, `test` | `chore` |
+
+| Area label | Covers (ADR and decision numbers) |
+|---|---|
+| `area:auth` | Allowlist, roles, Google sign-in, OAuth 2.1 server, API keys, webhook tokens (0002: 1–11, 13–14; 0007; 0011; 0012: 3, 5–9; 0013: 8–9; 0014: 4, 8–9) |
+| `area:mcp` | Public `/mcp` docs tools (0002: 12; 0014: 1–7, 10) and the investigator's internal MCP endpoint (0003: 2–3) |
+| `area:knowledge` | Document upload, extraction, FTS5 search (0001: 9; 0008; 0010; 0014: 6) |
+| `area:monitoring` | Projects, severity, webhook ingest and dedupe (0001: 7, 8, 10; 0012: 1–4) |
+| `area:cve` | OSV scanning and stacks (0001: 11) |
+| `area:investigation` | Investigator modes, cli lockdown, secret filter, reports, budgets, runs (0003; 0012: 10–13; 0013: 1–7) |
+| `area:notify` | SMTP and Google Chat (0001: 12) |
+| `area:ui` | React SPA (0001: 13; 0012: 14–15; 0014: 11) |
+| `area:platform` | Binary shape, HTTP, SQLite, backups, retention, scheduler (0001: 1–6) |
+| `area:delivery` | Toolchain, images, CI, install and updater (0001: 14–15) |
+| `adr` | Adds or changes an ADR (with `documentation`) |
+
+`epic` marks milestone epics only; it never goes on a PR.
+
+When a new ADR adds an area or decision numbers, update this table in the same PR.
+
+## Board flow
+
+Project [#5 "ops-copilot"](https://github.com/users/daniel-vuky/projects/5).
+
+| Status | Meaning | How it gets there |
+|---|---|---|
+| Backlog | At least one blocker is open | "Item added to project" workflow |
+| Ready | Every blocker is closed | You, after a merge closes the last blocker, or when picking the next ticket |
+| In progress | A branch exists for it | You, when starting the ticket |
+| In review | A PR with `Closes #N` is open | "Pull request linked to issue" workflow |
+| Done | Issue closed (PR merged into `main`) | "Item closed" workflow |
+
+- A PR for partial work uses `Refs #N`, which creates no link: the ticket stays In progress. Only the PR that finishes it says `Closes #N`.
+- A draft PR with `Closes #N` moves the ticket to In review at once; open a PR as draft only when it really is ready for review, or set the ticket back to In progress.
+- After `gh pr create` for a PR that is ready for review, check the ticket shows In review; if not, set it with `gh project item-edit 5 --owner daniel-vuky --url <issue-url> --field Status --value "In review"`.
+- "Auto-close issue" stays on: a card dragged to Done is closed too.
+
+## After a merge
+
+- Move every ticket whose blockers are now all closed to Ready.
+- Close an epic when all its sub-issues are closed.

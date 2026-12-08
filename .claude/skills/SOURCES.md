@@ -2,6 +2,12 @@
 
 Where each project skill came from, so it can be updated or audited later. All of them were moved from the earlier `opts-copilot` repository on 2026-11-27.
 
+## Written for this repository
+
+| Skill | Notes |
+|---|---|
+| pr-and-board | Moved out of CLAUDE.md Rule 5 on 2026-12-08: PR checklist, label tables, board flow |
+
 ## Copied from sales-and-ordering-guide (internal)
 
 | Skill | Notes |
