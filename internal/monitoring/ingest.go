@@ -86,8 +86,11 @@ type ingestEvent struct {
 	src  Source
 	kind projects.ResourceKind
 	// key is the dedupe key over the raw incident id (ADR 0015 §8).
-	key   string
-	alert Alert
+	key      string
+	state    State
+	severity Severity
+	// resources are the raw resource names; they go to MatchAlert only.
+	resources []string
 	// title and ref are the display text, from the filtered payload.
 	title, ref string
 	// payload is the filtered JSON stored with the event.
@@ -141,13 +144,15 @@ func (s *Service) Ingest(ctx context.Context, src Source, raw []byte) (Result, e
 	shown, _ := parse(payload)
 
 	ev := ingestEvent{
-		src:     src,
-		kind:    kind,
-		key:     dedupeKey(src, alert.IncidentID),
-		alert:   alert,
-		title:   cutChars(displayText(shown.Title), maxTitleChars),
-		ref:     cutBytes(displayText(shown.IncidentID), maxIncidentRefBytes),
-		payload: payload,
+		src:       src,
+		kind:      kind,
+		key:       dedupeKey(src, alert.IncidentID),
+		state:     alert.State,
+		severity:  alert.Severity,
+		resources: alert.Resources,
+		title:     cutChars(displayText(shown.Title), maxTitleChars),
+		ref:       cutBytes(displayText(shown.IncidentID), maxIncidentRefBytes),
+		payload:   payload,
 	}
 	var res Result
 	err = s.tx.Write(ctx, func(ctx context.Context) error {
@@ -167,8 +172,8 @@ func (s *Service) Ingest(ctx context.Context, src Source, raw []byte) (Result, e
 func (s *Service) apply(ctx context.Context, ev ingestEvent) (Result, error) {
 	now := s.clock.Now()
 	event := investigations.Event{
-		State:    ev.alert.State,
-		Severity: ev.alert.Severity,
+		State:    ev.state,
+		Severity: ev.severity,
 		At:       now,
 		Payload:  ev.payload,
 	}
@@ -181,16 +186,16 @@ func (s *Service) apply(ctx context.Context, ev ingestEvent) (Result, error) {
 			return Result{}, err
 		}
 		out := OutcomeAttached
-		if ev.alert.State == StateResolved {
+		if ev.state == StateResolved {
 			out = OutcomeResolved
 		}
 		return Result{Outcome: out, InvestigationID: inv.ID}, nil
 	}
-	if ev.alert.State == StateResolved {
+	if ev.state == StateResolved {
 		return Result{Outcome: OutcomeDropped}, nil
 	}
 
-	projectID, err := s.projects.MatchAlert(ctx, ev.kind, ev.alert.Resources)
+	projectID, err := s.projects.MatchAlert(ctx, ev.kind, ev.resources)
 	if err != nil {
 		return Result{}, err
 	}
@@ -198,7 +203,7 @@ func (s *Service) apply(ctx context.Context, ev ingestEvent) (Result, error) {
 		ProjectID:   projectID,
 		Source:      string(ev.src),
 		DedupeKey:   ev.key,
-		Severity:    ev.alert.Severity,
+		Severity:    ev.severity,
 		Title:       ev.title,
 		IncidentRef: ev.ref,
 		OpenedAt:    now,

@@ -2,6 +2,7 @@ package monitoring_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -34,6 +35,8 @@ type fakeRepo struct {
 	hasFound bool
 	// err is returned by every method when set.
 	err error
+	// openErr and attachErr are returned by Open and Attach when set.
+	openErr, attachErr error
 	// nextID is the id Open returns.
 	nextID int64
 
@@ -67,15 +70,15 @@ func (r *fakeRepo) FindRecent(_ context.Context, key string, since time.Time) (i
 
 func (r *fakeRepo) Open(_ context.Context, inv investigations.Investigation, first investigations.Event) (int64, error) {
 	r.opened = append(r.opened, openCall{inv: inv, first: first})
-	if r.err != nil {
-		return 0, r.err
+	if err := cmp.Or(r.openErr, r.err); err != nil {
+		return 0, err
 	}
 	return r.nextID, nil
 }
 
 func (r *fakeRepo) Attach(_ context.Context, id int64, ev investigations.Event) error {
 	r.attached = append(r.attached, attachCall{id: id, ev: ev})
-	return r.err
+	return cmp.Or(r.attachErr, r.err)
 }
 
 func (r *fakeRepo) Get(context.Context, int64) (investigations.Investigation, bool, error) {
@@ -438,7 +441,7 @@ func TestIngestDropsUnmatchedResolve(t *testing.T) {
 
 	t.Run("long multibyte id with line breaks", func(t *testing.T) {
 		e := newIngestEnv(t, fakeParse)
-		id := "a\nb\u0085c" + strings.Repeat("\u65e5", 98)
+		id := "a\nb\u0085cd" + strings.Repeat("\u65e5", 98)
 		if len(id) < 300 {
 			t.Fatalf("id is %d bytes, want at least 300", len(id))
 		}
@@ -452,10 +455,10 @@ func TestIngestDropsUnmatchedResolve(t *testing.T) {
 		}
 		rec := e.oneLogLine(t)
 		ref, _ := rec["incident_ref"].(string)
-		if len(ref) > 128 || !utf8.ValidString(ref) {
-			t.Errorf("incident_ref is %d bytes, valid %v; want at most 128 and valid UTF-8", len(ref), utf8.ValidString(ref))
+		if len(ref) != 126 || !utf8.ValidString(ref) {
+			t.Errorf("incident_ref is %d bytes, valid %v; want 126 and valid UTF-8", len(ref), utf8.ValidString(ref))
 		}
-		if !strings.HasPrefix(ref, "a b c\u65e5") || strings.ContainsAny(ref, "\n\u0085") {
+		if !strings.HasPrefix(ref, "a b cd\u65e5") || strings.ContainsAny(ref, "\n\u0085") {
 			t.Errorf("incident_ref = %q, want the sanitised id", ref)
 		}
 	})
@@ -591,6 +594,8 @@ func TestIngestErrors(t *testing.T) {
 	storeErr := errors.New("store failed")
 	tests := []struct {
 		name string
+		// src is the source ingested; "" means SourceNewRelic.
+		src monitoring.Source
 		// deps changes the ServiceDeps before NewService.
 		deps func(d *monitoring.ServiceDeps)
 		// setup changes the fakes.
@@ -629,6 +634,28 @@ func TestIngestErrors(t *testing.T) {
 			wantIs: storeErr,
 		},
 		{
+			name:   "open fails",
+			setup:  func(e *ingestEnv) { e.repo.openErr = storeErr },
+			raw:    func(t *testing.T) []byte { return readFixture(t, "activated.json") },
+			wantIs: storeErr,
+		},
+		{
+			name: "attach fails",
+			setup: func(e *ingestEnv) {
+				e.repo.found = investigations.Investigation{ID: 42}
+				e.repo.hasFound = true
+				e.repo.attachErr = storeErr
+			},
+			raw:    func(t *testing.T) []byte { return readFixture(t, "activated.json") },
+			wantIs: storeErr,
+		},
+		{
+			name: "unknown source with a parser",
+			src:  monitoring.Source("other"),
+			deps: func(d *monitoring.ServiceDeps) { d.Parsers[monitoring.Source("other")] = newrelic.Parse },
+			raw:  func(t *testing.T) []byte { return readFixture(t, "activated.json") },
+		},
+		{
 			name: "no investigations repository",
 			deps: func(d *monitoring.ServiceDeps) { d.Investigations = nil },
 			raw:  func(t *testing.T) []byte { return readFixture(t, "activated.json") },
@@ -665,7 +692,8 @@ func TestIngestErrors(t *testing.T) {
 				tt.setup(e)
 			}
 
-			res, err := e.svc.Ingest(t.Context(), monitoring.SourceNewRelic, tt.raw(t))
+			src := cmp.Or(tt.src, monitoring.SourceNewRelic)
+			res, err := e.svc.Ingest(t.Context(), src, tt.raw(t))
 
 			if err == nil {
 				t.Fatalf("Ingest = %+v, nil; want an error", res)
