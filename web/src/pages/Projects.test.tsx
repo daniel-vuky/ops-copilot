@@ -21,6 +21,7 @@ const unassignedRow: ProjectSummary = {
   resource_group_count: 0,
   repository_count: 0,
   recipient_count: 1,
+  alert_count: 0,
 };
 
 /** row builds a list row with sensible defaults. */
@@ -33,6 +34,7 @@ function row(over: Partial<ProjectSummary> = {}): ProjectSummary {
     resource_group_count: 1,
     repository_count: 2,
     recipient_count: 2,
+    alert_count: 3,
     ...over,
   };
 }
@@ -160,6 +162,26 @@ describe("Projects list", () => {
     expect(within(card).getByRole("heading", { level: 2 })).toHaveTextContent("Projects · 2");
     expect(within(card).getByRole("button", { name: "New project" })).toBeInTheDocument();
     expect(within(items[1]).getByRole("link")).toHaveAttribute("href", "/projects?project=2");
+  });
+
+  it.each([
+    [0, "0 alerts"],
+    [1, "1 alert"],
+    [5, "5 alerts"],
+  ])("shows alert_count %i on Unassigned as the tag %j, and no alert tag on a project", async (n, text) => {
+    serve({
+      "GET /api/projects": () =>
+        json(200, { projects: [{ ...unassignedRow, alert_count: n }, row({ alert_count: 3 })] }),
+    });
+    renderProjects();
+
+    const items = await within(listCard()).findAllByRole("listitem");
+    const tags = items[0].querySelectorAll<HTMLElement>(".tag");
+    expect(tags).toHaveLength(1);
+    expect(tags[0].textContent).toBe(text);
+    expect(within(tags[0]).getByText(String(n))).toHaveClass("mono");
+    expect(items[1].querySelector(".tag")).toBeNull();
+    expect(items[1]).not.toHaveTextContent(/alert/i);
   });
 
   it("asks to choose a project when none is chosen", async () => {
