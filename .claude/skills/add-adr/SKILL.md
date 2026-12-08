@@ -55,7 +55,7 @@ The questions to cover:
 
 > "Are there any related PRs, issues, or other ADRs to link? (skip if none)"
 
-**Status** _(multiple choice, single-select)_ Options: `Accepted` (recommended), `Proposed`, `Deprecated`, `Superseded`
+**Status** _(multiple choice, single-select)_ Options: `Proposed` (recommended; set `Accepted` after the Fable review, CLAUDE.md Rule 2), `Accepted`, `Deprecated`, `Superseded`
 
 If the user's prompt combined with your research already covers everything, skip directly to Step 4.
 

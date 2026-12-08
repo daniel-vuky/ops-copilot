@@ -1,6 +1,6 @@
 # Skill sources
 
-Where each project skill came from, so it can be updated or audited later. All of them were moved from the earlier `opts-copilot` repository on 2026-11-27.
+Where each project skill came from, so it can be updated or audited later. Unless listed under "Written for this repository", they were moved from the earlier `opts-copilot` repository on 2026-11-27.
 
 ## Written for this repository
 
@@ -30,6 +30,7 @@ Where each project skill came from, so it can be updated or audited later. All o
 | docker-compose-patterns | docker/skills | caeee20 | Apache-2.0 |
 
 Local changes from upstream:
+- `add-adr` recommends `Proposed` as the status of a new ADR (CLAUDE.md Rule 2: an ADR is `Proposed` until its Fable review is done).
 - `evals/` folders and `docker-compose-patterns/agents/` removed (authoring and test data, not used at runtime).
 - `allowed-tools` removed from the five `golang-*` skills. Upstream pre-approves `Bash(git:*)`, `WebFetch`, `Agent` and others while the skill is active; removing it keeps the session's normal permission prompts.
 

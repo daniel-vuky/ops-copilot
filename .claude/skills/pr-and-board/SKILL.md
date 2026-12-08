@@ -1,6 +1,6 @@
 ---
 name: pr-and-board
-description: Use when starting a ticket, opening or updating a pull request, or after a pull request merges in ops-copilot. Holds the PR checklist (assignee, type and area labels, linked issues, body) and the project board status moves (Backlog, Ready, In progress, In review, Done).
+description: Use when picking the next ticket, starting a ticket, moving a ticket on the board, opening or updating a pull request (before any gh pr create), after a pull request merges, or closing an epic in ops-copilot. Holds the PR checklist (assignee, type and area labels, linked issues, body) and the project board status moves (Backlog, Ready, In progress, In review, Done).
 ---
 
 # Pull requests and the project board
@@ -19,6 +19,10 @@ CLAUDE.md Rule 5 points here. Branch names and commit messages are in Rule 5 its
 
 4. If it is the first ticket of its epic, set the epic to In progress too.
 
+## While working
+
+- Tick the ticket's acceptance-criteria checkboxes as they are met.
+
 ## Opening a pull request
 
 Create the PR with everything set, e.g.:
@@ -34,7 +38,6 @@ gh pr create --base main --assignee daniel-vuky \
 - **Linked issues:** one `Closes #N` line per ticket the PR finishes, `Refs #N` for partial work. A PR with no ticket gets the `no-ticket` label.
 - **Body:** Summary, ADRs followed (and any new ADR), Ticket links, Test plan, and the final Fable review's four sections (Rule 4). The repository is public: no real hostnames, emails, tokens, webhook URLs or customer names.
 - **After creating it**, check with `gh pr view --json assignees,labels,body` and fix anything missing.
-- Tick the ticket's acceptance-criteria checkboxes as they are met.
 - Never merge a PR yourself.
 
 | Commit type | Type label |
