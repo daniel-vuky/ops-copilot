@@ -1,0 +1,25 @@
+{
+    "name": "acme/app",
+    "type": "project",
+    "require": {
+        "php": ">=8.1",
+        "ext-json": "*",
+        "monolog/monolog": "^3.5",
+        "symfony/console": "v6.4.1",
+        "psr/log": "^2.0|^3.0",
+        "acme/internal-lib": "dev-main",
+        "guzzlehttp/guzzle": "7.8.1"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^10.5@dev",
+        "Mockery/Mockery": ">=1.6,<2"
+    },
+    "autoload": {
+        "psr-4": {
+            "App\\": "src/"
+        }
+    },
+    "config": {
+        "sort-packages": true
+    }
+}
