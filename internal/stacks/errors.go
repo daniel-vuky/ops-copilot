@@ -57,6 +57,16 @@ const (
 	ReasonInternal = "the file could not be read"
 )
 
+// knownReason reports whether r is one of the Reason constants.
+func knownReason(r string) bool {
+	switch r {
+	case ReasonInvalidJSON, ReasonTooDeep, ReasonLineTooLong, ReasonTooMany, ReasonBadEntry,
+		ReasonNotUTF8, ReasonUnsupportedVersion, ReasonUnknownFormat, ReasonYAMLFeature, ReasonInternal:
+		return true
+	}
+	return false
+}
+
 // ParseError reports a file the parser refuses (400 bad_request; ADR 0016
 // decisions 4, 6 and 8). Reason is one of the Reason constants; Line is
 // the 1-based line it was found on, or 0 when none applies. It never holds

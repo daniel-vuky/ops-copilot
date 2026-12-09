@@ -1,10 +1,12 @@
 package stacks
 
+import "strings"
+
 // Collector gathers the packages of one parse (ADR 0016 decisions 4, 6
 // and 8). Each Add normalises the entry, checks it, and collapses it with
 // an earlier entry of the same ecosystem, name and version; the
 // MaxFilePackages+1st distinct entry refuses the file. A Collector is not
-// safe for concurrent use.
+// safe for concurrent use. The zero value is an empty Collector.
 type Collector struct {
 	seen map[pkgKey]int // key -> index in pkgs
 	pkgs []Package
@@ -34,6 +36,9 @@ func NewCollector() *Collector {
 // exact the kept entry is exact, since one exact occurrence tells the
 // version.
 func (c *Collector) Add(p Package, line int) error {
+	if c.seen == nil {
+		c.Reset()
+	}
 	if !fileEcosystem(p.Ecosystem) {
 		return &ParseError{Reason: ReasonInternal, Line: line}
 	}
@@ -50,6 +55,11 @@ func (c *Collector) Add(p Package, line int) error {
 	if len(c.pkgs) == MaxFilePackages {
 		return &ParseError{Reason: ReasonTooMany, Line: line}
 	}
+	// Own copies, so a parser's line buffer is not kept alive (and not
+	// read after the parser reuses it).
+	p.Name = strings.Clone(p.Name)
+	p.Version = strings.Clone(p.Version)
+	k.name, k.version = p.Name, p.Version
 	c.seen[k] = len(c.pkgs)
 	c.pkgs = append(c.pkgs, p)
 	return nil
@@ -59,6 +69,9 @@ func (c *Collector) Add(p Package, line int) error {
 // first-seen order; never nil. The slice is the Collector's own: a later
 // Add may change it, a later Reset does not.
 func (c *Collector) Packages() []Package {
+	if c.pkgs == nil {
+		return []Package{}
+	}
 	return c.pkgs
 }
 

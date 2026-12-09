@@ -135,8 +135,10 @@ func (s *Service) CheckWritable(ctx context.Context, projectID int64) error {
 // wait, else fails with ErrBusy. Holding the slot it parses body, bounded
 // at MaxFileBytes (ErrTooLarge past it), and writes the result in one
 // Write; then it releases the slot and reads the stack back. A refused
-// file fails with its *ParseError; a read failure of body is returned so
-// that errors.Is matches it. Neither writes anything.
+// file fails with its *ParseError (one whose Reason is not a Reason
+// constant becomes ReasonInternal without a line); a read failure of body
+// is returned, under a fixed text, so that errors.Is matches it. Neither
+// writes anything.
 func (s *Service) Upload(ctx context.Context, projectID int64, name FileName, body io.Reader) (Stack, error) {
 	count, err := s.upload(ctx, projectID, name, body)
 	file := string(name)
@@ -174,6 +176,10 @@ func (s *Service) upload(ctx context.Context, projectID int64, name FileName, bo
 		var pe *ParseError
 		switch {
 		case errors.As(err, &pe):
+			if !knownReason(pe.Reason) {
+				// Only fixed text reaches the client and the log.
+				return 0, &ParseError{Reason: ReasonInternal}
+			}
 			return 0, pe
 		case errors.Is(err, ErrTooLarge):
 			return 0, ErrTooLarge
@@ -371,7 +377,9 @@ type readError struct {
 	err error
 }
 
-func (e *readError) Error() string { return "stacks: upload: read the file: " + e.err.Error() }
+// Error implements error with a fixed text: the read error may carry text
+// from the parser.
+func (e *readError) Error() string { return "stacks: upload: read the file" }
 func (e *readError) Unwrap() error { return e.err }
 
 // wrap returns the errors the Service documents bare, however the

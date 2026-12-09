@@ -193,10 +193,69 @@ func TestUploadReadErrorPassesThrough(t *testing.T) {
 	if errors.As(err, &pe) || errors.Is(err, stacks.ErrTooLarge) {
 		t.Errorf("err = %v, want neither a ParseError nor ErrTooLarge", err)
 	}
+	// The text is fixed: a read error may carry text from the parser.
+	if got, want := err.Error(), "stacks: upload: read the file"; got != want {
+		t.Errorf("err.Error() = %q, want %q", got, want)
+	}
 	if n := e.tx.count(); n != 0 {
 		t.Errorf("Writes = %d, want 0", n)
 	}
 	e.wantLog(t, map[string]any{"project_id": 2.0, "file": "go.mod", "outcome": "unreadable"})
+}
+
+func TestUploadUnknownReasonBecomesInternal(t *testing.T) {
+	t.Parallel()
+
+	e := newEnv(parserFunc(func(stacks.FileName, io.Reader) ([]stacks.Package, error) {
+		return nil, &stacks.ParseError{Reason: "unexpected secret-content here", Line: 7}
+	}), nil)
+	_, err := e.svc.Upload(t.Context(), 2, stacks.PackageJSON, strings.NewReader("{}"))
+	wantParseError(t, err, stacks.ReasonInternal, 0)
+	e.wantLog(t, map[string]any{
+		"project_id": 2.0, "file": "package.json", "outcome": "refused", "reason": stacks.ReasonInternal,
+	})
+	if l := e.logLines(t)[0]; l["line"] != nil {
+		t.Errorf("log line = %v, want no line", l["line"])
+	}
+	e.wantNoSecrets(t, "secret-content")
+
+	// Every known reason passes through with its line.
+	for _, reason := range []string{
+		stacks.ReasonInvalidJSON, stacks.ReasonTooDeep, stacks.ReasonLineTooLong, stacks.ReasonTooMany,
+		stacks.ReasonBadEntry, stacks.ReasonNotUTF8, stacks.ReasonUnsupportedVersion,
+		stacks.ReasonUnknownFormat, stacks.ReasonYAMLFeature, stacks.ReasonInternal,
+	} {
+		e := newEnv(parserFunc(func(stacks.FileName, io.Reader) ([]stacks.Package, error) {
+			return nil, &stacks.ParseError{Reason: reason, Line: 3}
+		}), nil)
+		_, err := e.svc.Upload(t.Context(), 2, stacks.PackageJSON, strings.NewReader("{}"))
+		wantParseErrorLabel(t, reason, err, reason, 3)
+	}
+}
+
+func TestUploadUnknownFileName(t *testing.T) {
+	t.Parallel()
+
+	called := false
+	e := newEnv(parserFunc(func(stacks.FileName, io.Reader) ([]stacks.Package, error) {
+		called = true
+		return nil, nil
+	}), nil)
+	_, err := e.svc.Upload(t.Context(), 2, stacks.FileName("secret-client-name.json"), strings.NewReader(""))
+	if err == nil {
+		t.Fatal("Upload of a name that is not accepted succeeded")
+	}
+	if strings.Contains(err.Error(), "secret-client-name") {
+		t.Errorf("error quotes the name: %v", err)
+	}
+	if called {
+		t.Error("parser called for a name that is not accepted")
+	}
+	if n := e.tx.count(); n != 0 {
+		t.Errorf("Writes = %d, want 0", n)
+	}
+	e.wantLog(t, map[string]any{"project_id": 2.0, "file": "unknown", "package_count": 0.0})
+	e.wantNoSecrets(t, "secret-client-name")
 }
 
 func TestUploadProjectChecks(t *testing.T) {

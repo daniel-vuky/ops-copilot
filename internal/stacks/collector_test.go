@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/daniel-vuky/ops-copilot/internal/stacks"
 )
@@ -200,6 +201,42 @@ func TestCollectorReset(t *testing.T) {
 	}
 }
 
+func TestCollectorZeroValue(t *testing.T) {
+	t.Parallel()
+
+	var c stacks.Collector
+	if got := c.Packages(); got == nil || len(got) != 0 {
+		t.Fatalf("Packages() of a zero Collector = %#v, want empty and not nil", got)
+	}
+	p := stacks.Package{Ecosystem: stacks.Npm, Name: "react", Version: "18.2.0"}
+	for range 2 {
+		if err := c.Add(p, 1); err != nil {
+			t.Fatalf("Add on a zero Collector: %v", err)
+		}
+	}
+	if got, want := c.Packages(), []stacks.Package{p}; !slices.Equal(got, want) {
+		t.Errorf("Packages() = %v, want %v", got, want)
+	}
+}
+
+func TestCollectorDoesNotKeepTheCallersBytes(t *testing.T) {
+	t.Parallel()
+
+	// A parser may hand Add strings that alias its line buffer; the
+	// Collector keeps its own copies.
+	buf := []byte("left-pad 1.3.0")
+	line := unsafeString(buf)
+	c := stacks.NewCollector()
+	if err := c.Add(stacks.Package{Ecosystem: stacks.Npm, Name: line[:8], Version: line[9:]}, 1); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	copy(buf, "XXXXXXXXXXXXXX")
+	want := []stacks.Package{{Ecosystem: stacks.Npm, Name: "left-pad", Version: "1.3.0"}}
+	if got := c.Packages(); !slices.Equal(got, want) {
+		t.Errorf("Packages() after the buffer changed = %v, want %v", got, want)
+	}
+}
+
 func TestParseErrorMessage(t *testing.T) {
 	t.Parallel()
 
@@ -257,4 +294,10 @@ func TestBounds(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("bounds = %v, want %v", got, want)
 	}
+}
+
+// unsafeString returns a string that shares b's bytes, as a parser that
+// avoids a copy per line would make.
+func unsafeString(b []byte) string {
+	return unsafe.String(&b[0], len(b)) //nolint:gosec // the test needs a string aliasing a buffer
 }
