@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -308,6 +309,15 @@ func WriteJSONError(w http.ResponseWriter, status int, code, message string) {
 	h.Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
+}
+
+// WriteBusy writes 503 with the JSON error envelope, code "busy" and message,
+// and Retry-After set to retryAfter in whole seconds, rounded up and at
+// least 1.
+func WriteBusy(w http.ResponseWriter, retryAfter time.Duration, message string) {
+	secs := int64((retryAfter + time.Second - 1) / time.Second)
+	w.Header().Set("Retry-After", strconv.FormatInt(max(secs, 1), 10))
+	WriteJSONError(w, http.StatusServiceUnavailable, "busy", message)
 }
 
 // uiOnlyGet lets GET and HEAD through to h and answers any other method with
