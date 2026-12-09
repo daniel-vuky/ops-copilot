@@ -48,6 +48,12 @@ const (
 	bytesPerMB                = 1 << 20
 )
 
+// Declared stack limit of ADR 0016 decision 7, in MB of 2^20 bytes.
+const (
+	defaultStackMaxFileMB = 10
+	maxStackMaxFileMB     = 50
+)
+
 // hostnamePattern is the character set allowed in a PUBLIC_URL host name:
 // lower-case ASCII letters, digits, dots and hyphens, starting and ending
 // with a letter or digit. Internationalised names must be given in punycode.
@@ -70,6 +76,7 @@ const (
 	reasonHeaderName = "must be an HTTP header name (an RFC 9110 token)"
 	reasonFileMB     = "must be a whole number of MB from 1 to 100"
 	reasonTotalMB    = "must be a whole number of MB from 1 to 1024"
+	reasonStackMB    = "must be a whole number of MB from 1 to 50"
 )
 
 // asciiSpace is the ASCII whitespace trimmed around each list entry.
@@ -120,6 +127,9 @@ type Config struct {
 	// files of live documents, and separately their extracted text, may
 	// take in total (ADR 0008 §4 and §6).
 	DocumentMaxTotalBytes int64
+	// StackMaxFileBytes is STACK_MAX_FILE_MB in bytes: the largest
+	// declared stack file one upload may carry (ADR 0016 decision 7).
+	StackMaxFileBytes int64
 }
 
 // VarError reports one environment variable with a bad value.
@@ -140,7 +150,8 @@ func (e *VarError) Error() string {
 // the error joins one *VarError per bad variable, in the order PUBLIC_URL,
 // DISPLAY_TZ, LISTEN_ADDR, LOG_LEVEL, DATA_DIR, GOOGLE_CLIENT_ID,
 // GOOGLE_CLIENT_SECRET, ALLOWED_EMAILS, ALLOWED_DOMAINS, ADMIN_EMAILS,
-// TRUSTED_IP_HEADER, DOCUMENT_MAX_FILE_MB, DOCUMENT_MAX_TOTAL_MB.
+// TRUSTED_IP_HEADER, DOCUMENT_MAX_FILE_MB, DOCUMENT_MAX_TOTAL_MB,
+// STACK_MAX_FILE_MB.
 func Load(getenv func(string) string) (Config, error) {
 	var (
 		cfg  Config
@@ -184,6 +195,10 @@ func Load(getenv func(string) string) (Config, error) {
 		"DOCUMENT_MAX_TOTAL_MB", defaultDocumentMaxTotalMB, maxDocumentMaxTotalMB, reasonTotalMB); err != nil {
 		errs = append(errs, err)
 	}
+	if cfg.StackMaxFileBytes, err = parseMB(getenv("STACK_MAX_FILE_MB"),
+		"STACK_MAX_FILE_MB", defaultStackMaxFileMB, maxStackMaxFileMB, reasonStackMB); err != nil {
+		errs = append(errs, err)
+	}
 
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
@@ -207,6 +222,7 @@ func (c Config) LogAttrs() []slog.Attr {
 		slog.String("trusted_ip_header", c.TrustedIPHeader),
 		slog.Int64("document_max_file_bytes", c.DocumentMaxFileBytes),
 		slog.Int64("document_max_total_bytes", c.DocumentMaxTotalBytes),
+		slog.Int64("stack_max_file_bytes", c.StackMaxFileBytes),
 	}
 }
 

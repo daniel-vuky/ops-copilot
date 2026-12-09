@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"slices"
 	"strconv"
@@ -126,5 +129,84 @@ func TestProjectsEndToEnd(t *testing.T) {
 	logs := s.stopAndLogs()
 	if strings.Contains(logs, outsider) {
 		t.Errorf("the logs hold the refused recipient: %s", logs)
+	}
+}
+
+// TestDeclaredStackEndToEnd drives the declared stack of ADR 0016 through
+// the whole server: behind the /api guard (401 without a session, 403
+// without the CSRF token), a member uploads a go.mod and adds a hand
+// entry, and the stack lists both; no package name reaches the logs.
+func TestDeclaredStackEndToEnd(t *testing.T) {
+	s := startStackE2E(t)
+	member := s.signedIn(stackMember)
+	created := member.project("member POST /api/projects", http.MethodPost, "/api/projects", map[string]any{
+		"name": "Payments", "newrelic_apps": []string{}, "resource_groups": []string{},
+	}, http.StatusCreated)
+	path := "/api/projects/" + strconv.FormatInt(created.ID, 10) + "/stack"
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+s.addr+path, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	res, err := s.client.Do(req)
+	if err != nil {
+		t.Fatalf("anonymous GET: %v", err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Errorf("anonymous GET %s: status %d, want 401", path, res.StatusCode)
+	}
+	res, body := member.doBody(http.MethodPost, path+"/packages", http.Header{"Content-Type": {"application/json"}},
+		strings.NewReader(`{"ecosystem":"npm","name":"left-pad","version":"1.3.0"}`))
+	member.want("POST without CSRF", res, body, http.StatusForbidden, "")
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, err := mw.CreateFormFile("file", "go.mod")
+	if err != nil {
+		t.Fatalf("create part: %v", err)
+	}
+	_, _ = fw.Write([]byte("module example.test/app\n\nrequire example.test/unique-dep v1.2.3\n"))
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart: %v", err)
+	}
+	res, body = member.doBody(http.MethodPost, path+"/files",
+		http.Header{"X-Csrf-Token": {member.csrf}, "Content-Type": {mw.FormDataContentType()}}, &buf)
+	member.want("POST go.mod", res, body, http.StatusOK, "")
+
+	res, body = member.call(http.MethodPost, path+"/packages",
+		map[string]string{"ecosystem": "npm", "name": "left-pad", "version": "1.3.0"})
+	member.want("POST hand entry", res, body, http.StatusCreated, "")
+
+	res, body = member.call(http.MethodGet, path, nil)
+	member.want("GET stack", res, body, http.StatusOK, "")
+	var st struct {
+		PackageCount int    `json:"package_count"`
+		DisplayTZ    string `json:"display_tz"`
+		Files        []struct {
+			Name         string `json:"name"`
+			PackageCount int    `json:"package_count"`
+		} `json:"files"`
+		Packages []struct {
+			Name string `json:"name"`
+		} `json:"packages"`
+	}
+	if err := json.Unmarshal(body, &st); err != nil {
+		t.Fatalf("GET stack: body %s: %v", body, err)
+	}
+	if st.PackageCount != 2 || st.DisplayTZ != "Asia/Ho_Chi_Minh" || len(st.Files) != 1 ||
+		st.Files[0].Name != "go.mod" || st.Files[0].PackageCount != 1 || len(st.Packages) != 1 ||
+		st.Packages[0].Name != "left-pad" {
+		t.Errorf("GET stack: %s, want go.mod with one package and left-pad", body)
+	}
+
+	logs := s.stopAndLogs()
+	for _, name := range []string{"left-pad", "unique-dep"} {
+		if strings.Contains(logs, name) {
+			t.Errorf("the logs hold the package %s", name)
+		}
+	}
+	if !strings.Contains(logs, `"file":"go.mod"`) || !strings.Contains(logs, `"file":"by_hand"`) {
+		t.Errorf("the logs lack the service's lines for the upload and the hand entry")
 	}
 }

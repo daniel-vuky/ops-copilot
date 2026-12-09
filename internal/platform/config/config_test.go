@@ -104,6 +104,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.DocumentMaxTotalBytes != 200<<20 {
 		t.Errorf("DocumentMaxTotalBytes = %d, want %d", cfg.DocumentMaxTotalBytes, 200<<20)
 	}
+	if cfg.StackMaxFileBytes != 10<<20 {
+		t.Errorf("StackMaxFileBytes = %d, want %d", cfg.StackMaxFileBytes, 10<<20)
+	}
 }
 
 func TestLoadPublicURLAccepted(t *testing.T) {
@@ -375,7 +378,7 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 			prefixes: []string{"PUBLIC_URL: ", "DISPLAY_TZ: ", "LOG_LEVEL: "},
 		},
 		{
-			name: "all thirteen bad",
+			name: "all fourteen bad",
 			env: map[string]string{
 				"PUBLIC_URL":            "http://ops.example.test",
 				"DISPLAY_TZ":            "Nope/Zone",
@@ -390,12 +393,13 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 				"TRUSTED_IP_HEADER":     "X Forwarded",
 				"DOCUMENT_MAX_FILE_MB":  "101",
 				"DOCUMENT_MAX_TOTAL_MB": "1025",
+				"STACK_MAX_FILE_MB":     "51",
 			},
 			prefixes: []string{
 				"PUBLIC_URL: ", "DISPLAY_TZ: ", "LISTEN_ADDR: ", "LOG_LEVEL: ", "DATA_DIR: ",
 				"GOOGLE_CLIENT_ID: ", "GOOGLE_CLIENT_SECRET: ", "ALLOWED_EMAILS: ", "ALLOWED_DOMAINS: ",
 				"ADMIN_EMAILS: ", "TRUSTED_IP_HEADER: ", "DOCUMENT_MAX_FILE_MB: ",
-				"DOCUMENT_MAX_TOTAL_MB: ",
+				"DOCUMENT_MAX_TOTAL_MB: ", "STACK_MAX_FILE_MB: ",
 			},
 		},
 	}
@@ -445,6 +449,7 @@ func TestLogAttrs(t *testing.T) {
 		"TRUSTED_IP_HEADER":     "CF-Connecting-IP",
 		"DOCUMENT_MAX_FILE_MB":  "5",
 		"DOCUMENT_MAX_TOTAL_MB": "1024",
+		"STACK_MAX_FILE_MB":     "50",
 	})))
 	if err != nil {
 		t.Fatalf("Load: unexpected error: %v", err)
@@ -458,7 +463,7 @@ func TestLogAttrs(t *testing.T) {
 	want := []string{
 		"public_url", "display_tz", "listen_addr", "log_level", "data_dir",
 		"allowed_emails", "allowed_domains", "admin_emails", "trusted_ip_header",
-		"document_max_file_bytes", "document_max_total_bytes",
+		"document_max_file_bytes", "document_max_total_bytes", "stack_max_file_bytes",
 	}
 	if strings.Join(keys, ",") != strings.Join(want, ",") {
 		t.Errorf("keys = %v, want %v", keys, want)
@@ -475,6 +480,7 @@ func TestLogAttrs(t *testing.T) {
 		"trusted_ip_header":        "Cf-Connecting-Ip",
 		"document_max_file_bytes":  "5242880",
 		"document_max_total_bytes": "1073741824",
+		"stack_max_file_bytes":     "52428800",
 	}
 	for k, v := range wantValues {
 		if got[k] != v {
@@ -891,6 +897,46 @@ func TestLoadDocumentLimits(t *testing.T) {
 			// The fixed phrase, so the reason never carries the raw value.
 			if err.Error() != tt.want {
 				t.Errorf("error = %q, want the fixed phrase %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadStackMaxFile(t *testing.T) {
+	t.Parallel()
+
+	accepted := []struct {
+		raw  string
+		want int64
+	}{
+		{"", 10 << 20},
+		{"1", 1 << 20},
+		{"50", 50 << 20},
+	}
+	for _, tt := range accepted {
+		t.Run("ok "+tt.raw, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := config.Load(env(withRequired(map[string]string{"STACK_MAX_FILE_MB": tt.raw})))
+			if err != nil {
+				t.Fatalf("Load: unexpected error: %v", err)
+			}
+			if cfg.StackMaxFileBytes != tt.want {
+				t.Errorf("StackMaxFileBytes = %d, want %d", cfg.StackMaxFileBytes, tt.want)
+			}
+		})
+	}
+
+	const want = "STACK_MAX_FILE_MB: must be a whole number of MB from 1 to 50"
+	for _, raw := range []string{"0", "51", "100", "abc", "-5", "+5", " 5", "2.5", "10MB", "99999999999999999999"} {
+		t.Run("bad "+raw, func(t *testing.T) {
+			t.Parallel()
+			_, err := config.Load(env(withRequired(map[string]string{"STACK_MAX_FILE_MB": raw})))
+			if varError(err, "STACK_MAX_FILE_MB") == nil {
+				t.Fatalf("Load(%q): want a STACK_MAX_FILE_MB *VarError, got %v", raw, err)
+			}
+			// The fixed phrase, so the reason never carries the raw value.
+			if err.Error() != want {
+				t.Errorf("error = %q, want the fixed phrase %q", err, want)
 			}
 		})
 	}
