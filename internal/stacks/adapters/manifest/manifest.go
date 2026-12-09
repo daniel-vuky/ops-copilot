@@ -18,6 +18,10 @@ var parsers = map[stacks.FileName]parseFunc{
 	stacks.ComposerJSON: parseComposerJSON,
 	stacks.PackageLock:  parsePackageLock,
 	stacks.PackageJSON:  parsePackageJSON,
+	stacks.PnpmLock:     parsePnpmLock,
+	stacks.YarnLock:     parseYarnLock,
+	stacks.GoMod:        parseGoMod,
+	stacks.Requirements: parseRequirements,
 }
 
 // dispatcher is the stacks.Parser of New: it picks the parser of a file

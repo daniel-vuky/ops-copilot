@@ -124,6 +124,10 @@ func TestReadFailurePassesThrough(t *testing.T) {
 		stacks.ComposerJSON: string(readFixture(t, "basic-composer.json")),
 		stacks.PackageLock:  string(readFixture(t, "npm10-package-lock.json")),
 		stacks.PackageJSON:  string(readFixture(t, "fixture-package.json")),
+		stacks.PnpmLock:     string(readFixture(t, "pnpm9-pnpm-lock.yaml")),
+		stacks.YarnLock:     string(readFixture(t, "yarn1-yarn.lock")),
+		stacks.GoMod:        string(readFixture(t, "basic-go.mod")),
+		stacks.Requirements: string(readFixture(t, "basic-requirements.txt")),
 	}
 	for name, content := range files {
 		for _, cut := range []int{0, 1, len(content) / 2, len(content) - 1, len(content)} {
@@ -172,6 +176,19 @@ func TestNonParseErrorWithoutReadFailureIsInternal(t *testing.T) {
 	wantReason(t, err, stacks.ReasonInternal)
 }
 
+func TestEveryFileNameHasParser(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range stacks.FileNames {
+		if parsers[name] == nil {
+			t.Errorf("no parser for %s", name)
+		}
+	}
+	if len(parsers) != len(stacks.FileNames) {
+		t.Errorf("%d parsers, want %d", len(parsers), len(stacks.FileNames))
+	}
+}
+
 func TestUnknownFileNameIsInternal(t *testing.T) {
 	t.Parallel()
 
@@ -182,7 +199,7 @@ func TestUnknownFileNameIsInternal(t *testing.T) {
 func TestNotUTF8(t *testing.T) {
 	t.Parallel()
 
-	for _, name := range []stacks.FileName{stacks.ComposerLock, stacks.ComposerJSON, stacks.PackageLock, stacks.PackageJSON} {
+	for _, name := range stacks.FileNames {
 		_, err := parse(name, "{\"a\":\"\xff\"}")
 		wantReason(t, err, stacks.ReasonNotUTF8)
 		_, err = parse(name, "\xff\xfe{\x00}\x00")

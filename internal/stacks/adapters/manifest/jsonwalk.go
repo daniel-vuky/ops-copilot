@@ -105,10 +105,10 @@ func (w *walker) members(fn func(key string) error) error {
 // elements calls fn once per element of the array whose '[' was just
 // read, then reads its ']'. fn must consume the element.
 //
-// On a read error More reports true (encoding/json on json/v2, as the
-// pinned Go builds it), and the error comes back through fn's first
-// next(); at the end of input More reports false and the next() below
-// returns it.
+// More reports true on any error, truncated input included (encoding/json
+// on json/v2, as the pinned Go builds it), so the error comes back through
+// fn's first next(). The closing next() below reads the ']', or reports a
+// mismatched close such as '}'.
 func (w *walker) elements(fn func() error) error {
 	for w.dec.More() {
 		if err := fn(); err != nil {
