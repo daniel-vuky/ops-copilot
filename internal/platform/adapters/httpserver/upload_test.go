@@ -332,3 +332,32 @@ func TestWriteBusy(t *testing.T) {
 		}
 	}
 }
+
+// Err prefers the request body's own failure to the part's, and is nil
+// when the part's read did not fail or the Upload was not made by
+// OpenUpload.
+func TestUploadErr(t *testing.T) {
+	t.Parallel()
+
+	tooLarge := &http.MaxBytesError{Limit: uploadBound}
+	other := io.ErrUnexpectedEOF
+	for _, tc := range []struct {
+		name string
+		u    *Upload
+		want error
+	}{
+		{"wire too large, part other", &Upload{wire: &markedReader{err: tooLarge}, part: &markedReader{err: other}}, ErrUploadTooLarge},
+		{"wire failed, part did not", &Upload{wire: &markedReader{err: tooLarge}, part: &markedReader{}}, nil},
+		{"wire clean, part other", &Upload{wire: &markedReader{}, part: &markedReader{err: other}}, ErrUploadMalformed},
+		{"wire deadline, part other", &Upload{wire: &markedReader{err: errStall}, part: &markedReader{err: other}}, ErrUploadStalled},
+		{"part only, wire nil", &Upload{part: &markedReader{err: errStall}}, ErrUploadStalled},
+		{"zero Upload", &Upload{}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tc.u.Err(); !errors.Is(got, tc.want) || (tc.want == nil && got != nil) {
+				t.Errorf("Err = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

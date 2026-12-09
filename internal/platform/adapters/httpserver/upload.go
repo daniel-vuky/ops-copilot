@@ -22,7 +22,8 @@ var (
 )
 
 // Upload is the one part of a multipart body that holds a file, read as a
-// stream: it is never parsed into memory or temporary files.
+// stream: it is never parsed into memory or temporary files. Only
+// OpenUpload makes a usable Upload; Err of any other is nil.
 type Upload struct {
 	// Name is the part's file name, as Part.FileName returns it (a base
 	// name, or "" when the part has none). It comes from the client.
@@ -93,10 +94,10 @@ func OpenUpload(w http.ResponseWriter, r *http.Request, bound int64, field strin
 // A read past the deadline also cancels the request's context, so nothing
 // that answers it may rely on r.Context().
 func (u *Upload) Err() error {
-	if u.part.err == nil {
+	if u.part == nil || u.part.err == nil {
 		return nil
 	}
-	if u.wire.err != nil {
+	if u.wire != nil && u.wire.err != nil {
 		return uploadError(u.wire.err)
 	}
 	return uploadError(u.part.err)
