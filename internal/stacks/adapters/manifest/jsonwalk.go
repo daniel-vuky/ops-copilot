@@ -89,7 +89,11 @@ func (w *walker) members(fn func(key string) error) error {
 		}
 		key, ok := t.(string)
 		if !ok {
-			// The decoder allows only a string key or '}' here.
+			// The decoder allows only a string key or '}' here; anything
+			// else is refused rather than trusted to end the object.
+			if t != json.Delim('}') {
+				return invalidJSON()
+			}
 			return nil
 		}
 		if err := fn(key); err != nil {
@@ -100,13 +104,18 @@ func (w *walker) members(fn func(key string) error) error {
 
 // elements calls fn once per element of the array whose '[' was just
 // read, then reads its ']'. fn must consume the element.
+//
+// On a read error More reports true (encoding/json on json/v2, as the
+// pinned Go builds it), and the error comes back through fn's first
+// next(); at the end of input More reports false and the next() below
+// returns it.
 func (w *walker) elements(fn func() error) error {
 	for w.dec.More() {
 		if err := fn(); err != nil {
 			return err
 		}
 	}
-	_, err := w.next() // ']', or the error More saw
+	_, err := w.next() // ']', or the error that ended the input
 	return err
 }
 
@@ -134,6 +143,23 @@ func (w *walker) array(fn func() error) error {
 		return unknownFormat()
 	}
 	return w.elements(fn)
+}
+
+// arrayOrNull reads an array value element by element through fn, or a
+// null as an array without elements; any other value refuses the file
+// with ReasonUnknownFormat.
+func (w *walker) arrayOrNull(fn func() error) error {
+	t, err := w.next()
+	if err != nil {
+		return err
+	}
+	switch t {
+	case nil:
+		return nil
+	case json.Delim('['):
+		return w.elements(fn)
+	}
+	return unknownFormat()
 }
 
 // scalar reads a scalar value: a string, a json.Number, a bool or nil. An

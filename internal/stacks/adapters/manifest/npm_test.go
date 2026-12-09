@@ -44,7 +44,9 @@ func TestPackageLock(t *testing.T) {
 				"node_modules/nover":{"resolved":"https://registry.npmjs.org/x"},
 				"node_modules/a":{"version":"1.0.0","resolved":"https://registry.npmjs.org/a/-/a-1.0.0.tgz"},
 				"packages/app/node_modules/b":{"version":"2.0.0"},
-				"node_modules/@scope/c":{"version":"3.0.0","link":false}
+				"node_modules/@scope/c":{"version":"3.0.0","link":false},
+				"my_node_modules/d":{"version":"4.0.0"},
+				"vendor/xnode_modules/g":{"version":"6.0.0"}
 			}}`,
 			want: []stacks.Package{
 				a,

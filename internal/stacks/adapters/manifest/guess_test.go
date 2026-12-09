@@ -55,6 +55,10 @@ func TestGuess(t *testing.T) {
 		{npm, stacks.PackageJSON, "1.x", "1.0.0", false},
 		{npm, stacks.PackageJSON, "^1.x", "1.0", false},
 		{npm, stacks.PackageJSON, ">1.2.3", "1.2.3", false},
+		{npm, stacks.PackageJSON, "1..2", "", false},
+		{npm, stacks.PackageJSON, "1.2.", "", false},
+		{npm, stacks.PackageJSON, "^1..2 || ^3", "", false},
+		{npm, stacks.PackageJSON, "1.2..3-beta", "", false},
 		// Composer composer.json.
 		{composer, stacks.ComposerJSON, "1.2", "1.2", true},
 		{composer, stacks.ComposerJSON, "v1.2.3", "1.2.3", true},
@@ -72,6 +76,7 @@ func TestGuess(t *testing.T) {
 		{composer, stacks.ComposerJSON, "dev-main as 1.0.x-dev", "", false},
 		{composer, stacks.ComposerJSON, "*", "", false},
 		{composer, stacks.ComposerJSON, "@dev", "", false},
+		{composer, stacks.ComposerJSON, "1..2", "", false},
 		// PyPI requirements.txt.
 		{pypi, stacks.Requirements, "==1.2", "1.2", true},
 		{pypi, stacks.Requirements, "===1.0", "1.0", true},

@@ -219,7 +219,8 @@ func parseConstraint(e stacks.Ecosystem, op, ver string) (term, bool) {
 
 // normaliseVersion returns ver with its x, X and * core parts as 0, the
 // number of its core parts (before any '-' or '+'), and whether a part was
-// a wildcard. It reports false for a character outside a version's.
+// a wildcard. It reports false for a character outside a version's and
+// for an empty core part.
 func normaliseVersion(ver string) (string, int, bool, bool) {
 	coreEnd := len(ver)
 	if i := strings.IndexAny(ver, "-+"); i >= 0 {
@@ -235,6 +236,10 @@ func normaliseVersion(ver string) (string, int, bool, bool) {
 		}
 	}
 	core := ver[:coreEnd]
+	if strings.Contains(core, "..") || strings.HasSuffix(core, ".") {
+		// An empty core part, as in 1..2 or 1.2.: not a version.
+		return "", 0, false, false
+	}
 	parts := strings.Count(core, ".") + 1
 	if !strings.ContainsAny(core, "xX*") {
 		return ver, parts, false, true

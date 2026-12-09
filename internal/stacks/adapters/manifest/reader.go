@@ -24,14 +24,20 @@ type textReader struct {
 	// the start of a rune whose remaining bytes are not read yet.
 	start, valid, end int
 	bomDone           bool
+	empty             int   // consecutive reads of r that gave 0, nil
 	err               error // returned once buf[start:valid] is drained
 }
+
+// maxEmptyReads is how many consecutive 0, nil reads of r fail with
+// io.ErrNoProgress, as in bufio.
+const maxEmptyReads = 100
 
 // newTextReader returns a reader of r without a leading UTF-8 BOM. It
 // fails with a *stacks.ParseError of ReasonNotUTF8 at the first invalid
 // UTF-8 sequence (a rune split across reads of r is valid; input ending
 // inside a rune is not), after returning the bytes before it. r's own
-// errors are passed through unchanged.
+// errors are passed through unchanged; 100 consecutive reads of r that
+// give 0, nil fail with io.ErrNoProgress.
 func newTextReader(r io.Reader) io.Reader {
 	return &textReader{r: r, buf: make([]byte, textBufSize)}
 }
@@ -57,6 +63,14 @@ func (t *textReader) fill() {
 	t.start, t.valid, t.end = 0, 0, m
 	n, err := t.r.Read(t.buf[m:])
 	t.end += n
+	if n == 0 && err == nil {
+		if t.empty++; t.empty >= maxEmptyReads {
+			t.err = io.ErrNoProgress
+			return
+		}
+	} else {
+		t.empty = 0
+	}
 
 	if !t.bomDone {
 		head := t.buf[:t.end]

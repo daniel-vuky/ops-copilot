@@ -217,6 +217,7 @@ func TestBoundsToEOF(t *testing.T) {
 		r      io.Reader
 		want   int
 		reason string
+		size   int // bytes the input holds, when not size
 	}{
 		{
 			name: "skipped keys",
@@ -242,6 +243,18 @@ func TestBoundsToEOF(t *testing.T) {
 			want: stacks.MaxFilePackages,
 		},
 		{
+			name: "one 10 MB string in a skipped member",
+			r: &genReader{head: `{"lockfileVersion":3,"x":"`, tail: `","packages":{}}`, n: size / 1024,
+				item: func(int) string { return strings.Repeat("a", 1024) }},
+			size: len(`{"lockfileVersion":3,"x":"`) + size + len(`","packages":{}}`),
+		},
+		{
+			name: "10 MB of blanks between members",
+			r: &genReader{head: `{"lockfileVersion":3,`, tail: `"packages":{}}`, n: size / 1024,
+				item: func(int) string { return strings.Repeat(" \r\n\t", 256) }},
+			size: len(`{"lockfileVersion":3,`) + size + len(`"packages":{}}`),
+		},
+		{
 			name: "20,001 distinct",
 			r: &genReader{head: head, sep: ",", tail: tail, n: stacks.MaxFilePackages + 1,
 				item: distinct},
@@ -265,8 +278,12 @@ func TestBoundsToEOF(t *testing.T) {
 			if g, ok := tt.r.(*genReader); ok && (!g.done || len(g.buf) > 0) {
 				t.Errorf("%s: not read to the end", tt.name)
 			}
-			if cr.n < size-64 || cr.n > size {
-				t.Errorf("%s: read %d bytes, want about %d", tt.name, cr.n, size)
+			want := size
+			if tt.size != 0 {
+				want = tt.size
+			}
+			if cr.n < want-64 || cr.n > want {
+				t.Errorf("%s: read %d bytes, want about %d", tt.name, cr.n, want)
 			}
 		}
 		if p > maxPeak {
@@ -351,6 +368,7 @@ func fuzzParse(t *testing.T, name stacks.FileName, data []byte) {
 func FuzzComposerLock(f *testing.F) {
 	f.Add(readFixture(f, "basic-composer.lock"))
 	f.Add([]byte(`{"packages":[{"name":"A/B","version":"v1.0.0"}],"packages-dev":[]}`))
+	f.Add([]byte(`{"packages":[{"name":"a/b","version":"1.0.0"}],"packages-dev":null}`))
 	f.Fuzz(func(t *testing.T, data []byte) { fuzzParse(t, stacks.ComposerLock, data) })
 }
 

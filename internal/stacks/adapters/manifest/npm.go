@@ -82,7 +82,7 @@ func lockfileVersion(w *walker) (int, error) {
 // The name is the entry's name member when present (an alias), else the
 // key's last node_modules/ segment.
 func lockPackage(w *walker, c *stacks.Collector, key string) error {
-	i := strings.LastIndex(key, nodeModules)
+	i := lastNodeModules(key)
 	if i < 0 {
 		return w.skip()
 	}
@@ -120,6 +120,26 @@ func lockPackage(w *walker, c *stacks.Collector, key string) error {
 		return nil
 	}
 	return c.Add(stacks.Package{Ecosystem: stacks.Npm, Name: name, Version: version}, 0)
+}
+
+// lastNodeModules returns the index of the last node_modules/ segment of
+// key: one at its start or right after a '/', so a folder such as
+// my_node_modules/ does not count. It returns -1 when there is none. It is
+// linear in len(key).
+func lastNodeModules(key string) int {
+	last := -1
+	for off := 0; off < len(key); {
+		j := strings.Index(key[off:], nodeModules)
+		if j < 0 {
+			break
+		}
+		i := off + j
+		if i == 0 || key[i-1] == '/' {
+			last = i
+		}
+		off = i + 1
+	}
+	return last
 }
 
 // lockDependencies reads a v1 dependencies object, recursively: each

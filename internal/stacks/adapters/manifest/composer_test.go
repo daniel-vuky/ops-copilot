@@ -35,6 +35,13 @@ func TestComposerLock(t *testing.T) {
 		{name: "no members", in: `{}`, reason: stacks.ReasonUnknownFormat},
 		{name: "packages an object", in: `{"packages":{}}`, reason: stacks.ReasonUnknownFormat},
 		{name: "packages-dev an object", in: `{"packages":[],"packages-dev":{}}`, reason: stacks.ReasonUnknownFormat},
+		{
+			name: "packages-dev null (composer update --no-dev)",
+			in:   `{"packages":[{"name":"a/b","version":"1.0.0"}],"packages-dev":null}`,
+			want: []stacks.Package{{Ecosystem: stacks.Packagist, Name: "a/b", Version: "1.0.0"}},
+		},
+		{name: "packages-dev a string", in: `{"packages":[],"packages-dev":"x"}`, reason: stacks.ReasonUnknownFormat},
+		{name: "packages null", in: `{"packages":null}`, reason: stacks.ReasonUnknownFormat},
 		{name: "entry not an object", in: `{"packages":["a/b"]}`, reason: stacks.ReasonUnknownFormat},
 		{name: "name not a string", in: `{"packages":[{"name":1,"version":"1.0.0"}]}`, reason: stacks.ReasonUnknownFormat},
 		{

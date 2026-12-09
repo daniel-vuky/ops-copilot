@@ -9,16 +9,21 @@ import (
 
 // parseComposerLock reads a composer.lock (ADR 0016 decision 4): the
 // name and version of each entry of the packages and packages-dev arrays,
-// exact. The file must have a packages array. An entry whose version does
+// exact. The file must have a packages array; packages-dev may be null. An entry whose version does
 // not start with a digit after an optional 'v' (a dev branch) is skipped.
 func parseComposerLock(r io.Reader, c *stacks.Collector) error {
 	w := newWalker(r)
 	sawPackages := false
 	err := w.document(func(key string) error {
+		entry := func() error { return composerLockEntry(w, c) }
 		switch key {
-		case "packages", "packages-dev":
-			sawPackages = sawPackages || key == "packages"
-			return w.array(func() error { return composerLockEntry(w, c) })
+		case "packages":
+			sawPackages = true
+			return w.array(entry)
+		case "packages-dev":
+			// Composer writes null here when dev packages are not locked
+			// (composer update --no-dev).
+			return w.arrayOrNull(entry)
 		}
 		return w.skip()
 	})

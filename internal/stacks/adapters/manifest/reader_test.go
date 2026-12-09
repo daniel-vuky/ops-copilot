@@ -79,3 +79,27 @@ func TestTextReaderIsValidPerIotest(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// emptyReader returns 0, nil forever.
+type emptyReader struct{ calls int }
+
+func (e *emptyReader) Read([]byte) (int, error) {
+	e.calls++
+	return 0, nil
+}
+
+func TestTextReaderStopsWithoutProgress(t *testing.T) {
+	t.Parallel()
+
+	src := &emptyReader{}
+	_, err := newTextReader(src).Read(make([]byte, 16))
+	if !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("err = %v, want io.ErrNoProgress", err)
+	}
+	if src.calls > 100 {
+		t.Fatalf("%d reads before giving up, want at most 100", src.calls)
+	}
+
+	_, err = New().Parse(stacks.PackageJSON, &emptyReader{})
+	wantReason(t, err, stacks.ReasonInternal)
+}
