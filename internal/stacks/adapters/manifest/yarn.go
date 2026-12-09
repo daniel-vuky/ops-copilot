@@ -28,12 +28,12 @@ const (
 //
 // Yarn 1: an entry is a column-0 header of specs ending at ':', then a
 // 2-space "version" line. The first spec decides the name and the source:
-// an alias@npm:real@range spec names real, and a range that still holds a
+// an alias@npm:real[@range] spec names real, and a range that still holds a
 // protocol (':') or a '/' (git, file:, link:, URLs, user/repo) is skipped.
 //
 // Berry: name and version come from an entry's 2-space "resolution" line,
-// "name@npm:version"; any other protocol (workspace:, patch:, portal:,
-// file:, git) is skipped.
+// "name@npm:version", cut at a "::" locator binding; any other protocol
+// (workspace:, patch:, portal:, file:, git) is skipped.
 //
 // A version that does not start with a digit after an optional 'v' is
 // skipped; every deeper line is ignored. Exact.
@@ -109,6 +109,9 @@ func parseYarnLock(r io.Reader, c *stacks.Collector) error {
 			if !ok {
 				continue
 			}
+			// A locator binding ("::__archiveUrl=…") follows the version
+			// when the tarball URL is not the registry's usual one.
+			version, _, _ = strings.Cut(version, "::")
 			pkgName = res[:i]
 		}
 		if !registryVersion(version) {
@@ -154,11 +157,12 @@ func yarnV1Name(header string) string {
 	}
 	name, rng := spec[:i], spec[i+1:]
 	if r, ok := strings.CutPrefix(rng, "npm:"); ok {
-		// alias@npm:real@range names real; a@npm:range is a itself.
+		// alias@npm:real@range names real; alias@npm:real, without a
+		// range, names real too (Yarn 1 reads it as real@latest).
 		if aliased, after, ok := cutLastAt(r); ok {
 			name, rng = aliased, after
 		} else {
-			rng = r
+			name, rng = r, ""
 		}
 	}
 	if strings.ContainsAny(rng, ":/") {

@@ -115,7 +115,7 @@ func (w *walker) elements(fn func() error) error {
 			return err
 		}
 	}
-	_, err := w.next() // ']', or the error that ended the input
+	_, err := w.next() // ']', or a mismatched close
 	return err
 }
 

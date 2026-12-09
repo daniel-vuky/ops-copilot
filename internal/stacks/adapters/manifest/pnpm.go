@@ -241,7 +241,7 @@ func pnpmKeyLine(k string, n int) (string, error) {
 // starts a peer suffix), v6 "/name@version", v9 "name@version". A "(…)"
 // suffix is cut at the first '(' before the split, since suffixes hold
 // '@' and '/'. It reports false for a key without its version's shape,
-// such as a git or tarball entry.
+// such as a git or tarball entry, or whose name holds ':'.
 func pnpmKey(v int, key string) (name, version string, ok bool) {
 	if i := strings.IndexByte(key, '('); i >= 0 {
 		key = key[:i]
@@ -283,7 +283,10 @@ func pnpmKey(v int, key string) (name, version string, ok bool) {
 			return "", "", false
 		}
 	}
-	if name == "" || !registryVersion(version) || strings.ContainsAny(version, "/:") {
+	// No npm name holds ':', so a name with one is a URL cut at an '@'
+	// inside it (a tarball key).
+	if name == "" || strings.IndexByte(name, ':') >= 0 ||
+		!registryVersion(version) || strings.ContainsAny(version, "/:") {
 		return "", "", false
 	}
 	return name, version, true

@@ -115,6 +115,17 @@ func TestPnpmLock(t *testing.T) {
 			want: []stacks.Package{a},
 		},
 		{
+			name: "tarball keys whose URL ends in @digits skipped",
+			in:   v9 + "  vite@https://pkg.pr.new/vite@1234:\n  'x@https://example.test/x@2.0.0':\n  a@1.0.0:\n",
+			want: []stacks.Package{a},
+		},
+		{
+			name: "v6 and v5 keys with ':' in the name skipped",
+			in: "lockfileVersion: '6.0'\npackages:\n  /x@https://example.test/x@2.0.0:\n  /a@1.0.0:\n" +
+				"---\nlockfileVersion: 5.4\npackages:\n  /http:x/1.0.0:\n  /a/1.0.0:\n",
+			want: []stacks.Package{a},
+		},
+		{
 			name: "a deeper line with a flow collection or an alias is skipped",
 			in: v9 + "  a@1.0.0:\n    resolution: {integrity: sha512-x}\n    engines: *e\n" +
 				"    cpu: [x64]\n    x: &y z\n    ? q\n",

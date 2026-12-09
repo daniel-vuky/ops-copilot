@@ -147,11 +147,13 @@ func TestLineBoundsToEOF(t *testing.T) {
 	const maxPeak = 64 << 20
 	const pnpmHead = "lockfileVersion: '9.0'\n\npackages:\n\n"
 	const yarnHead = "# yarn lockfile v1\n\n"
+	const goHead = "module example.test/app\n\n"
 
 	n := func(head, item string) int { return (size - len(head)) / (len(item) + 1) }
 	pnpmDup := "  a@1.0.0(b@2.0.0):\n    resolution: {integrity: sha512-x}\n    engines: {node: '>=10'}\n"
 	yarnDup := "\"a@^1.0.0\", a@1.0.0:\n  version \"1.0.0\"\n  resolved \"https://registry.npmjs.org/a/-/a-1.0.0.tgz\"\n"
 	reqDup := "a==1.0.0 --hash=sha256:0123456789abcdef"
+	goDup := "require example.test/a v1.0.0 // indirect"
 	long := strings.Repeat("x", 70<<10)
 
 	tests := []struct {
@@ -175,6 +177,10 @@ func TestLineBoundsToEOF(t *testing.T) {
 		{
 			name: "requirements.txt duplicates", file: stacks.Requirements, want: 1,
 			r: &genReader{sep: "\n", n: n("", reqDup), item: func(int) string { return reqDup }},
+		},
+		{
+			name: "go.mod duplicates", file: stacks.GoMod, want: 1,
+			r: &genReader{head: goHead, sep: "\n", n: n(goHead, goDup), item: func(int) string { return goDup }},
 		},
 		{
 			name: "20,001 distinct pnpm keys", file: stacks.PnpmLock, reason: stacks.ReasonTooMany,

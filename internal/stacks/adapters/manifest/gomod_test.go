@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/daniel-vuky/ops-copilot/internal/stacks"
@@ -148,4 +149,43 @@ func FuzzGoMod(f *testing.F) {
 	f.Add(readFixture(f, "basic-go.mod"))
 	f.Add([]byte("module m\nrequire (\n\t\"a\" v1.0.0 // indirect\n)\nreplace a v1.0.0 => b v1.2.0\n"))
 	f.Fuzz(func(t *testing.T, data []byte) { fuzzParse(t, stacks.GoMod, data) })
+}
+
+// TestGoModCaps checks the caps on the requires and replacements a go.mod
+// keeps until its end (ADR 0016 decision 8).
+func TestGoModCaps(t *testing.T) {
+	t.Parallel()
+
+	require := func(i int) string { return "require example.test/p" + strconv.Itoa(i) + " v1.0.0" }
+	replace := func(i int) string { return "replace example.test/p" + strconv.Itoa(i) + " => example.test/x v1.0.0" }
+	tests := []struct {
+		name   string
+		item   func(int) string
+		n      int
+		want   int
+		reason string
+	}{
+		{name: "20,000 requires", item: require, n: stacks.MaxFilePackages, want: stacks.MaxFilePackages},
+		{name: "20,001 requires", item: require, n: stacks.MaxFilePackages + 1, reason: stacks.ReasonTooMany},
+		{name: "20,000 replacements", item: replace, n: stacks.MaxFilePackages, want: 0},
+		{name: "20,001 replacements", item: replace, n: stacks.MaxFilePackages + 1, reason: stacks.ReasonTooMany},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := New().Parse(stacks.GoMod, &genReader{head: "module example.test/app\n", sep: "\n", n: tt.n, item: tt.item})
+			if tt.reason != "" {
+				wantReason(t, err, tt.reason)
+				// Line 1 is the module line.
+				wantLine(t, err, 1+stacks.MaxFilePackages+1)
+				return
+			}
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if len(got) != tt.want {
+				t.Fatalf("%d packages, want %d", len(got), tt.want)
+			}
+		})
+	}
 }

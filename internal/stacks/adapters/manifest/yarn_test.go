@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/daniel-vuky/ops-copilot/internal/stacks"
@@ -118,6 +119,18 @@ func TestYarnLock(t *testing.T) {
 			name: "Berry nested resolution ignored",
 			in:   berry + "\"a@npm:^1\":\n  resolution: \"a@npm:1.0.0\"\n  dependencies:\n    resolution: \"b@npm:2.0.0\"\n",
 			want: []stacks.Package{a},
+		},
+		{
+			name: "Berry locator binding cut from the version",
+			in: berry + "\"a@npm:^1\":\n  resolution: \"a@npm:1.0.0::__archiveUrl=https%3A%2F%2Fnpm.example.test%2Fa%2F-%2Fa-1.0.0.tgz\"\n" +
+				"\"b@npm:^2\":\n  resolution: \"b@npm:2.0.0::__archiveUrl=" + strings.Repeat("x", 200) + "\"\n",
+			want: []stacks.Package{a, {Ecosystem: stacks.Npm, Name: "b", Version: "2.0.0"}},
+		},
+		{
+			name: "v1 alias without a range names the real package",
+			in: v1 + "\"alias@npm:a\":\n  version \"1.0.0\"\n" +
+				"\"alias2@npm:@scope/real\":\n  version \"1.2.0\"\n",
+			want: []stacks.Package{a, scopedReal},
 		},
 		{name: "Berry without entries", in: berry, want: []stacks.Package{}},
 		{name: "empty file", in: "", reason: stacks.ReasonUnknownFormat},
