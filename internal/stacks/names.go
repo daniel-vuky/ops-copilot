@@ -24,8 +24,11 @@ var FileNames = []FileName{
 }
 
 // LookupFileName returns the accepted name equal to client byte for byte,
-// or false. client is the multipart part's file name; nothing is trimmed,
-// folded or cleaned, so "Package.json" and "../package.json" are refused.
+// or false. client is the multipart part's file name as Part.FileName
+// gives it, already a base name, so an upload named "../package.json"
+// arrives as "package.json". LookupFileName itself trims, folds and cleans
+// nothing: "Package.json" is refused, and so is a name with a directory if
+// a caller passes one.
 func LookupFileName(client string) (FileName, bool) {
 	for _, f := range FileNames {
 		if string(f) == client {

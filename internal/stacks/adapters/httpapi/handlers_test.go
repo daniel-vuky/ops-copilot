@@ -419,6 +419,15 @@ func TestUnsupportedName(t *testing.T) {
 			t.Errorf("%s: message %q; go.sum reason %v, want %v", name, msg, got, wantGoSum)
 		}
 	}
+	// The multipart parser gives the base name of the part's file name, so
+	// a name with a directory is the accepted name it ends in.
+	s := decodeStack(t, "../package.json", e.upload(path, "../package.json", fixture(t, "fixture-package.json")),
+		http.StatusOK)
+	if len(s.Files) != 1 || s.Files[0].Name != "package.json" {
+		t.Fatalf("../package.json: files %+v, want one package.json", s.Files)
+	}
+	rm := e.do(http.MethodDelete, path+"/files/"+strconv.FormatInt(s.Files[0].ID, 10), "")
+	decodeStack(t, "remove package.json", rm, http.StatusOK)
 	// A part without a file name has no accepted name either.
 	wantError(t, "no file name", e.upload(path, "", content), http.StatusUnsupportedMediaType, "unsupported_type")
 	if s := decodeStack(t, "GET", e.do(http.MethodGet, path, ""), http.StatusOK); len(s.Files) != 0 {
@@ -661,8 +670,8 @@ func TestSizeLimits(t *testing.T) {
 	decodeStack(t, "10 MB", e.upload(path, "requirements.txt", body[:10*mib]), http.StatusOK)
 }
 
-// swallowingParser reads the whole file and turns any read failure into a
-// refusal, as a parser that broke the stacks.Parser contract would.
+// swallowingParser never reads the file and refuses it whatever it holds,
+// as a parser that broke the stacks.Parser contract would.
 type swallowingParser struct{}
 
 func (swallowingParser) Parse(stacks.FileName, io.Reader) ([]stacks.Package, error) {
@@ -735,6 +744,66 @@ func TestMalformedUploads(t *testing.T) {
 	}
 }
 
+// stalledReader fails as a body read past the read deadline of ADR 0009 §2
+// does.
+type stalledReader struct{}
+
+func (stalledReader) Read([]byte) (int, error) { return 0, os.ErrDeadlineExceeded }
+
+// A body that stops arriving answers 400 with its own message on both
+// routes that read a body (ADR 0009 §2), and stores nothing.
+func TestStalledBody(t *testing.T) {
+	e := newEnv(t, options{})
+	path := e.project("Payments")
+	const msgStalled = "the upload took too long or stopped arriving; try again"
+
+	// Before the part header: refused by the adapter, which logs it.
+	_, ct := multipartBody(t)
+	req := httptest.NewRequest(http.MethodPost, path+"/files", stalledReader{})
+	req.Header.Set("Content-Type", ct)
+	req.ContentLength = -1
+	start := len(e.logs.String())
+	if msg := wantError(t, "before the part", e.serve(req, false), http.StatusBadRequest,
+		"bad_request"); msg != msgStalled {
+		t.Errorf("before the part: message %q, want %q", msg, msgStalled)
+	}
+	if logged := e.logs.String()[start:]; strings.Count(logged, "\n") != 1 ||
+		!strings.Contains(logged, `"level":"INFO"`) || !strings.Contains(logged, `"outcome":"stalled"`) {
+		t.Errorf("before the part: logged %q, want one info line with outcome stalled", logged)
+	}
+
+	// Inside a go.mod part: the service's read fails, and the answer is the
+	// body's, not a fault.
+	body, ct := multipartBody(t, part{field: "file", filename: "go.mod", content: fixture(t, "basic-go.mod")})
+	head := body.Bytes()[:body.Len()-80]
+	req = httptest.NewRequest(http.MethodPost, path+"/files", io.MultiReader(bytes.NewReader(head), stalledReader{}))
+	req.Header.Set("Content-Type", ct)
+	req.ContentLength = -1
+	start = len(e.logs.String())
+	if msg := wantError(t, "inside the part", e.serve(req, false), http.StatusBadRequest,
+		"bad_request"); msg != msgStalled {
+		t.Errorf("inside the part: message %q, want %q", msg, msgStalled)
+	}
+	if logged := e.logs.String()[start:]; strings.Contains(logged, `"level":"ERROR"`) ||
+		!strings.Contains(logged, `"outcome":"unreadable"`) {
+		t.Errorf("inside the part: logged %q, want the service's unreadable line and no error line", logged)
+	}
+	if s := decodeStack(t, "GET", e.do(http.MethodGet, path, ""), http.StatusOK); len(s.Files) != 0 {
+		t.Errorf("after stalled uploads: files %+v, want none", s.Files)
+	}
+
+	// A hand entry's body.
+	req = httptest.NewRequest(http.MethodPost, path+"/packages", stalledReader{})
+	req.ContentLength = -1
+	if msg := wantError(t, "hand entry", e.serve(req, false), http.StatusBadRequest,
+		"bad_request"); msg != "the request took too long or stopped arriving; try again" {
+		t.Errorf("hand entry: message %q", msg)
+	}
+	if s := decodeStack(t, "GET", e.do(http.MethodGet, path, ""), http.StatusOK); len(s.Packages) != 0 {
+		t.Errorf("after a stalled hand entry: packages %+v, want none", s.Packages)
+	}
+}
+
 func TestOutsideTheGuard(t *testing.T) {
 	e := newEnv(t, options{})
 	path := e.project("Payments")
@@ -761,6 +830,11 @@ func (b blockingParser) Parse(name stacks.FileName, r io.Reader) ([]stacks.Packa
 
 func TestBusy(t *testing.T) {
 	bp := blockingParser{entered: make(chan struct{}, stacks.ParseSlots), release: make(chan struct{})}
+	// Released at the end even when the test fails first, so the holders
+	// never stay blocked while the database closes.
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(bp.release) }) }
+	t.Cleanup(release)
 	e := newEnv(t, options{parser: bp, slotWait: 50 * time.Millisecond})
 	path := e.project("Payments")
 	before := decodeStack(t, "upload", e.upload(path, "package.json", fixture(t, "fixture-package.json")),
@@ -789,7 +863,7 @@ func TestBusy(t *testing.T) {
 	if ra := res.header.Get("Retry-After"); ra != "5" {
 		t.Errorf("busy: Retry-After %q, want 5", ra)
 	}
-	close(bp.release)
+	release()
 	wg.Wait()
 	for i, r := range results {
 		decodeStack(t, "holder "+strconv.Itoa(i), r, http.StatusOK)
@@ -929,6 +1003,9 @@ func TestRefusalLogging(t *testing.T) {
 	declared.ContentLength = 20 * mib
 	notMultipart := httptest.NewRequest(http.MethodPost, path+"/files", strings.NewReader("x"))
 	notMultipart.Header.Set("Content-Type", "text/plain")
+	stalled := httptest.NewRequest(http.MethodPost, path+"/files", stalledReader{})
+	stalled.Header.Set("Content-Type", ct)
+	stalled.ContentLength = -1
 
 	for _, tc := range []struct {
 		what    string
@@ -938,6 +1015,7 @@ func TestRefusalLogging(t *testing.T) {
 		{"415", e.uploadRequest(path, "go.sum", []byte("x")), "unsupported_type"},
 		{"declared 413", declared, "too_large"},
 		{"malformed", notMultipart, "malformed"},
+		{"stalled", stalled, "stalled"},
 		{"unknown project", e.uploadRequest("/api/projects/999/stack", "go.mod", []byte("x")), "not_found"},
 		{"Unassigned", e.uploadRequest(stackPath(projects.UnassignedID), "go.mod", []byte("x")), "unassigned"},
 	} {
