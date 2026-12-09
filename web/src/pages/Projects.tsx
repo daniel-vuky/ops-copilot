@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type DragEvent } from "react";
 import { useSearchParams } from "react-router";
 import { ApiError, errorText } from "../api/client";
 import type { Project } from "../api/types";
@@ -15,6 +15,14 @@ import { StackSection } from "../projects/StackSection";
  * coming back to the project later does not show it again.
  */
 type Notice = { id: number; text: string };
+
+/**
+ * cancelDrag keeps the browser from opening a file dropped next to the
+ * stack's drop zone, which would leave the screen and lose unsaved edits.
+ */
+function cancelDrag(e: DragEvent) {
+  e.preventDefault();
+}
 
 /** StateCard is a card holding one centred message. */
 function StateCard({ title, body }: { title: string; body?: string }) {
@@ -124,7 +132,9 @@ export function Projects() {
         selectedId={selectedId}
         onNew={() => setParams({ project: "new" })}
       />
-      <div className="stack">{editor}</div>
+      <div className="stack" onDragOver={cancelDrag} onDrop={cancelDrag}>
+        {editor}
+      </div>
     </div>
   );
 }

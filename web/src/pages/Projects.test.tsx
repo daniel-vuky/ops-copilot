@@ -901,4 +901,23 @@ describe("Declared stack", () => {
     expect(screen.queryByText(/Declared stack/)).toBeNull();
     expect(sent.some((s) => s.url.endsWith("/stack"))).toBe(false);
   });
+
+  it("cancels dragover and drop anywhere around the editor, uploading nothing", async () => {
+    const sent = serve({ "GET /api/projects/2": () => json(200, project()) });
+    renderProjects("/projects?project=2");
+
+    const form = await editor();
+    await stackSection();
+    const near = new File(["{}"], "package.json");
+    expect(fireEvent.dragOver(form, { dataTransfer: { files: [] } })).toBe(false);
+    expect(fireEvent.drop(form, { dataTransfer: { files: [near] } })).toBe(false);
+    const table = screen.getByRole("table");
+    expect(fireEvent.drop(table, { dataTransfer: { files: [near] } })).toBe(false);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(writes(sent)).toEqual([]);
+  });
 });
+

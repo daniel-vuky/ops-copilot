@@ -6,6 +6,7 @@ import {
   type ChangeEvent,
   type DragEvent,
   type KeyboardEvent,
+  type MouseEvent,
   type RefObject,
 } from "react";
 import { ApiError, errorText } from "../api/client";
@@ -55,6 +56,9 @@ function guessedNote(file: StackFile): string {
     : "ranges, so versions are guessed. Upload the lockfile for exact results.";
 }
 
+/** dropOneText is the refusal of a drop of several files: the section uploads one at a time. */
+const dropOneText = "Drop one file at a time.";
+
 /** Area is the part of the section a write belongs to; its error is shown there. */
 type Area = "files" | "hand";
 
@@ -91,9 +95,11 @@ export function StackSection({ projectId }: StackSectionProps) {
   const nameRef = useRef<HTMLInputElement>(null);
 
   /**
-   * write runs call for area: one write at a time per area. Its answer
-   * replaces the cached stack; a refusal is shown in the area, and a 404
-   * (the file or entry is gone) reloads the stack. It reports success.
+   * write runs call for area: one write at a time per area. A load of the
+   * stack still in flight is cancelled first, so its older answer cannot
+   * replace the write's. The write's answer replaces the cached stack; a
+   * refusal is shown in the area, and a 404 (the file or entry is gone)
+   * reloads the stack. It reports success.
    */
   async function write(area: Area, verb: string, call: () => Promise<Stack>): Promise<boolean> {
     if (running.current[area]) {
@@ -103,6 +109,7 @@ export function StackSection({ projectId }: StackSectionProps) {
     setBusy((prev) => ({ ...prev, [area]: true }));
     setErrors((prev) => ({ ...prev, [area]: null }));
     try {
+      await queryClient.cancelQueries({ queryKey: stackQueryKey(projectId), exact: true });
       queryClient.setQueryData(stackQueryKey(projectId), await call());
       return true;
     } catch (err) {
@@ -161,6 +168,13 @@ export function StackSection({ projectId }: StackSectionProps) {
     e.currentTarget.value = "";
     void upload(file);
   };
+  // The input stays focusable while a write runs (aria-disabled), so it
+  // only refuses to open the file picker then.
+  const onInputClick = (e: MouseEvent<HTMLInputElement>) => {
+    if (busy.files) {
+      e.preventDefault();
+    }
+  };
   const onDragOver = (e: DragEvent<HTMLLabelElement>) => {
     e.preventDefault();
     setOver(true);
@@ -176,12 +190,17 @@ export function StackSection({ projectId }: StackSectionProps) {
   const onDrop = (e: DragEvent<HTMLLabelElement>) => {
     e.preventDefault();
     setOver(false);
-    void upload(e.dataTransfer?.files?.[0]);
+    const dropped = Array.from(e.dataTransfer?.files ?? []);
+    if (dropped.length > 1) {
+      setErrors((prev) => ({ ...prev, files: dropOneText }));
+      return;
+    }
+    void upload(dropped[0]);
   };
   // Enter in the add row adds the entry; the row is in no form, and this
   // keeps it from ever submitting one.
   const onAddKey = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter") {
+    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void add();
     }
@@ -241,7 +260,8 @@ export function StackSection({ projectId }: StackSectionProps) {
               type="file"
               className="sr"
               accept={accept}
-              disabled={busy.files}
+              aria-disabled={busy.files ? "true" : undefined}
+              onClick={onInputClick}
               onChange={onChange}
             />
           </label>
@@ -272,8 +292,12 @@ export function StackSection({ projectId }: StackSectionProps) {
                     className="btn btn-sm btn-ghost"
                     type="button"
                     aria-label={`Remove ${f.name}`}
-                    disabled={busy.files}
-                    onClick={() => void removeFile(f)}
+                    aria-disabled={busy.files ? "true" : undefined}
+                    onClick={() => {
+                      if (!busy.files) {
+                        void removeFile(f);
+                      }
+                    }}
                   >
                     Remove
                   </button>
@@ -316,9 +340,13 @@ export function StackSection({ projectId }: StackSectionProps) {
                       <button
                         className="btn btn-sm btn-ghost"
                         type="button"
-                        aria-label={`Remove ${p.name}`}
-                        disabled={busy.hand}
-                        onClick={() => void removePackage(p.id, p.name)}
+                        aria-label={`Remove ${p.name} ${p.version}`}
+                        aria-disabled={busy.hand ? "true" : undefined}
+                        onClick={() => {
+                          if (!busy.hand) {
+                            void removePackage(p.id, p.name);
+                          }
+                        }}
                       >
                         Remove
                       </button>
@@ -348,6 +376,7 @@ export function StackSection({ projectId }: StackSectionProps) {
                       aria-label="Package name"
                       placeholder="vendor/package"
                       value={name}
+                      readOnly={busy.hand}
                       onChange={(e) => setName(e.target.value)}
                       onKeyDown={onAddKey}
                       spellCheck={false}
@@ -361,6 +390,7 @@ export function StackSection({ projectId }: StackSectionProps) {
                       aria-label="Version"
                       placeholder="1.2.3"
                       value={version}
+                      readOnly={busy.hand}
                       onChange={(e) => setVersion(e.target.value)}
                       onKeyDown={onAddKey}
                       spellCheck={false}
@@ -372,8 +402,12 @@ export function StackSection({ projectId }: StackSectionProps) {
                     <button
                       className="btn btn-sm"
                       type="button"
-                      disabled={busy.hand}
-                      onClick={() => void add()}
+                      aria-disabled={busy.hand ? "true" : undefined}
+                      onClick={() => {
+                        if (!busy.hand) {
+                          void add();
+                        }
+                      }}
                     >
                       Add
                     </button>

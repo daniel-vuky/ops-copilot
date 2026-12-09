@@ -1,10 +1,10 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { Stack, StackFile, StackPackage } from "../api/types";
 import { meQueryKey, queryClient } from "../app/queryClient";
-import { json, mockFetch, testMe } from "../test/fetch";
+import { json, mockFetch, never, testMe } from "../test/fetch";
 import { StackSection } from "./StackSection";
 
 /** file builds a stack file with sensible defaults. */
@@ -158,7 +158,7 @@ describe("StackSection", () => {
     expect(rows).toHaveLength(4);
     expect(rows[0]).toHaveTextContent("Packagistmagento/product-community-edition2.4.6Yes");
     expect(
-      within(rows[0]).getByRole("button", { name: "Remove magento/product-community-edition" }),
+      within(rows[0]).getByRole("button", { name: "Remove magento/product-community-edition 2.4.6" }),
     ).toBeInTheDocument();
     expect(rows[3]).toBe(addRow());
   });
@@ -276,7 +276,7 @@ describe("StackSection", () => {
     renderSection();
     const card = await section();
 
-    await userEvent.setup().click(within(card).getByRole("button", { name: "Remove php" }));
+    await userEvent.setup().click(within(card).getByRole("button", { name: "Remove php 8.2.12" }));
 
     expect(await within(card).findByRole("heading", { name: "Entered by hand · 2" })).toBeInTheDocument();
     expect(within(card).queryByRole("cell", { name: "php" })).toBeNull();
@@ -394,5 +394,220 @@ describe("StackSection", () => {
     fail = false;
     await userEvent.setup().click(within(alert).getByRole("button", { name: "Retry" }));
     expect(await section()).toHaveAccessibleName("Declared stack · 412 packages");
+  });
+
+  it("says 1 package, not 1 packages", async () => {
+    serve({ ...emptyStack, package_count: 1, packages: [pkg()] });
+    renderSection();
+
+    expect(await section()).toHaveAccessibleName("Declared stack · 1 package");
+  });
+
+  it("uploads one dropped file", async () => {
+    const after: Stack = {
+      ...emptyStack,
+      package_count: 7,
+      files: [file({ id: 4, name: "go.mod", ecosystem: "Go", package_count: 7 })],
+    };
+    const sent = serve(emptyStack, { "POST /api/projects/2/stack/files": () => json(200, after) });
+    renderSection();
+    await section();
+
+    const zone = uploadInput().closest("label") as HTMLElement;
+    fireEvent.drop(zone, { dataTransfer: { files: [new File(["module x"], "go.mod")], types: ["Files"] } });
+
+    expect(await screen.findByRole("listitem")).toHaveTextContent("go.mod7 packages · Go");
+    expect(writes(sent)).toHaveLength(1);
+    expect(((writes(sent)[0].body as FormData).get("file") as File).name).toBe("go.mod");
+  });
+
+  it("refuses a drop of several files and sends nothing", async () => {
+    const sent = serve(emptyStack);
+    renderSection();
+    await section();
+
+    const zone = uploadInput().closest("label") as HTMLElement;
+    fireEvent.drop(zone, {
+      dataTransfer: { files: [new File(["{}"], "package.json"), new File(["x"], "go.mod")] },
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^Drop one file at a time\.$/);
+    expect(zone.nextElementSibling).toBe(screen.getByRole("alert"));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(writes(sent)).toHaveLength(0);
+  });
+
+  it("highlights the zone while a file is dragged over it, children included", async () => {
+    serve(emptyStack);
+    renderSection();
+    await section();
+    const zone = uploadInput().closest("label") as HTMLElement;
+    const child = within(zone).getByText("Upload a lockfile or manifest");
+
+    expect(fireEvent.dragOver(zone, { dataTransfer: { files: [] } })).toBe(false);
+    expect(zone).toHaveClass("oc-drop-over");
+    fireEvent(zone, new MouseEvent("dragleave", { bubbles: true, relatedTarget: child }));
+    expect(zone).toHaveClass("oc-drop-over");
+    fireEvent(zone, new MouseEvent("dragleave", { bubbles: true, relatedTarget: document.body }));
+    expect(zone).not.toHaveClass("oc-drop-over");
+
+    fireEvent.dragOver(zone, { dataTransfer: { files: [] } });
+    fireEvent.drop(zone, { dataTransfer: { files: [] } });
+    expect(zone).not.toHaveClass("oc-drop-over");
+  });
+
+  it("reloads the stack when a write answers 404", async () => {
+    let gets = 0;
+    const after: Stack = { ...designStack, package_count: 23, files: [designStack.files[1]] };
+    const sent = serve(designStack, {
+      "GET /api/projects/2/stack": () => {
+        gets += 1;
+        return json(200, gets === 1 ? designStack : after);
+      },
+      "DELETE /api/projects/2/stack/files/7": () => errorBody(404, "not_found", "not found"),
+    });
+    renderSection();
+    const card = await section();
+
+    await userEvent.setup().click(within(card).getByRole("button", { name: "Remove composer.lock" }));
+
+    expect(await within(card).findByRole("alert")).toHaveTextContent("not found");
+    await waitFor(() => expect(within(card).getAllByRole("listitem")).toHaveLength(1));
+    expect(sent.filter((s) => s.method === "GET")).toHaveLength(2);
+  });
+
+  it("sends one add for two clicks in the same tick", async () => {
+    const sent = serve(emptyStack, { "POST /api/projects/2/stack/packages": () => never() });
+    renderSection();
+    await section();
+
+    const user = userEvent.setup();
+    await user.type(within(addRow()).getByRole("textbox", { name: "Package name" }), "react");
+    await user.type(within(addRow()).getByRole("textbox", { name: "Version" }), "18.2.0");
+    const add = screen.getByRole("button", { name: "Add" });
+    act(() => {
+      add.click();
+      add.click();
+    });
+
+    await waitFor(() => expect(writes(sent)).toHaveLength(1));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(writes(sent)).toHaveLength(1);
+  });
+
+  it("keeps the add row read-only and its buttons focusable while an add is in flight", async () => {
+    const sent = serve(designStack, { "POST /api/projects/2/stack/packages": () => never() });
+    renderSection();
+    const card = await section();
+
+    const user = userEvent.setup();
+    const nameInput = within(addRow()).getByRole("textbox", { name: "Package name" });
+    await user.type(nameInput, "react");
+    await user.type(within(addRow()).getByRole("textbox", { name: "Version" }), "18.2.0");
+    const add = screen.getByRole("button", { name: "Add" });
+    await user.click(add);
+
+    await waitFor(() => expect(add).toHaveAttribute("aria-disabled", "true"));
+    expect(add).not.toBeDisabled();
+    expect(add).toHaveFocus();
+    expect(nameInput).toHaveAttribute("readonly");
+    const remove = within(card).getByRole("button", { name: "Remove php 8.2.12" });
+    expect(remove).toHaveAttribute("aria-disabled", "true");
+    await user.click(remove);
+    expect(writes(sent)).toHaveLength(1);
+  });
+
+  it("keeps focus on Remove when the removal is refused", async () => {
+    serve(designStack, {
+      "DELETE /api/projects/2/stack/packages/11": () => errorBody(503, "busy", "busy, try again"),
+    });
+    renderSection();
+    const card = await section();
+
+    const remove = within(card).getByRole("button", { name: "Remove php 8.2.12" });
+    await userEvent.setup().click(remove);
+
+    expect(await within(card).findByRole("alert")).toHaveTextContent("busy, try again");
+    expect(remove).not.toHaveAttribute("aria-disabled");
+    expect(remove).toHaveFocus();
+  });
+
+  it("moves focus to the block's heading after a removal", async () => {
+    const afterFile: Stack = { ...designStack, package_count: 23, files: [designStack.files[1]] };
+    const afterPkg: Stack = { ...afterFile, packages: designStack.packages.slice(0, 2) };
+    serve(designStack, {
+      "DELETE /api/projects/2/stack/files/7": () => json(200, afterFile),
+      "DELETE /api/projects/2/stack/packages/11": () => json(200, afterPkg),
+    });
+    renderSection();
+    const card = await section();
+    const user = userEvent.setup();
+
+    await user.click(within(card).getByRole("button", { name: "Remove composer.lock" }));
+    await waitFor(() =>
+      expect(within(card).getByRole("heading", { name: "From files" })).toHaveFocus(),
+    );
+
+    await user.click(within(card).getByRole("button", { name: "Remove php 8.2.12" }));
+    await waitFor(() =>
+      expect(within(card).getByRole("heading", { name: /^Entered by hand/ })).toHaveFocus(),
+    );
+  });
+
+  it("does not add on an Enter that ends an IME composition", async () => {
+    const sent = serve(emptyStack);
+    renderSection();
+    await section();
+
+    const version = within(addRow()).getByRole("textbox", { name: "Version" });
+    fireEvent.keyDown(version, { key: "Enter", isComposing: true });
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(writes(sent)).toHaveLength(0);
+  });
+
+  it("shows the write's answer, not an older load still in flight", async () => {
+    let gets = 0;
+    let answerOld: (r: Response) => void = () => {};
+    const after: Stack = {
+      ...emptyStack,
+      package_count: 1,
+      packages: [pkg({ id: 12, ecosystem: "npm", name: "react", version: "18.2.0" })],
+    };
+    serve(emptyStack, {
+      "GET /api/projects/2/stack": () => {
+        gets += 1;
+        if (gets === 1) {
+          return json(200, emptyStack);
+        }
+        return new Promise<Response>((resolve) => {
+          answerOld = resolve;
+        });
+      },
+      "POST /api/projects/2/stack/packages": () => json(201, after),
+    });
+    renderSection();
+    await section();
+    act(() => {
+      void queryClient.invalidateQueries({ queryKey: ["projects", "stack", 2] });
+    });
+    await waitFor(() => expect(gets).toBe(2));
+
+    const user = userEvent.setup();
+    await user.type(within(addRow()).getByRole("textbox", { name: "Package name" }), "react");
+    await user.type(within(addRow()).getByRole("textbox", { name: "Version" }), "18.2.0{Enter}");
+    expect(await screen.findByRole("cell", { name: "react" })).toBeInTheDocument();
+
+    await act(async () => {
+      answerOld(json(200, emptyStack));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(screen.getByRole("cell", { name: "react" })).toBeInTheDocument();
   });
 });
