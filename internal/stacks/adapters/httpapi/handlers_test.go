@@ -830,18 +830,22 @@ func (b blockingParser) Parse(name stacks.FileName, r io.Reader) ([]stacks.Packa
 
 func TestBusy(t *testing.T) {
 	bp := blockingParser{entered: make(chan struct{}, stacks.ParseSlots), release: make(chan struct{})}
-	// Released at the end even when the test fails first, so the holders
-	// never stay blocked while the database closes.
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(bp.release) }) }
-	t.Cleanup(release)
+	var wg sync.WaitGroup
 	e := newEnv(t, options{parser: bp, slotWait: 50 * time.Millisecond})
+	// Registered after newEnv, so it runs before the database closes:
+	// the holders are released and waited for even when the test fails
+	// first.
+	t.Cleanup(func() {
+		release()
+		wg.Wait()
+	})
 	path := e.project("Payments")
 	before := decodeStack(t, "upload", e.upload(path, "package.json", fixture(t, "fixture-package.json")),
 		http.StatusOK)
 
 	// Two go.mod uploads hold both slots.
-	var wg sync.WaitGroup
 	results := make([]result, stacks.ParseSlots)
 	for i := range stacks.ParseSlots {
 		other := e.project("Holder " + strconv.Itoa(i))

@@ -162,18 +162,26 @@ func TestGoModCaps(t *testing.T) {
 		name   string
 		item   func(int) string
 		n      int
+		tail   string
 		want   int
 		reason string
 	}{
 		{name: "20,000 requires", item: require, n: stacks.MaxFilePackages, want: stacks.MaxFilePackages},
 		{name: "20,001 requires", item: require, n: stacks.MaxFilePackages + 1, reason: stacks.ReasonTooMany},
+		{
+			// The cap counts before replacements: the local replace
+			// below would drop p0, but the file is refused first.
+			name: "20,001 requires and a local replace", item: require, n: stacks.MaxFilePackages + 1,
+			tail: "\nreplace example.test/p0 => ../x\n", reason: stacks.ReasonTooMany,
+		},
 		{name: "20,000 replacements", item: replace, n: stacks.MaxFilePackages, want: 0},
 		{name: "20,001 replacements", item: replace, n: stacks.MaxFilePackages + 1, reason: stacks.ReasonTooMany},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := New().Parse(stacks.GoMod, &genReader{head: "module example.test/app\n", sep: "\n", n: tt.n, item: tt.item})
+			gen := &genReader{head: "module example.test/app\n", sep: "\n", tail: tt.tail, n: tt.n, item: tt.item}
+			got, err := New().Parse(stacks.GoMod, gen)
 			if tt.reason != "" {
 				wantReason(t, err, tt.reason)
 				// Line 1 is the module line.

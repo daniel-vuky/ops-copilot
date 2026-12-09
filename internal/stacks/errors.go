@@ -42,7 +42,8 @@ func (e *InvalidEntryError) Error() string {
 }
 
 // The reasons of a ParseError: fixed strings shown to the client as they
-// are (ADR 0016 decision 15).
+// are (ADR 0016 decision 15). A new reason must also be added to
+// knownReason, or the service maps it to ReasonInternal.
 const (
 	ReasonInvalidJSON        = "the file is not valid JSON"
 	ReasonTooDeep            = "the file nests deeper than 64 levels"

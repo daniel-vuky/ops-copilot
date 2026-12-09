@@ -120,9 +120,13 @@ func TestPnpmLock(t *testing.T) {
 			want: []stacks.Package{a},
 		},
 		{
-			name: "v6 and v5 keys with ':' in the name skipped",
-			in: "lockfileVersion: '6.0'\npackages:\n  /x@https://example.test/x@2.0.0:\n  /a@1.0.0:\n" +
-				"---\nlockfileVersion: 5.4\npackages:\n  /http:x/1.0.0:\n  /a/1.0.0:\n",
+			name: "v6 keys with ':' in the name skipped",
+			in:   "lockfileVersion: '6.0'\npackages:\n  /x@https://example.test/x@2.0.0:\n  /a@1.0.0:\n",
+			want: []stacks.Package{a},
+		},
+		{
+			name: "v5 keys with ':' in the name skipped",
+			in:   "lockfileVersion: 5.4\npackages:\n  /http:x/1.0.0:\n  /a/1.0.0:\n",
 			want: []stacks.Package{a},
 		},
 		{

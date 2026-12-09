@@ -132,6 +132,14 @@ func TestYarnLock(t *testing.T) {
 				"\"alias2@npm:@scope/real\":\n  version \"1.2.0\"\n",
 			want: []stacks.Package{a, scopedReal},
 		},
+		{
+			name: "v1 alias to a URL or a file skipped",
+			in: v1 + "\"x@npm:https://u@h\":\n  version \"1.0.0\"\n" +
+				"\"y@npm:https://example.test/y.tgz\":\n  version \"1.0.0\"\n" +
+				"\"z@npm:file:k\":\n  version \"1.0.0\"\n" +
+				"a@^1:\n  version \"1.0.0\"\n",
+			want: []stacks.Package{a},
+		},
 		{name: "Berry without entries", in: berry, want: []stacks.Package{}},
 		{name: "empty file", in: "", reason: stacks.ReasonUnknownFormat},
 		{name: "comments only", in: "# hello\n", reason: stacks.ReasonUnknownFormat},

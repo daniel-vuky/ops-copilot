@@ -165,6 +165,11 @@ func yarnV1Name(header string) string {
 			name, rng = r, ""
 		}
 	}
+	// No npm name holds ':', so an alias naming one points at a URL or a
+	// file, in either alias form.
+	if strings.IndexByte(name, ':') >= 0 {
+		return ""
+	}
 	if strings.ContainsAny(rng, ":/") {
 		return ""
 	}
