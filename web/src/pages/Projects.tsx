@@ -19,8 +19,13 @@ type Notice = { id: number; text: string };
 /**
  * cancelDrag keeps the browser from opening a file dropped next to the
  * stack's drop zone, which would leave the screen and lose unsaved edits.
+ * Only file drags are cancelled, so dragging text into a field still works.
  */
 function cancelDrag(e: DragEvent) {
+  // types may be a DOMStringList in older browsers, so read it as an array.
+  if (!Array.from(e.dataTransfer.types).includes("Files")) {
+    return;
+  }
   e.preventDefault();
 }
 

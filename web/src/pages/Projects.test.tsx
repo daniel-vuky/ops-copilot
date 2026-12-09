@@ -909,15 +909,26 @@ describe("Declared stack", () => {
     const form = await editor();
     await stackSection();
     const near = new File(["{}"], "package.json");
-    expect(fireEvent.dragOver(form, { dataTransfer: { files: [] } })).toBe(false);
-    expect(fireEvent.drop(form, { dataTransfer: { files: [near] } })).toBe(false);
+    expect(fireEvent.dragOver(form, { dataTransfer: { files: [], types: ["Files"] } })).toBe(false);
+    expect(fireEvent.drop(form, { dataTransfer: { files: [near], types: ["Files"] } })).toBe(false);
     const table = screen.getByRole("table");
-    expect(fireEvent.drop(table, { dataTransfer: { files: [near] } })).toBe(false);
+    expect(fireEvent.drop(table, { dataTransfer: { files: [near], types: ["Files"] } })).toBe(false);
 
     await act(async () => {
       await new Promise((r) => setTimeout(r, 20));
     });
     expect(writes(sent)).toEqual([]);
+  });
+
+  it("leaves a text drag and drop around the editor to the browser", async () => {
+    serve({ "GET /api/projects/2": () => json(200, project()) });
+    renderProjects("/projects?project=2");
+
+    const form = await editor();
+    await stackSection();
+    const text = { files: [], types: ["text/plain"] };
+    expect(fireEvent.dragOver(form, { dataTransfer: text })).toBe(true);
+    expect(fireEvent.drop(form, { dataTransfer: text })).toBe(true);
   });
 });
 

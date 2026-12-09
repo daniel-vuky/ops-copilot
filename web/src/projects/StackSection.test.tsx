@@ -6,6 +6,7 @@ import type { Stack, StackFile, StackPackage } from "../api/types";
 import { meQueryKey, queryClient } from "../app/queryClient";
 import { json, mockFetch, never, testMe } from "../test/fetch";
 import { StackSection } from "./StackSection";
+import { stackQueryKey } from "./stackApi";
 
 /** file builds a stack file with sensible defaults. */
 function file(over: Partial<StackFile> = {}): StackFile {
@@ -595,7 +596,7 @@ describe("StackSection", () => {
     renderSection();
     await section();
     act(() => {
-      void queryClient.invalidateQueries({ queryKey: ["projects", "stack", 2] });
+      void queryClient.invalidateQueries({ queryKey: stackQueryKey(2) });
     });
     await waitFor(() => expect(gets).toBe(2));
 
