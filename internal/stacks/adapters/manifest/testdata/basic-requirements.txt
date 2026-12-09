@@ -1,0 +1,21 @@
+# A hand-written requirements.txt for the parser tests.
+--index-url https://pypi.example.test/simple
+-r other-requirements.txt
+-c constraints.txt
+-e git+https://example.test/org/editable.git#egg=editable
+
+Django==4.2.7
+requests>=2.31
+flask
+uvicorn[standard]==0.23.2; python_version >= "3.8"
+Pillow == 10.1.0 \
+    --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000 \
+    --hash=sha256:1111111111111111111111111111111111111111111111111111111111111111
+numpy>=1.24,<2.0  # a trailing comment
+SQLAlchemy~=2.0.23
+typing_extensions===4.8.0
+pydantic != 2.0.0, >= 1.10
+
+https://example.test/packages/direct-1.0.0.tar.gz
+./local/package
+mylib @ https://example.test/packages/mylib-1.0.0.whl

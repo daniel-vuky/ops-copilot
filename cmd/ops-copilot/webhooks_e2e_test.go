@@ -69,6 +69,7 @@ func stackConfig(dir string) config.Config {
 		DisplayTZ:             "Asia/Ho_Chi_Minh",
 		DocumentMaxFileBytes:  1 << 20,
 		DocumentMaxTotalBytes: 10 << 20,
+		StackMaxFileBytes:     1 << 20,
 	}
 }
 
@@ -122,6 +123,7 @@ func startStackE2E(t *testing.T) *stackE2E {
 		t.Fatalf("knowledgeDeps: %v", err)
 	}
 	projSvc := newProjectsService(cfg, db, clk)
+	stackSvc := newStacksService(cfg, db, clk, logger, projSvc)
 	hooks, err := monitoringDeps(ctx, cfg, db, clk, logger, projSvc)
 	if err != nil {
 		t.Fatalf("monitoringDeps: %v", err)
@@ -139,6 +141,7 @@ func startStackE2E(t *testing.T) *stackE2E {
 		Knowledge:  docs,
 		OAuth:      oauthSvc,
 		Projects:   projSvc,
+		Stacks:     stackSvc,
 		Monitoring: hooks,
 		Stopping:   stopping,
 	})

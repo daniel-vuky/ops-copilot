@@ -15,9 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"mime/multipart"
 	"net/http"
-	"os"
 	"strconv"
 	"time"
 
@@ -411,38 +409,21 @@ func canonicalInt(raw string) (int, bool) {
 func (hs *handlers) withFile(w http.ResponseWriter, r *http.Request, op string,
 	save func(name string, body io.Reader) (knowledge.Document, error), status int,
 ) {
-	bound := hs.svc.MaxBodyBytes()
-	if r.ContentLength > bound {
-		hs.fail(w, r, op, knowledge.ErrTooLarge)
-		return
-	}
-	bounded := http.MaxBytesReader(w, r.Body, bound)
-	// wire records the body's own first failure under the multipart
-	// parser, which can hide it: a read that stops inside a part's header
-	// line comes out as a malformed header (bufio.Reader.ReadLine returns
-	// the partial line and drops the error).
-	wire := &markedReader{r: bounded}
-	r.Body = readCloser{Reader: wire, Closer: bounded}
-
-	part, err := filePart(r)
+	u, err := httpserver.OpenUpload(w, r, hs.svc.MaxBodyBytes(), fileField)
 	if err != nil {
-		if wire.err != nil {
-			err = bodyError(wire.err)
-		}
-		hs.fail(w, r, op, err)
+		hs.fail(w, r, op, bodyError(err))
 		return
 	}
-	body := &markedReader{r: part}
-	d, err := save(part.FileName(), body)
-	if err != nil && body.err != nil {
+	d, err := save(u.Name, u.Body)
+	if err != nil {
 		// A read of the part failed: the body broke the bound or the
 		// multipart framing, took too long or stopped arriving, or the
-		// client went away. That, preferring the body's own failure, not
-		// the service's wrapped read error, is the answer. A stalled read
-		// also cancelled r.Context(), so nothing here may rely on it.
-		err = bodyError(body.err)
-		if wire.err != nil {
-			err = bodyError(wire.err)
+		// client went away. That, not the service's wrapped read error, is
+		// the answer; Err is nil for a fault of the service or the upload
+		// folder. A stalled read also cancelled r.Context(), so nothing
+		// here may rely on it.
+		if uerr := u.Err(); uerr != nil {
+			err = bodyError(uerr)
 		}
 	}
 	if err != nil {
@@ -452,66 +433,18 @@ func (hs *handlers) withFile(w http.ResponseWriter, r *http.Request, op string,
 	writeJSON(w, status, toJSON(d))
 }
 
-// filePart returns the first part of r's multipart body whose form name is
-// "file", skipping any other part. It returns knowledge.ErrBadRequest when
-// the body is not multipart, is malformed or has no such part,
-// knowledge.ErrTooLarge when it passes the bound, and errStalled when it
-// stops arriving.
-func filePart(r *http.Request) (*multipart.Part, error) {
-	mr, err := r.MultipartReader()
-	if err != nil {
-		return nil, knowledge.ErrBadRequest
-	}
-	for {
-		part, err := mr.NextPart()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil, knowledge.ErrBadRequest
-			}
-			return nil, bodyError(err)
-		}
-		if part.FormName() == fileField {
-			return part, nil
-		}
-	}
-}
-
-// bodyError maps a failed read of the request body: past the bound is
-// knowledge.ErrTooLarge, past the read deadline errStalled, anything else
-// knowledge.ErrBadRequest.
+// bodyError maps an upload error of httpserver.OpenUpload or Upload.Err to
+// the error fail answers: past the bound is knowledge.ErrTooLarge, past the
+// read deadline errStalled, anything else knowledge.ErrBadRequest.
 func bodyError(err error) error {
-	var tooLarge *http.MaxBytesError
 	switch {
-	case errors.As(err, &tooLarge):
+	case errors.Is(err, httpserver.ErrUploadTooLarge):
 		return knowledge.ErrTooLarge
-	case errors.Is(err, os.ErrDeadlineExceeded):
+	case errors.Is(err, httpserver.ErrUploadStalled):
 		return errStalled
 	default:
 		return knowledge.ErrBadRequest
 	}
-}
-
-// markedReader records the first error of its reader other than io.EOF, so
-// the handler can tell a broken request body from a fault of the upload
-// folder, which the BlobStore reports the same way, and see a failure of
-// the body that the multipart parser hides.
-type markedReader struct {
-	r   io.Reader
-	err error
-}
-
-func (m *markedReader) Read(p []byte) (int, error) {
-	n, err := m.r.Read(p)
-	if err != nil && !errors.Is(err, io.EOF) && m.err == nil {
-		m.err = err
-	}
-	return n, err
-}
-
-// readCloser joins a Reader and the Closer of the body it reads.
-type readCloser struct {
-	io.Reader
-	io.Closer
 }
 
 // principal returns the person the guard signed in, or answers 500 when

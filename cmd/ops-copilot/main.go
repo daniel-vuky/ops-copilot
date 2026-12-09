@@ -2,8 +2,8 @@
 // loads its configuration from the environment, opens the SQLite store in
 // DATA_DIR, requeues the jobs a previous run left running, sweeps the upload
 // folder of files no document uses, loads the webhook tokens, and serves
-// the public HTTP port, with the embedded OAuth server, the project and
-// webhook routes, the hook routes that ingest alerts into investigations,
+// the public HTTP port, with the embedded OAuth server, the project,
+// declared stack and webhook routes, the hook routes that ingest alerts into investigations,
 // the API key routes, the document tools on /mcp and the embedded SPA for
 // every UI path, beside the job scheduler until SIGINT or SIGTERM.
 // "ops-copilot version" prints its version. "ops-copilot extract <type>
@@ -58,6 +58,10 @@ import (
 	projhttp "github.com/daniel-vuky/ops-copilot/internal/projects/adapters/httpapi"
 	projsqlite "github.com/daniel-vuky/ops-copilot/internal/projects/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/secretfilter"
+	"github.com/daniel-vuky/ops-copilot/internal/stacks"
+	stackhttp "github.com/daniel-vuky/ops-copilot/internal/stacks/adapters/httpapi"
+	"github.com/daniel-vuky/ops-copilot/internal/stacks/adapters/manifest"
+	stackssqlite "github.com/daniel-vuky/ops-copilot/internal/stacks/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/web"
 )
 
@@ -194,6 +198,9 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 	// One projects service serves /api/projects and matches alerts to
 	// projects (ADR 0015 §10).
 	projSvc := newProjectsService(cfg, db, clock.System{})
+	// The declared stacks of those projects (ADR 0016), judged through the
+	// same projects service.
+	stackSvc := newStacksService(cfg, db, clock.System{}, logger, projSvc)
 	// Loaded before the listener opens, so the hook routes never refuse a
 	// stored token (ADR 0012 §7).
 	hooks, err := monitoringDeps(ctx, cfg, db, clock.System{}, logger, projSvc)
@@ -231,6 +238,7 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		OAuth:      oauthSvc,
 		APIKeys:    newAPIKeysService(cfg, db, clock.System{}, logger),
 		Projects:   projSvc,
+		Stacks:     stackSvc,
 		Monitoring: hooks,
 		Stopping:   stopping,
 	})
@@ -294,6 +302,10 @@ type httpDeps struct {
 	// Projects is served under /api/projects (ADR 0012 §4); nil mounts no
 	// project route.
 	Projects *projects.Service
+	// Stacks is served under /api/projects/{id}/stack (ADR 0016 decision
+	// 14); nil mounts no stack route. Its MaxBodyBytes counts in the drain
+	// limit.
+	Stacks *stacks.Service
 	// Monitoring is the webhook service (ADR 0012 §5–§8), already loaded:
 	// it serves the admin API under /api/webhooks and the two hook routes
 	// under /hooks/. nil mounts neither, and every /hooks/ path answers the
@@ -316,12 +328,14 @@ type httpDeps struct {
 // document tools on /mcp when d.Knowledge, d.OAuth and d.APIKeys are all
 // set (newMCPHandler, ADR 0014 decisions 2–4), and all of /api behind the
 // single guard (ADR 0007 §6), itself behind the body policy of ADR 0009:
-// documents, projects, the webhooks admin API, API keys and MCP
-// connections, each when its service is set. The policy's drain limit is
-// the largest /api body bound: d.Knowledge's MaxBodyBytes, or
-// knowledge.BodySlack without a library, which is above the 64 KiB of the
-// project and webhook routes and the 4 KiB of a key create, so a later
-// /api route with a larger bound must raise it here.
+// documents, projects, declared stacks, the webhooks admin API, API keys
+// and MCP connections, each when its service is set. The policy's drain
+// limit is the largest /api body bound (ADR 0009 §3, ADR 0016 decision 7):
+// the larger of d.Knowledge's MaxBodyBytes (knowledge.BodySlack without a
+// library) and d.Stacks' MaxBodyBytes, the upload bounds, which are above
+// the 64 KiB of the project and webhook routes, the 4 KiB of a hand entry
+// and of a key create, so a later /api route with a larger bound must
+// raise it here.
 // Sessions live in d.DB; the login cookie is sealed with a key made here,
 // so one handler is built per process (ADR 0007 §3). It fails only when
 // that key cannot be made.
@@ -351,6 +365,10 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 	}
 	if d.Projects != nil {
 		projhttp.Register(signIn, d.Projects)
+	}
+	if d.Stacks != nil {
+		stackhttp.Register(signIn, d.Stacks, d.Config.DisplayTZ)
+		drainLimit = max(drainLimit, d.Stacks.MaxBodyBytes())
 	}
 	if d.Monitoring != nil {
 		monhttp.Register(signIn, d.Monitoring, d.Config.DisplayTZ)
@@ -452,6 +470,40 @@ func newProjectsService(cfg config.Config, db *sqlite.DB, clk clock.Clock) *proj
 		Clock:        clk,
 		ReceivesMail: newAllowlist(cfg).ReceivesMail,
 	})
+}
+
+// newStacksService returns the declared stacks domain (ADR 0016) on db,
+// with the parsers of internal/stacks/adapters/manifest and
+// STACK_MAX_FILE_MB as its file limit. A project exists when projSvc finds
+// it; projSvc must be the one that serves /api/projects. Its one line per
+// change goes to logger.
+func newStacksService(cfg config.Config, db *sqlite.DB, clk clock.Clock, logger *slog.Logger,
+	projSvc *projects.Service,
+) *stacks.Service {
+	return stacks.NewService(stacks.ServiceDeps{
+		Repo:         stackssqlite.NewStore(db),
+		Tx:           db,
+		Clock:        clk,
+		Parser:       manifest.New(),
+		Projects:     projectExists(projSvc),
+		Logger:       logger,
+		MaxFileBytes: cfg.StackMaxFileBytes,
+	})
+}
+
+// projectExists adapts projSvc.Get to stacks.ProjectExists:
+// projects.ErrNotFound is false and no error.
+func projectExists(projSvc *projects.Service) stacks.ProjectExists {
+	return func(ctx context.Context, id int64) (bool, error) {
+		_, err := projSvc.Get(ctx, id)
+		switch {
+		case err == nil:
+			return true, nil
+		case errors.Is(err, projects.ErrNotFound):
+			return false, nil
+		}
+		return false, err
+	}
 }
 
 // monitoringDeps returns the webhook service of ADR 0012 §5–§8 on db, with

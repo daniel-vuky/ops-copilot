@@ -1,0 +1,8 @@
+lockfileVersion: '9.0'
+
+packages:
+
+  is-number@7.0.0: &base
+    resolution: {integrity: sha512-AAAA}
+
+  is-odd@3.0.1: *base

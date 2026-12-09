@@ -15,6 +15,7 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/clock"
+	"github.com/daniel-vuky/ops-copilot/internal/stacks"
 )
 
 // rawWait bounds every read and write of the raw client below.
@@ -146,6 +147,50 @@ func TestAPIBodyPolicyWired(t *testing.T) {
 			// Without a drain, net/http answers with Connection: close or,
 			// depending on the socket buffers, resets the connection first;
 			// anything else is a failure.
+			closed := got == writeFailed || got == readFailed || got == announcedClose
+			if tc.kept && got != kept || !tc.kept && !closed {
+				t.Errorf("%d bytes: %v (%s), want kept %v", tc.n, got, detail, tc.kept)
+			}
+		})
+	}
+}
+
+// The drain limit is the largest /api body bound (ADR 0009 §3, ADR 0016
+// decision 7): the stack upload bound when STACK_MAX_FILE_MB is above
+// DOCUMENT_MAX_FILE_MB, else the documents bound.
+func TestAPIBodyDrainLimitFollowsStacks(t *testing.T) {
+	const (
+		docFile   = 1 << 20
+		stackFile = 3 << 20
+		bigDoc    = 4 << 20
+	)
+	cfg := e2eConfig()
+	cfg.DocumentMaxFileBytes = docFile
+	cfg.StackMaxFileBytes = stackFile
+	db := openE2EDB(t)
+	stackSvc := newStacksService(cfg, db, clock.System{}, slog.New(slog.DiscardHandler),
+		newProjectsService(cfg, db, clock.System{}))
+	if got := stackSvc.MaxFileBytes(); got != stackFile {
+		t.Fatalf("stack service MaxFileBytes %d, want STACK_MAX_FILE_MB's %d", got, stackFile)
+	}
+	docs := knowledge.NewService(knowledge.ServiceDeps{MaxFileBytes: docFile, MaxTotalBytes: 10 * docFile})
+	bigDocs := knowledge.NewService(knowledge.ServiceDeps{MaxFileBytes: bigDoc, MaxTotalBytes: 10 * bigDoc})
+	stackAbove := serveHTTP(t, httpDeps{Knowledge: docs, Stacks: stackSvc})
+	docsAbove := serveHTTP(t, httpDeps{Knowledge: bigDocs, Stacks: stackSvc})
+
+	for _, tc := range []struct {
+		name string
+		addr string
+		n    int
+		kept bool
+	}{
+		{"stack bound", stackAbove, stackFile + stacks.BodySlack, true},
+		{"past the stack bound", stackAbove, stackFile + stacks.BodySlack + 1, false},
+		{"documents bound above the stack's", docsAbove, bigDoc + knowledge.BodySlack, true},
+		{"past the documents bound above the stack's", docsAbove, bigDoc + knowledge.BodySlack + 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, detail := refusedUpload(t, tc.addr, tc.n)
 			closed := got == writeFailed || got == readFailed || got == announcedClose
 			if tc.kept && got != kept || !tc.kept && !closed {
 				t.Errorf("%d bytes: %v (%s), want kept %v", tc.n, got, detail, tc.kept)

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type DragEvent } from "react";
 import { useSearchParams } from "react-router";
 import { ApiError, errorText } from "../api/client";
 import type { Project } from "../api/types";
@@ -6,6 +6,7 @@ import { useUser } from "../auth/UserContext";
 import { parseSelection, useProject, useProjects } from "../projects/api";
 import { ProjectEditor } from "../projects/ProjectEditor";
 import { ProjectList } from "../projects/ProjectList";
+import { StackSection } from "../projects/StackSection";
 
 /**
  * Notice is a message for the editor of one project. The editor shows it
@@ -14,6 +15,19 @@ import { ProjectList } from "../projects/ProjectList";
  * coming back to the project later does not show it again.
  */
 type Notice = { id: number; text: string };
+
+/**
+ * cancelDrag keeps the browser from opening a file dropped next to the
+ * stack's drop zone, which would leave the screen and lose unsaved edits.
+ * Only file drags are cancelled, so dragging text into a field still works.
+ */
+function cancelDrag(e: DragEvent) {
+  // types may be a DOMStringList in older browsers, so read it as an array.
+  if (!Array.from(e.dataTransfer.types).includes("Files")) {
+    return;
+  }
+  e.preventDefault();
+}
 
 /** StateCard is a card holding one centred message. */
 function StateCard({ title, body }: { title: string; body?: string }) {
@@ -30,7 +44,9 @@ function StateCard({ title, body }: { title: string; body?: string }) {
 /**
  * Projects is the Projects screen (UC-10, ADR 0012 §14): the project list
  * and the editor of the project chosen in ?project= ("new" for the
- * new-project form). No "Declared stack" section yet (UC-14).
+ * new-project form). Below the editor of an existing project other than
+ * "Unassigned" sits its "Declared stack" section (UC-14, ADR 0016 §16), a
+ * sibling of the form so nothing in it submits the project.
  */
 export function Projects() {
   const { user } = useUser();
@@ -76,14 +92,17 @@ export function Projects() {
     // saves, so it waits for an answer fetched now rather than a cached one;
     // a failed refetch shows the error, not the cached project.
     editor = (
-      <ProjectEditor
-        key={selection.id}
-        project={detail.data}
-        isAdmin={isAdmin}
-        notice={notice?.id === selection.id ? notice.text : null}
-        onNoticeShown={() => setNotice(null)}
-        onCreated={onCreated}
-      />
+      <>
+        <ProjectEditor
+          key={selection.id}
+          project={detail.data}
+          isAdmin={isAdmin}
+          notice={notice?.id === selection.id ? notice.text : null}
+          onNoticeShown={() => setNotice(null)}
+          onCreated={onCreated}
+        />
+        {!detail.data.builtin && <StackSection key={`stack-${selection.id}`} projectId={selection.id} />}
+      </>
     );
   } else if (detail.error !== null) {
     editor = (
@@ -118,7 +137,9 @@ export function Projects() {
         selectedId={selectedId}
         onNew={() => setParams({ project: "new" })}
       />
-      <div className="stack">{editor}</div>
+      <div className="stack" onDragOver={cancelDrag} onDrop={cancelDrag}>
+        {editor}
+      </div>
     </div>
   );
 }

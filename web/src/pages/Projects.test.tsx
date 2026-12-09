@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it } from "vitest";
-import type { Me, Project, ProjectSummary } from "../api/types";
+import type { Me, Project, ProjectSummary, Stack } from "../api/types";
 import { meQueryKey, queryClient } from "../app/queryClient";
 import { UserProvider } from "../auth/UserContext";
 import { json, mockFetch, never, testMe } from "../test/fetch";
@@ -68,6 +68,9 @@ const unassigned = project({
   updated_at: "1970-01-01T00:00:00Z",
 });
 
+/** emptyStack is the answer of a stack nobody has declared yet. */
+const emptyStack: Stack = { package_count: 0, display_tz: "UTC", files: [], packages: [] };
+
 /** A recorded request with its parsed body. */
 type Sent = { method: string; url: string; body: unknown };
 
@@ -76,7 +79,8 @@ type Handler = (body: unknown) => Response | Promise<Response>;
 
 /**
  * serve stubs fetch: routes keyed "METHOD /path" answer; GET /api/projects
- * defaults to Unassigned and one project; unknown requests answer 404.
+ * defaults to Unassigned and one project, and GET of a project's stack to an
+ * empty stack; unknown requests answer 404.
  */
 function serve(routes: Record<string, Handler> = {}) {
   const sent: Sent[] = [];
@@ -90,6 +94,9 @@ function serve(routes: Record<string, Handler> = {}) {
     }
     if (method === "GET" && url === "/api/projects") {
       return json(200, { projects: [unassignedRow, row()] });
+    }
+    if (method === "GET" && /^\/api\/projects\/[1-9][0-9]*\/stack$/.test(url)) {
+      return json(200, emptyStack);
     }
     return json(404, { error: { code: "not_found", message: "not found" } });
   });
@@ -820,3 +827,108 @@ describe("New project", () => {
     expect(name).toHaveAccessibleDescription(/is taken by project "atlas"/);
   });
 });
+
+describe("Declared stack", () => {
+  /** stackSection waits for the declared stack section of the shown project. */
+  function stackSection() {
+    return screen.findByRole("region", { name: /^Declared stack · / });
+  }
+
+  it("shows the section beside the editor of a project, outside its form", async () => {
+    const sent = serve({ "GET /api/projects/2": () => json(200, project()) });
+    renderProjects("/projects?project=2");
+
+    const form = await editor();
+    const card = await stackSection();
+    expect(card).toHaveAccessibleName("Declared stack · 0 packages");
+    expect(card.tagName).toBe("SECTION");
+    expect(card).toHaveClass("glass");
+    expect(form.contains(card)).toBe(false);
+    expect(card.parentElement).toBe(form.parentElement);
+    for (const button of within(card).getAllByRole("button")) {
+      expect(button).toHaveAttribute("type", "button");
+    }
+    expect(sent.some((s) => s.url === "/api/projects/2/stack")).toBe(true);
+  });
+
+  it("adds a hand entry on Enter in the add row and never saves the project", async () => {
+    const sent = serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "POST /api/projects/2/stack/packages": () =>
+        json(201, {
+          ...emptyStack,
+          package_count: 1,
+          packages: [{ id: 5, ecosystem: "npm", name: "react", version: "18.2.0", scanned: true }],
+        }),
+    });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.clear(field(form, /^Name/));
+    await user.type(field(form, /^Name/), "renamed");
+    const card = await stackSection();
+    await user.type(within(card).getByRole("textbox", { name: "Package name" }), "react");
+    await user.type(within(card).getByRole("textbox", { name: "Version" }), "18.2.0{Enter}");
+
+    expect(await within(card).findByRole("cell", { name: "react" })).toBeInTheDocument();
+    expect(writes(sent)).toEqual([
+      {
+        method: "POST",
+        url: "/api/projects/2/stack/packages",
+        body: { ecosystem: "npm", name: "react", version: "18.2.0" },
+      },
+    ]);
+    expect(within(form).queryByText("Saved.")).toBeNull();
+    expect(field(form, /^Name/)).toHaveValue("renamed");
+  });
+
+  it("is not shown for Unassigned, and its stack is never asked for", async () => {
+    const sent = serve({ "GET /api/projects/1": () => json(200, unassigned) });
+    renderProjects("/projects?project=1");
+
+    await editor();
+    expect(screen.queryByRole("region", { name: /Declared stack/ })).toBeNull();
+    expect(screen.queryByText(/Declared stack/)).toBeNull();
+    expect(sent.some((s) => s.url.endsWith("/stack"))).toBe(false);
+  });
+
+  it("is not shown for a new project", async () => {
+    const sent = serve();
+    renderProjects("/projects?project=new");
+
+    await editor();
+    expect(screen.queryByText(/Declared stack/)).toBeNull();
+    expect(sent.some((s) => s.url.endsWith("/stack"))).toBe(false);
+  });
+
+  it("cancels dragover and drop anywhere around the editor, uploading nothing", async () => {
+    const sent = serve({ "GET /api/projects/2": () => json(200, project()) });
+    renderProjects("/projects?project=2");
+
+    const form = await editor();
+    await stackSection();
+    const near = new File(["{}"], "package.json");
+    expect(fireEvent.dragOver(form, { dataTransfer: { files: [], types: ["Files"] } })).toBe(false);
+    expect(fireEvent.drop(form, { dataTransfer: { files: [near], types: ["Files"] } })).toBe(false);
+    const table = screen.getByRole("table");
+    expect(fireEvent.drop(table, { dataTransfer: { files: [near], types: ["Files"] } })).toBe(false);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(writes(sent)).toEqual([]);
+  });
+
+  it("leaves a text drag and drop around the editor to the browser", async () => {
+    serve({ "GET /api/projects/2": () => json(200, project()) });
+    renderProjects("/projects?project=2");
+
+    const form = await editor();
+    await stackSection();
+    const text = { files: [], types: ["text/plain"] };
+    expect(fireEvent.dragOver(form, { dataTransfer: text })).toBe(true);
+    expect(fireEvent.drop(form, { dataTransfer: text })).toBe(true);
+  });
+});
+
