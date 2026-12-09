@@ -6,6 +6,7 @@ import { useUser } from "../auth/UserContext";
 import { parseSelection, useProject, useProjects } from "../projects/api";
 import { ProjectEditor } from "../projects/ProjectEditor";
 import { ProjectList } from "../projects/ProjectList";
+import { StackSection } from "../projects/StackSection";
 
 /**
  * Notice is a message for the editor of one project. The editor shows it
@@ -30,7 +31,9 @@ function StateCard({ title, body }: { title: string; body?: string }) {
 /**
  * Projects is the Projects screen (UC-10, ADR 0012 §14): the project list
  * and the editor of the project chosen in ?project= ("new" for the
- * new-project form). No "Declared stack" section yet (UC-14).
+ * new-project form). Below the editor of an existing project other than
+ * "Unassigned" sits its "Declared stack" section (UC-14, ADR 0016 §16), a
+ * sibling of the form so nothing in it submits the project.
  */
 export function Projects() {
   const { user } = useUser();
@@ -76,14 +79,17 @@ export function Projects() {
     // saves, so it waits for an answer fetched now rather than a cached one;
     // a failed refetch shows the error, not the cached project.
     editor = (
-      <ProjectEditor
-        key={selection.id}
-        project={detail.data}
-        isAdmin={isAdmin}
-        notice={notice?.id === selection.id ? notice.text : null}
-        onNoticeShown={() => setNotice(null)}
-        onCreated={onCreated}
-      />
+      <>
+        <ProjectEditor
+          key={selection.id}
+          project={detail.data}
+          isAdmin={isAdmin}
+          notice={notice?.id === selection.id ? notice.text : null}
+          onNoticeShown={() => setNotice(null)}
+          onCreated={onCreated}
+        />
+        {!detail.data.builtin && <StackSection key={`stack-${selection.id}`} projectId={selection.id} />}
+      </>
     );
   } else if (detail.error !== null) {
     editor = (

@@ -180,6 +180,58 @@ export type ProjectCoreBody = {
   resource_groups: string[];
 };
 
+// ---------- Declared stacks (ADR 0016 §2–3, §12, §14) ----------
+
+/** StackEcosystem is the ecosystem of a stack file (ADR 0016 §3). */
+export type StackEcosystem = "npm" | "Packagist" | "Go" | "PyPI";
+
+/** HandEcosystem is the ecosystem of a hand entry: Other is never scanned (ADR 0016 §12). */
+export type HandEcosystem = StackEcosystem | "Other";
+
+/** StackFile is one uploaded file of a project's stack. */
+export type StackFile = {
+  id: number;
+  /** name is one of the eight accepted names (ADR 0016 §3). */
+  name: string;
+  ecosystem: StackEcosystem;
+  package_count: number;
+  /** guessed is true when at least one of its packages has a guessed version (ADR 0016 §5). */
+  guessed: boolean;
+  /** uploaded_at is an RFC 3339 time in UTC. */
+  uploaded_at: string;
+};
+
+/** StackPackage is one hand entry of a project's stack. */
+export type StackPackage = {
+  id: number;
+  ecosystem: HandEcosystem;
+  /** name and version are always shown as text. */
+  name: string;
+  version: string;
+  /** scanned is false only for Other. */
+  scanned: boolean;
+};
+
+/**
+ * Stack is the answer of GET /api/projects/{id}/stack and of every stack
+ * write (ADR 0016 §14). package_count is the files' counts plus the hand
+ * entries; packages are the hand entries only.
+ */
+export type Stack = {
+  package_count: number;
+  /** display_tz is the IANA zone dates are shown in (DISPLAY_TZ). */
+  display_tz: string;
+  files: StackFile[];
+  packages: StackPackage[];
+};
+
+/** StackPackageBody is the body of POST /api/projects/{id}/stack/packages; every member is required. */
+export type StackPackageBody = {
+  ecosystem: HandEcosystem;
+  name: string;
+  version: string;
+};
+
 // ---------- Webhook URLs (ADR 0012 §5–8, §15) ----------
 
 /** WebhookSource is a source that posts alerts to /hooks/<source>/<token> (ADR 0012 §5). */
