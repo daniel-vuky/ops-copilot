@@ -264,8 +264,19 @@ func TestClientSettings(t *testing.T) {
 	if n.client.CheckRedirect == nil {
 		t.Error("CheckRedirect not set")
 	}
-	if _, ok := n.client.Transport.(*http.Transport); !ok {
-		t.Errorf("Transport = %T, want the adapter's own *http.Transport", n.client.Transport)
+	tr, ok := n.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport = %T, want the adapter's own *http.Transport", n.client.Transport)
+	}
+	if tr.Proxy == nil {
+		t.Error("Transport.Proxy is nil, want the proxy from the environment")
+	}
+	// Clone fills TLSClientConfig with the HTTP/2 NextProtos only; it must
+	// change no verification, root or version setting.
+	if c := tr.TLSClientConfig; c != nil && (c.InsecureSkipVerify || c.RootCAs != nil ||
+		len(c.Certificates) != 0 || c.VerifyPeerCertificate != nil || c.VerifyConnection != nil ||
+		c.MinVersion != 0 || c.MaxVersion != 0 || c.ServerName != "") {
+		t.Errorf("Transport.TLSClientConfig changes Go's default TLS settings: %+v", c)
 	}
 	if n.client.Transport == http.DefaultTransport {
 		t.Error("Transport is the shared http.DefaultTransport")
@@ -298,6 +309,9 @@ func TestNewRefuses(t *testing.T) {
 		{"unparsable", config.NewSecret("https://chat.googleapis.com/%zz?key=" + testKey + "&token=" + testToken), testSpace},
 		{"no host", config.NewSecret("https://" + webhookPath + "?key=" + testKey + "&token=" + testToken), testSpace},
 		{"empty space", config.NewSecret(testWebhook), ""},
+		{"other host", config.NewSecret("https://chat.example.com" + webhookPath + "?key=" + testKey + "&token=" + testToken), testSpace},
+		{"look-alike host", config.NewSecret("https://chat.googleapis.com.evil.example" + webhookPath + "?key=" + testKey + "&token=" + testToken), testSpace},
+		{"other port", config.NewSecret("https://chat.googleapis.com:8443" + webhookPath + "?key=" + testKey + "&token=" + testToken), testSpace},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -305,7 +319,21 @@ func TestNewRefuses(t *testing.T) {
 			if err == nil {
 				t.Fatalf("New = %v, nil; want an error", n)
 			}
+			if strings.Contains(tt.name, "host") && err.Error() != "googlechat: webhook URL invalid" {
+				t.Errorf("error = %q, want googlechat: webhook URL invalid", err)
+			}
 			checkSecretFree(t, err.Error(), fmt.Sprintf("%+v", err))
 		})
+	}
+}
+
+func TestNewAcceptsHostIgnoringCase(t *testing.T) {
+	for _, raw := range []string{
+		"https://CHAT.GoogleAPIs.com" + webhookPath + "?key=" + testKey + "&token=" + testToken,
+		"https://chat.googleapis.com:443" + webhookPath + "?key=" + testKey + "&token=" + testToken,
+	} {
+		if _, err := New(config.NewSecret(raw), testSpace, Options{}); err != nil {
+			t.Errorf("New = %v, want nil", err)
+		}
 	}
 }

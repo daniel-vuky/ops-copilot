@@ -77,6 +77,9 @@ type fakeConfig struct {
 	dataEnd        string            // reply after the final dot; default 250
 	closeAfterData bool              // close instead of reading QUIT
 	stall          bool              // never send the greeting
+	endlessGreet   bool              // send a greeting line that never ends
+	endlessEHLO    bool              // answer EHLO with "250-" lines that never end
+	stallQuit      bool              // never answer QUIT
 	cutHandshake   bool              // close the connection at the TLS handshake
 	maxTLS         uint16            // highest TLS version offered; 0 = Go default
 	cert           *tls.Certificate  // server certificate; nil = trusted, for 127.0.0.1
@@ -246,6 +249,11 @@ func (s *fakeServer) session(conn net.Conn) {
 		s.record(line)
 		return line, true
 	}
+	if s.cfg.endlessGreet {
+		_, _ = conn.Write([]byte("220 "))
+		flood(conn, bytes.Repeat([]byte("a"), 32<<10))
+		return
+	}
 	if !reply("220 fake.example.com ESMTP " + secretReply) {
 		return
 	}
@@ -256,6 +264,9 @@ func (s *fakeServer) session(conn net.Conn) {
 		}
 		verb := strings.ToUpper(line)
 		switch {
+		case strings.HasPrefix(verb, "EHLO ") && s.cfg.endlessEHLO:
+			flood(conn, bytes.Repeat([]byte("250-"+secretReply+"\r\n"), 2<<10))
+			return
 		case strings.HasPrefix(verb, "EHLO "):
 			ext := []string{"250-fake.example.com " + secretReply}
 			if !tlsOn && !s.cfg.noSTARTTLS {
@@ -337,6 +348,10 @@ func (s *fakeServer) session(conn net.Conn) {
 			}
 		case verb == "RSET", verb == "NOOP":
 			reply("250 2.0.0 ok")
+		case verb == "QUIT" && s.cfg.stallQuit:
+			// Read until the client closes the connection.
+			_, _ = r.ReadByte()
+			return
 		case verb == "QUIT":
 			reply("221 2.0.0 bye")
 			return
@@ -367,4 +382,16 @@ func (s *fakeServer) readData(r *bufio.Reader) bool {
 	s.mu.Unlock()
 	s.record("<message>")
 	return true
+}
+
+// flood writes chunk to conn up to 8 MiB, well past the client's read cap,
+// then holds the connection open until the client closes it. A client
+// without a cap reads it all and then waits for its deadline.
+func flood(conn net.Conn, chunk []byte) {
+	for sent := 0; sent < 8<<20; sent += len(chunk) {
+		if _, err := conn.Write(chunk); err != nil {
+			return
+		}
+	}
+	_, _ = conn.Read(make([]byte, 1))
 }

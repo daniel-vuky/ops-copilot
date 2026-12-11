@@ -12,7 +12,9 @@
 // One transaction carries one message with one RCPT per recipient
 // (decision 6). The dial has a 10 s limit and the whole session one
 // deadline, the earlier of the context's and 60 s; cancelling the context
-// closes the connection. Error texts are fixed phrases plus the reply code
+// closes the connection. At most 1 MiB is read from the server in one
+// session, and the reply to QUIT after an accepted message is awaited at
+// most 5 s. Error texts are fixed phrases plus the reply code
 // and enhanced status code (decision 7): never the reply text, a
 // recipient or a credential.
 package smtp

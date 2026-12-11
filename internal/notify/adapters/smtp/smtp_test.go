@@ -6,6 +6,8 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/smtp"
 	"strings"
 	"testing"
@@ -609,5 +611,79 @@ func TestNewRefusesBadOptions(t *testing.T) {
 	}
 	if _, err := New(good); err != nil {
 		t.Errorf("New(good) = %v", err)
+	}
+}
+
+func TestSendEndlessRepliesFailQuickly(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  fakeConfig
+		text string
+	}{
+		{"endless greeting", fakeConfig{endlessGreet: true}, "smtp: greeting failed"},
+		{"endless EHLO", fakeConfig{endlessEHLO: true}, "smtp: EHLO failed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newFakeServer(t, tt.cfg)
+			n := newNotifier(t, options(srv))
+
+			// Without the cap the client would wait for this deadline and
+			// fail with a time-out text instead.
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			start := time.Now()
+			_, err := n.Send(ctx, notify.Delivery{Recipients: []string{rcptA}, Body: testBody})
+			if d := time.Since(start); d > 4*time.Second {
+				t.Errorf("Send took %v, want a quick failure", d)
+			}
+			wantSendError(t, err, false, tt.text)
+		})
+	}
+}
+
+func TestCappedConnFailsPastLimit(t *testing.T) {
+	client, server := net.Pipe()
+	defer func() { _ = client.Close() }()
+	go func() {
+		defer func() { _ = server.Close() }()
+		_, _ = server.Write(bytes.Repeat([]byte("x"), 10))
+	}()
+	c := &cappedConn{Conn: client, left: 6}
+	got, err := io.ReadAll(c)
+	if !errors.Is(err, errReplyTooLarge) {
+		t.Fatalf("ReadAll error = %v, want errReplyTooLarge", err)
+	}
+	if len(got) > 6 {
+		t.Errorf("read %d bytes, want at most 6", len(got))
+	}
+	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, errReplyTooLarge) {
+		t.Errorf("Read after the cap = %v, want errReplyTooLarge", err)
+	}
+}
+
+func TestSendQuitWaitIsShort(t *testing.T) {
+	srv := newFakeServer(t, fakeConfig{auth: "PLAIN", stallQuit: true})
+	n, err := New(options(srv))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if n.quitWait != 5*time.Second {
+		t.Errorf("quitWait = %v, want 5s", n.quitWait)
+	}
+	n.quitWait = 200 * time.Millisecond
+	var p notify.Notifier = n
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, err := p.Send(ctx, notify.Delivery{Recipients: []string{rcptA}, Body: testBody}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("Send took %v waiting for QUIT, want about 200ms", d)
+	}
+	if bodies, _ := srv.Bodies(); len(bodies) != 1 {
+		t.Errorf("messages = %d, want 1", len(bodies))
 	}
 }

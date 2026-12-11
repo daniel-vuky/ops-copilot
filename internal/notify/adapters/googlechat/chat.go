@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/daniel-vuky/ops-copilot/internal/notify"
@@ -20,6 +21,8 @@ const (
 	clientTimeout  = 15 * time.Second
 	maxAnswerBytes = 4 << 10
 	contentType    = "application/json; charset=UTF-8"
+	// chatHost is the only host a webhook may name (ADR 0017 decision 3).
+	chatHost = "chat.googleapis.com"
 )
 
 // Options configures a Notifier.
@@ -40,15 +43,17 @@ type Notifier struct {
 var _ notify.Notifier = (*Notifier)(nil)
 
 // New returns a Notifier for webhook, the GOOGLE_CHAT_WEBHOOK_URL that
-// config checked, and space, its non-secret space id. Its errors are fixed
-// text and never hold the webhook.
+// config checked, and space, its non-secret space id. It checks again that
+// the webhook is https on chat.googleapis.com (port 443). Its errors are
+// fixed text and never hold the webhook.
 func New(webhook config.Secret, space string, o Options) (*Notifier, error) {
 	raw := webhook.Reveal()
 	if raw == "" {
 		return nil, errors.New("googlechat: webhook URL not set")
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
+	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Hostname(), chatHost) ||
+		(u.Port() != "" && u.Port() != "443") {
 		return nil, errors.New("googlechat: webhook URL invalid")
 	}
 	if space == "" {
@@ -56,7 +61,11 @@ func New(webhook config.Secret, space string, o Options) (*Notifier, error) {
 	}
 	tr := o.Transport
 	if tr == nil {
-		tr = http.DefaultTransport.(*http.Transport).Clone()
+		def, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			return nil, errors.New("googlechat: default transport replaced")
+		}
+		tr = def.Clone()
 	}
 	return &Notifier{
 		webhook: webhook,

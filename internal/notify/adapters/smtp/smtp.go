@@ -16,11 +16,44 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/platform/config"
 )
 
-// Time limits of ADR 0017 decision 6.
+// Time limits of ADR 0017 decision 6, and the wait for the reply to QUIT
+// once the message is accepted.
 const (
 	dialTimeout    = 10 * time.Second
 	sessionTimeout = 60 * time.Second
+	quitTimeout    = 5 * time.Second
 )
+
+// maxSessionRead caps the bytes read from the server in one session, TLS
+// records included. net/smtp buffers a reply line, and a multi-line reply,
+// without bound; before the certificate is checked under STARTTLS anything
+// on the path could stream one until the deadline. It is an internal
+// safety bound, like a read buffer.
+const maxSessionRead = 1 << 20
+
+// errReplyTooLarge fails every read once the server sent more than
+// maxSessionRead bytes. classify maps it to a retryable "smtp: <step>
+// failed".
+var errReplyTooLarge = errors.New("smtp: reply too large")
+
+// cappedConn fails reads with errReplyTooLarge once left bytes are used up.
+// It is used by one session at a time.
+type cappedConn struct {
+	net.Conn
+	left int64
+}
+
+func (c *cappedConn) Read(p []byte) (int, error) {
+	if c.left <= 0 {
+		return 0, errReplyTooLarge
+	}
+	if int64(len(p)) > c.left {
+		p = p[:c.left]
+	}
+	n, err := c.Conn.Read(p)
+	c.left -= int64(n)
+	return n, err
+}
 
 // The SMTP_TLS modes.
 const (
@@ -57,6 +90,7 @@ type Notifier struct {
 	helo        string
 	rootCAs     *x509.CertPool
 	target      string
+	quitWait    time.Duration // quitTimeout; tests shorten it
 }
 
 var _ notify.Notifier = (*Notifier)(nil)
@@ -89,6 +123,7 @@ func New(o Options) (*Notifier, error) {
 		helo:        o.HeloName,
 		rootCAs:     o.RootCAs,
 		target:      addr + " · " + o.From,
+		quitWait:    quitTimeout,
 	}, nil
 }
 
@@ -146,11 +181,12 @@ func (n *Notifier) Send(ctx context.Context, d notify.Delivery) ([]notify.Refusa
 	if err := conn.SetDeadline(deadline); err != nil {
 		return nil, classify(ctx, stepConnect, err)
 	}
-	return n.session(ctx, conn, d)
+	return n.session(ctx, &cappedConn{Conn: conn, left: maxSessionRead}, deadline, d)
 }
 
-// session runs the SMTP dialogue on conn, which Send closes.
-func (n *Notifier) session(ctx context.Context, conn net.Conn, d notify.Delivery) ([]notify.Refusal, error) {
+// session runs the SMTP dialogue on conn, which Send closes, under the
+// session deadline.
+func (n *Notifier) session(ctx context.Context, conn net.Conn, deadline time.Time, d notify.Delivery) ([]notify.Refusal, error) {
 	if n.implicitTLS {
 		tc := tls.Client(conn, n.tlsConfig())
 		if err := tc.HandshakeContext(ctx); err != nil {
@@ -214,7 +250,11 @@ func (n *Notifier) session(ctx context.Context, conn net.Conn, d notify.Delivery
 	if err := w.Close(); err != nil {
 		return refused, classify(ctx, stepDATA, err)
 	}
-	// The server accepted the message; a lost QUIT reply changes nothing.
+	// The server accepted the message; a lost QUIT reply changes nothing,
+	// so wait for it at most quitWait (never past the session deadline).
+	if q := time.Now().Add(n.quitWait); q.Before(deadline) {
+		_ = conn.SetDeadline(q)
+	}
 	_ = c.Quit()
 	return refused, nil
 }
