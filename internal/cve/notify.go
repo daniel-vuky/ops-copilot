@@ -17,7 +17,8 @@ var bandsDescending = [...]Severity{Critical, High, Medium, Low}
 // no exemptions); a filter error, a nil filter or an empty result names
 // the project "project <id>" instead. Nothing from OSV or Zero Wire goes
 // into it (ADR 0018 decision 1); the notify sanitiser of ADR 0017 decision
-// 14 runs later, when the message is built.
+// 14 runs later, when the message is built. counts holds at least one
+// positive band; the caller queues only for projects in Changes.New.
 func NotificationFor(projectID int64, name string, counts map[Severity]int, filter func(string) (string, error)) notify.Notification {
 	id := strconv.FormatInt(projectID, 10)
 	label := "project " + id

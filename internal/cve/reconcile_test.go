@@ -128,7 +128,15 @@ func TestReconcileStates(t *testing.T) {
 	changed.Summary = "Old."
 	oldAliases := baseValues()
 	oldAliases.Aliases = []string{"CVE-2026-0000"}
-
+	with := func(f func(*cve.FindingValues)) cve.FindingValues {
+		v := baseValues()
+		f(&v)
+		return v
+	}
+	noFix := baseValues()
+	noFix.Fixed = nil
+	noFixMember := baseMember()
+	noFixMember.Fixed = nil
 	type want struct {
 		touch     []int64
 		update    *cve.FindingUpdate
@@ -136,12 +144,20 @@ func TestReconcileStates(t *testing.T) {
 		insert    int
 		newCounts map[int64]map[cve.Severity]int
 	}
-	cases := []struct {
+	type stateCase struct {
 		name   string
 		stored []cve.StoredFinding
 		found  []cve.Candidate
 		want   want
-	}{
+	}
+	// refreshed is a case where an open row holding old is found with
+	// member m: one field changes, so the row is updated, and its CVEs are
+	// not replaced.
+	refreshed := func(name string, old cve.FindingValues, m cve.Member, values cve.FindingValues) stateCase {
+		return stateCase{name, []cve.StoredFinding{storedRow(5, cve.Open, old)}, []cve.Candidate{candidate([]cve.Member{m})},
+			want{update: &cve.FindingUpdate{ID: 5, FindingValues: values, State: cve.Open, NewScanID: 3}}}
+	}
+	cases := []stateCase{
 		{"found while open, values equal: touch only",
 			[]cve.StoredFinding{storedRow(5, cve.Open, baseValues())},
 			[]cve.Candidate{candidate([]cve.Member{baseMember()})},
@@ -169,6 +185,12 @@ func TestReconcileStates(t *testing.T) {
 			[]cve.StoredFinding{storedRow(5, cve.Ignored, changed)},
 			[]cve.Candidate{candidate([]cve.Member{baseMember()})},
 			want{update: &cve.FindingUpdate{ID: 5, FindingValues: baseValues(), State: cve.Ignored, NewScanID: 3}}},
+		refreshed("severity changed: update", with(func(v *cve.FindingValues) { v.Severity = cve.Low }), baseMember(), baseValues()),
+		refreshed("installed changed: update", with(func(v *cve.FindingValues) { v.Installed = "0.9.0" }), baseMember(), baseValues()),
+		refreshed("guessed changed: update", with(func(v *cve.FindingValues) { v.Guessed = true }), baseMember(), baseValues()),
+		refreshed("source changed: update", with(func(v *cve.FindingValues) { v.Source = "yarn.lock" }), baseMember(), baseValues()),
+		refreshed("fixed nil to set: update", noFix, baseMember(), baseValues()),
+		refreshed("fixed set to nil: update", baseValues(), noFixMember, noFix),
 		{"open not found: resolved",
 			[]cve.StoredFinding{storedRow(5, cve.Open, baseValues())}, nil,
 			want{resolve: []int64{5}}},
@@ -283,6 +305,42 @@ func TestReconcileKeepsIdentityAcrossNewRecord(t *testing.T) {
 		}
 		if len(c.Update) != 1 || c.Update[0].ID != 5 {
 			t.Errorf("Update = %+v, want row 5 continued", c.Update)
+		}
+	})
+
+	t.Run("a matched row not continued and not open is left alone", func(t *testing.T) {
+		ghsaValues := goCValues
+		ghsaValues.AdvisoryID = "GHSA-x"
+		for _, state := range []cve.State{cve.Resolved, cve.Ignored} {
+			t.Run(string(state), func(t *testing.T) {
+				// Row 3 is ignored, so it continues before row 9 in
+				// either state.
+				stored := []cve.StoredFinding{storedRow(9, state, ghsaValues), storedRow(3, cve.Ignored, goCValues)}
+				c := cve.Reconcile(stored, []cve.Candidate{candidate([]cve.Member{ghsaX, goC})}, scanID)
+				if len(c.Update) != 1 || c.Update[0].ID != 3 {
+					t.Errorf("Update = %+v, want row 3 only", c.Update)
+				}
+				if slices.Contains(c.Touch, 9) || slices.Contains(c.Resolve, 9) || len(c.Insert) != 0 || len(c.New) != 0 {
+					t.Errorf("changes = %+v, want nothing for row 9", c)
+				}
+			})
+		}
+	})
+
+	t.Run("a resolved and an open row matched: the lowest id reopens, the other resolves", func(t *testing.T) {
+		ghsaValues := goCValues
+		ghsaValues.AdvisoryID = "GHSA-x"
+		stored := []cve.StoredFinding{storedRow(9, cve.Open, ghsaValues), storedRow(5, cve.Resolved, goCValues)}
+		c := cve.Reconcile(stored, []cve.Candidate{candidate([]cve.Member{ghsaX, goC})}, scanID)
+		if !slices.Equal(c.Resolve, []int64{9}) {
+			t.Errorf("Resolve = %v, want [9]", c.Resolve)
+		}
+		if len(c.Update) != 1 || c.Update[0].ID != 5 || c.Update[0].State != cve.Open ||
+			c.Update[0].NewScanID != scanID || !c.Update[0].ClearResolved {
+			t.Errorf("Update = %+v, want row 5 reopened in this scan", c.Update)
+		}
+		if want := newCounts(testProject, map[cve.Severity]int{cve.Medium: 1}); !equalNew(c.New, want) {
+			t.Errorf("New = %v, want %v", c.New, want)
 		}
 	})
 

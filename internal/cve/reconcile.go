@@ -84,7 +84,9 @@ func Reconcile(stored []StoredFinding, found []Candidate, scanID int64) Changes 
 			u.ClearResolved = true
 			markNew(c.ProjectID, v.Severity)
 		}
-		aliasesChanged := s.AdvisoryID != v.AdvisoryID || !slices.Equal(s.Aliases, v.Aliases)
+		// A continued row keeps its advisory_id, so only its aliases can
+		// change what finding_cves holds.
+		aliasesChanged := !slices.Equal(s.Aliases, v.Aliases)
 		if u.State == s.State && !aliasesChanged && sameValues(s, v) {
 			ch.Touch = append(ch.Touch, s.ID)
 			continue
@@ -125,8 +127,8 @@ func continuesBefore(a, b StoredFinding) bool {
 }
 
 // sameValues reports whether stored row s already holds v's severity,
-// summary, installed, guessed, source and fixed. Aliases and the advisory
-// id are compared by the caller.
+// summary, installed, guessed, source and fixed. Aliases are compared by
+// the caller; the advisory id never changes on a continued row.
 func sameValues(s StoredFinding, v FindingValues) bool {
 	return s.Summary == v.Summary && s.Severity == v.Severity && s.Installed == v.Installed &&
 		s.Guessed == v.Guessed && s.Source == v.Source && equalFixed(s.Fixed, v.Fixed)

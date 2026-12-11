@@ -97,15 +97,18 @@ func suffixRank(s string) int {
 	return -1
 }
 
-// compareRuns compares two suffixes run by run: maximal runs of digits
-// compare as numbers, other runs bytewise; a suffix that ends first sorts
-// first.
+// compareRuns compares two suffixes, as splitVersion returns them, run by
+// run: maximal runs of digits compare as numbers, other runs bytewise; a
+// suffix that ends first sorts first.
 func compareRuns(a, b string) int {
 	for a != "" && b != "" {
 		ra, rb := nextRun(a), nextRun(b)
 		a, b = a[len(ra):], b[len(rb):]
+		// A suffix never starts with a digit (splitVersion takes every
+		// leading digit run into the release) and runs alternate, so runs
+		// at the same index are always of the same kind.
 		var c int
-		if isDigit(ra[0]) && isDigit(rb[0]) {
+		if isDigit(ra[0]) {
 			c = compareDigits(ra, rb)
 		} else {
 			c = strings.Compare(ra, rb)

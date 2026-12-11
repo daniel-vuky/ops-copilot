@@ -341,7 +341,7 @@ type ProjectCount struct {
 // Zp removed and, when longer than maxBytes, cut to at most maxBytes at
 // a rune boundary and ended with "…" (ADR 0020 decision 6, ADR 0018
 // decision 6). An invalid UTF-8 byte becomes U+FFFD, so the result is
-// valid UTF-8.
+// valid UTF-8. The result is at most maxBytes + 3 bytes (the "…").
 func CleanSummary(s string, maxBytes int) string {
 	var b strings.Builder
 	b.Grow(min(len(s), max(maxBytes, 0)+len("…")))
