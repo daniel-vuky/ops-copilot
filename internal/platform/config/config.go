@@ -130,6 +130,32 @@ type Config struct {
 	// StackMaxFileBytes is STACK_MAX_FILE_MB in bytes: the largest
 	// declared stack file one upload may carry (ADR 0016 decision 7).
 	StackMaxFileBytes int64
+	// SMTPHost is SMTP_HOST: a lower-cased host name or an IP literal with
+	// no zone, brackets or port, or "" when email is not configured
+	// (ADR 0017 decision 3). Join it with SMTPPort by net.JoinHostPort.
+	SMTPHost string
+	// SMTPPort is SMTP_PORT, or 587 for starttls and 465 for tls when it is
+	// unset; 0 when email is not configured.
+	SMTPPort int
+	// SMTPTLS is SMTP_TLS: "starttls" (the default) or "tls"; "" when email
+	// is not configured.
+	SMTPTLS string
+	// SMTPUsername is SMTP_USERNAME, or "" for no authentication.
+	SMTPUsername string
+	// SMTPPassword is SMTP_PASSWORD, set exactly when SMTPUsername is. It
+	// is never logged.
+	SMTPPassword Secret
+	// SMTPFrom is SMTP_FROM as auth.NormalizeEmail returns it: the envelope
+	// sender and the From address.
+	SMTPFrom string
+	// GoogleChatWebhookURL is GOOGLE_CHAT_WEBHOOK_URL rebuilt on
+	// https://chat.googleapis.com with no port, or the zero Secret when Chat
+	// is not configured. Its key and token are credentials; it is never
+	// logged.
+	GoogleChatWebhookURL Secret
+	// GoogleChatSpace is the <space> of GoogleChatWebhookURL, which is not
+	// secret, or "" when Chat is not configured.
+	GoogleChatSpace string
 }
 
 // VarError reports one environment variable with a bad value.
@@ -151,7 +177,8 @@ func (e *VarError) Error() string {
 // DISPLAY_TZ, LISTEN_ADDR, LOG_LEVEL, DATA_DIR, GOOGLE_CLIENT_ID,
 // GOOGLE_CLIENT_SECRET, ALLOWED_EMAILS, ALLOWED_DOMAINS, ADMIN_EMAILS,
 // TRUSTED_IP_HEADER, DOCUMENT_MAX_FILE_MB, DOCUMENT_MAX_TOTAL_MB,
-// STACK_MAX_FILE_MB.
+// STACK_MAX_FILE_MB, SMTP_HOST, SMTP_TLS, SMTP_PORT, SMTP_USERNAME,
+// SMTP_PASSWORD, SMTP_FROM, GOOGLE_CHAT_WEBHOOK_URL.
 func Load(getenv func(string) string) (Config, error) {
 	var (
 		cfg  Config
@@ -199,6 +226,11 @@ func Load(getenv func(string) string) (Config, error) {
 		"STACK_MAX_FILE_MB", defaultStackMaxFileMB, maxStackMaxFileMB, reasonStackMB); err != nil {
 		errs = append(errs, err)
 	}
+	errs = append(errs, parseSMTP(getenv, &cfg)...)
+	if cfg.GoogleChatWebhookURL, cfg.GoogleChatSpace, err = parseChatWebhook(
+		getenv("GOOGLE_CHAT_WEBHOOK_URL")); err != nil {
+		errs = append(errs, err)
+	}
 
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
@@ -208,7 +240,8 @@ func Load(getenv func(string) string) (Config, error) {
 
 // LogAttrs returns the configuration as log attributes. The allow lists
 // appear as counts, so no email is logged, and the client secret is left out.
-// A future secret field must be a Secret.
+// The notification channels appear only as whether each is configured, so no
+// SMTP or Chat value is logged. A future secret field must be a Secret.
 func (c Config) LogAttrs() []slog.Attr {
 	return []slog.Attr{
 		slog.String("public_url", c.PublicURL),
@@ -223,6 +256,8 @@ func (c Config) LogAttrs() []slog.Attr {
 		slog.Int64("document_max_file_bytes", c.DocumentMaxFileBytes),
 		slog.Int64("document_max_total_bytes", c.DocumentMaxTotalBytes),
 		slog.Int64("stack_max_file_bytes", c.StackMaxFileBytes),
+		slog.Bool("email_configured", c.EmailConfigured()),
+		slog.Bool("chat_configured", c.ChatConfigured()),
 	}
 }
 

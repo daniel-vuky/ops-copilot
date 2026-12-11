@@ -1,5 +1,6 @@
 // The Settings screen's calls and their queries: webhooks (ADR 0012 §8),
-// MCP connections (ADR 0014 decision 9) and API keys (ADR 0014 decision 8).
+// MCP connections (ADR 0014 decision 9), API keys (ADR 0014 decision 8) and
+// notification channels (ADR 0017 decisions 18, 19).
 // The one-time URL of a webhook create or rotate, and the one-time key of
 // a key create, never enter the query or mutation cache: each lives only in
 // its panel's state while the dialog shows it (ADR 0012 §15, ADR 0014
@@ -8,9 +9,12 @@ import { useQuery } from "@tanstack/react-query";
 import { apiFetch, retryUnlessRefused } from "../api/client";
 import type {
   ApiKeysResponse,
+  ChannelsResponse,
   ConnectionsResponse,
   CreateKeyBody,
   CreatedApiKey,
+  NotifyChannel,
+  TestSendResponse,
   WebhookSource,
   WebhookURLResponse,
   WebhooksResponse,
@@ -135,6 +139,44 @@ export function useKeys() {
   return useQuery({
     queryKey: keysQueryKey,
     queryFn: ({ signal }) => listKeys(signal),
+    retry: retryUnlessRefused,
+  });
+}
+
+/** channelsQueryKey is the cache key of GET /api/notifications/channels. */
+export const channelsQueryKey = ["notification-channels"] as const;
+
+/** channelsPollMs is how often the channels are fetched again while a send is pending (ADR 0017 decision 19). */
+export const channelsPollMs = 5000;
+
+/** fetchChannels loads each channel's target and state; any signed-in person may ask. */
+export function fetchChannels(signal?: AbortSignal): Promise<ChannelsResponse> {
+  return apiFetch<ChannelsResponse>("/api/notifications/channels", { signal });
+}
+
+/**
+ * sendTestNotification queues the test message on channel for the admin who
+ * asks (admins only). It answers 409 duplicate when the channel is not
+ * configured or a test send on it is still queued or retrying.
+ */
+export function sendTestNotification(channel: NotifyChannel): Promise<TestSendResponse> {
+  return apiFetch<TestSendResponse>("/api/notifications/test", {
+    method: "POST",
+    body: JSON.stringify({ channel }),
+  });
+}
+
+/** channelsPollInterval is the channels' refetch interval: channelsPollMs while any channel is pending. */
+export function channelsPollInterval(data: ChannelsResponse | undefined): number | false {
+  return data?.channels.some((c) => c.pending) ? channelsPollMs : false;
+}
+
+/** useChannels loads the notification channels and refetches them every 5 s while a send is pending. */
+export function useChannels() {
+  return useQuery({
+    queryKey: channelsQueryKey,
+    queryFn: ({ signal }) => fetchChannels(signal),
+    refetchInterval: (query) => channelsPollInterval(query.state.data),
     retry: retryUnlessRefused,
   });
 }

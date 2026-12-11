@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import type {
   ApiKey,
   ApiKeysResponse,
+  ChannelsResponse,
   ConnectionsResponse,
   McpConnection,
   Me,
@@ -58,6 +59,31 @@ const unassigned: Project = {
   recipients: ["ops@example.test"],
   created_at: "1970-01-01T00:00:00Z",
   updated_at: "1970-01-01T00:00:00Z",
+};
+
+/** notificationChannels is the default answer of GET /api/notifications/channels. */
+const notificationChannels: ChannelsResponse = {
+  channels: [
+    {
+      channel: "email",
+      configured: true,
+      target: "smtp.example.com:587 · ops@example.com",
+      state: "working",
+      failed_attempts: 0,
+      last_at: "2026-11-27T02:31:00Z",
+      pending: false,
+    },
+    {
+      channel: "chat",
+      configured: false,
+      target: null,
+      state: "not_configured",
+      failed_attempts: 0,
+      last_at: null,
+      pending: false,
+    },
+  ],
+  display_tz: "Asia/Ho_Chi_Minh",
 };
 
 /** connection builds one item of GET /api/connections. */
@@ -146,8 +172,8 @@ function csrfOf(init: RequestInit): string | null {
 
 /**
  * serve stubs fetch: routes keyed "METHOD /path" answer; GET /api/webhooks,
- * GET /api/projects/1, GET /api/connections and GET /api/keys have
- * defaults; unknown requests answer 404.
+ * GET /api/projects/1, GET /api/connections, GET /api/keys and
+ * GET /api/notifications/channels have defaults; unknown requests answer 404.
  */
 function serve(routes: Record<string, Handler> = {}) {
   const sent: Sent[] = [];
@@ -170,6 +196,9 @@ function serve(routes: Record<string, Handler> = {}) {
     }
     if (method === "GET" && url === "/api/projects/1") {
       return json(200, unassigned);
+    }
+    if (method === "GET" && url === "/api/notifications/channels") {
+      return json(200, notificationChannels);
     }
     return json(404, { error: { code: "not_found", message: "not found" } });
   });
@@ -897,7 +926,7 @@ describe("Settings Unassigned recipients", () => {
 });
 
 describe("Settings for a member", () => {
-  it("shows their own connections and keys, no Webhooks or Unassigned recipients panel, and asks for neither", async () => {
+  it("shows their own connections and keys and the channels, no Webhooks, Send test or Unassigned recipients, and asks for none of them", async () => {
     const sent = serve();
     renderSettings(member);
 
@@ -905,13 +934,35 @@ describe("Settings for a member", () => {
     expect(screen.getByRole("heading", { name: "Your API keys" })).toBeInTheDocument();
     expect(screen.queryByText(/set by admins/)).toBeNull();
     expect(screen.queryByRole("region", { name: /^Webhooks/ })).toBeNull();
+    const notifications = screen.getByRole("region", { name: "Notifications" });
+    expect(await within(notifications).findByText("Email (SMTP)")).toBeInTheDocument();
+    expect(within(notifications).getByText("Working")).toBeInTheDocument();
+    expect(within(notifications).getByText("Not configured")).toBeInTheDocument();
+    expect(within(notifications).queryByRole("button")).toBeNull();
     expect(screen.queryByLabelText("Recipients for the Unassigned project")).toBeNull();
     await waitFor(() =>
       expect(sent.map((s) => `${s.method} ${s.url}`).sort()).toEqual([
         "GET /api/connections",
         "GET /api/keys",
+        "GET /api/notifications/channels",
       ]),
     );
+  });
+});
+
+describe("Settings notifications for an admin", () => {
+  it("shows the channels with Send test on the configured one and the recipients in the same panel", async () => {
+    serve();
+    renderSettings();
+
+    const notifications = screen.getByRole("region", { name: "Notifications" });
+    expect(
+      await within(notifications).findByRole("button", { name: "Send test to Email (SMTP)" }),
+    ).toBeInTheDocument();
+    expect(within(notifications).queryByRole("button", { name: "Send test to Google Chat" })).toBeNull();
+    expect(
+      await within(notifications).findByLabelText("Recipients for the Unassigned project"),
+    ).toHaveValue("ops@example.test");
   });
 });
 

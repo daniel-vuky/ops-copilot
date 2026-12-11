@@ -329,3 +329,40 @@ export type CreateKeyBody = { name: string; expires_in_days: number };
  * cache (ADR 0014 decision 11).
  */
 export type CreatedApiKey = ApiKey & { key: string };
+
+// ---------- Notifications (ADR 0017 decisions 18, 19) ----------
+
+/** NotifyChannel is a notification channel (ADR 0017 decision 1). */
+export type NotifyChannel = "email" | "chat";
+
+/**
+ * ChannelState is a channel's state from its latest send in sent, retrying
+ * or failed: working, retrying or failed; none when there is no such send;
+ * not_configured when the channel is not set up.
+ */
+export type ChannelState = "working" | "retrying" | "failed" | "none" | "not_configured";
+
+/** ChannelStatus is one channel of GET /api/notifications/channels (ADR 0017 decision 18). */
+export type ChannelStatus = {
+  channel: NotifyChannel;
+  configured: boolean;
+  /** target is the SMTP host and sender, or the Chat space; null when not configured. Shown as text only. */
+  target: string | null;
+  state: ChannelState;
+  /** failed_attempts is the number of attempts that failed so far, for state "retrying". */
+  failed_attempts: number;
+  /** last_at is the latest send's update time, RFC 3339 in UTC, or null. */
+  last_at: string | null;
+  /** pending is true while the channel has a send queued or retrying. */
+  pending: boolean;
+};
+
+/** ChannelsResponse is the answer of GET /api/notifications/channels, email first. */
+export type ChannelsResponse = {
+  channels: ChannelStatus[];
+  /** display_tz is the IANA zone times are shown in (DISPLAY_TZ, ADR 0001 §2). */
+  display_tz: string;
+};
+
+/** TestSendResponse is the 202 answer of POST /api/notifications/test (admins only). */
+export type TestSendResponse = { send_id: number };

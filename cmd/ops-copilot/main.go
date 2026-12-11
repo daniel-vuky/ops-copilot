@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"syscall"
@@ -45,6 +46,11 @@ import (
 	monhttp "github.com/daniel-vuky/ops-copilot/internal/monitoring/adapters/httpapi"
 	"github.com/daniel-vuky/ops-copilot/internal/monitoring/adapters/newrelic"
 	monsqlite "github.com/daniel-vuky/ops-copilot/internal/monitoring/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/notify"
+	"github.com/daniel-vuky/ops-copilot/internal/notify/adapters/googlechat"
+	notifyhttp "github.com/daniel-vuky/ops-copilot/internal/notify/adapters/httpapi"
+	notifysmtp "github.com/daniel-vuky/ops-copilot/internal/notify/adapters/smtp"
+	notifysqlite "github.com/daniel-vuky/ops-copilot/internal/notify/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/oauth"
 	oauthhttp "github.com/daniel-vuky/ops-copilot/internal/oauth/adapters/httpapi"
 	oauthsqlite "github.com/daniel-vuky/ops-copilot/internal/oauth/adapters/sqlite"
@@ -116,11 +122,12 @@ func main() {
 // run is the whole program behind main, with its inputs and outputs passed
 // in for tests. It serves until ctx is done and returns the exit status: 0
 // after a clean shutdown or "version", 1 for a configuration error, a store
-// that fails to open (including a schema newer than this binary), a job
-// kind registration or recovery failure, an upload folder that cannot be
-// set up or swept, webhook tokens that cannot be loaded, an HTTP handler
-// setup failure, a listen error, a server or shutdown error, a scheduler
-// error or a store close error, 2 for a usage error.
+// that fails to open (including a schema newer than this binary), a
+// notification channel or service setup failure, a job kind registration
+// or recovery failure, an upload folder that cannot be set up or swept,
+// webhook tokens that cannot be loaded, an HTTP handler setup failure, a
+// listen error, a server or shutdown error, a scheduler error or a store
+// close error, 2 for a usage error.
 //
 // "extract" is dispatched before the configuration is read: it raises the
 // process's oom_score_adj and returns extractor.Run's status for the file
@@ -190,6 +197,14 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		logger.LogAttrs(ctx, slog.LevelError, "job kind registration failed", slog.Any("error", err))
 		return exitError
 	}
+	// The notifications service registers its notify.send kind here too,
+	// before Recover, so a send a previous run left is dispatched (ADR 0017
+	// decision 12).
+	notifySvc, err := notifyDeps(cfg, db, clock.System{}, sched, logger)
+	if err != nil {
+		logStartError(ctx, logger, err)
+		return exitError
+	}
 	docs, err := knowledgeDeps(ctx, cfg, db, sched, logger)
 	if err != nil {
 		logStartError(ctx, logger, err)
@@ -240,6 +255,7 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		Projects:   projSvc,
 		Stacks:     stackSvc,
 		Monitoring: hooks,
+		Notify:     notifySvc,
 		Stopping:   stopping,
 	})
 	if err != nil {
@@ -311,6 +327,10 @@ type httpDeps struct {
 	// under /hooks/. nil mounts neither, and every /hooks/ path answers the
 	// router's hook 404.
 	Monitoring *monitoring.Service
+	// Notify is the notifications service (ADR 0017), built by notifyDeps:
+	// it serves /api/notifications (decision 18). nil mounts no
+	// notifications route.
+	Notify *notify.Service
 	// Stopping is closed when the server starts to shut down, so drains
 	// of refused /api bodies stop at once (ADR 0009 §3); nil means never.
 	Stopping <-chan struct{}
@@ -328,14 +348,14 @@ type httpDeps struct {
 // document tools on /mcp when d.Knowledge, d.OAuth and d.APIKeys are all
 // set (newMCPHandler, ADR 0014 decisions 2–4), and all of /api behind the
 // single guard (ADR 0007 §6), itself behind the body policy of ADR 0009:
-// documents, projects, declared stacks, the webhooks admin API, API keys
-// and MCP connections, each when its service is set. The policy's drain
-// limit is the largest /api body bound (ADR 0009 §3, ADR 0016 decision 7):
-// the larger of d.Knowledge's MaxBodyBytes (knowledge.BodySlack without a
-// library) and d.Stacks' MaxBodyBytes, the upload bounds, which are above
-// the 64 KiB of the project and webhook routes, the 4 KiB of a hand entry
-// and of a key create, so a later /api route with a larger bound must
-// raise it here.
+// documents, projects, declared stacks, the webhooks admin API, the
+// notifications API, API keys and MCP connections, each when its service
+// is set. The policy's drain limit is the largest /api body bound (ADR 0009
+// §3, ADR 0016 decision 7): the larger of d.Knowledge's MaxBodyBytes
+// (knowledge.BodySlack without a library) and d.Stacks' MaxBodyBytes, the
+// upload bounds, which are above the 64 KiB of the project, webhook and
+// notification test routes, the 4 KiB of a hand entry and of a key create,
+// so a later /api route with a larger bound must raise it here.
 // Sessions live in d.DB; the login cookie is sealed with a key made here,
 // so one handler is built per process (ADR 0007 §3). It fails only when
 // that key cannot be made.
@@ -372,6 +392,9 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 	}
 	if d.Monitoring != nil {
 		monhttp.Register(signIn, d.Monitoring, d.Config.DisplayTZ)
+	}
+	if d.Notify != nil {
+		notifyhttp.Register(signIn, d.Notify, d.Config.DisplayTZ)
 	}
 	if d.APIKeys != nil {
 		apikeyshttp.Register(signIn, d.APIKeys, d.Config.DisplayTZ)
@@ -532,6 +555,96 @@ func monitoringDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, clk c
 		return nil, &startError{msg: "webhook token load failed", err: err}
 	}
 	return svc, nil
+}
+
+// notifyDeps returns the notifications service of ADR 0017 on db, with
+// sched as its queue and a Notifier for each channel cfg configures
+// (decision 2), and registers its notify.send kind on sched (decision 12).
+// Call it before knowledgeDeps, which runs sched.Recover (ADR 0006 §5), so
+// a send a previous run left queued or running is dispatched. Recipients
+// are re-checked at send time with the mail-recipient check of cfg's
+// allowlist (decision 13). A failure is a *startError whose text is fixed
+// and never quotes a credential.
+func notifyDeps(cfg config.Config, db *sqlite.DB, clk clock.Clock, sched *jobs.Scheduler,
+	logger *slog.Logger,
+) (*notify.Service, error) {
+	notifiers, err := newNotifiers(cfg)
+	if err != nil {
+		return nil, &startError{msg: "notification channel setup failed", err: err}
+	}
+	svc, err := notify.NewService(notify.ServiceDeps{
+		Repo:         notifysqlite.NewStore(db),
+		Tx:           db,
+		Clock:        clk,
+		Jobs:         sched,
+		Notifiers:    notifiers,
+		ReceivesMail: newAllowlist(cfg).ReceivesMail,
+		PublicURL:    cfg.PublicURL,
+		MailFrom:     cfg.SMTPFrom,
+		Logger:       logger,
+	})
+	if err != nil {
+		return nil, &startError{msg: "notification service setup failed", err: err}
+	}
+	if err := sched.Register(svc.SendKind()); err != nil {
+		return nil, &startError{msg: "job kind registration failed", err: err}
+	}
+	return svc, nil
+}
+
+// newNotifiers returns a Notifier for each channel cfg configures (ADR
+// 0017 decision 2): SMTP when SMTP_HOST is set, its EHLO name the host of
+// PUBLIC_URL (decision 6); Google Chat when GOOGLE_CHAT_WEBHOOK_URL is set,
+// built only from the validated config.Secret. Their errors are fixed text.
+func newNotifiers(cfg config.Config) ([]notify.Notifier, error) {
+	var out []notify.Notifier
+	if cfg.EmailConfigured() {
+		helo, err := heloName(cfg.PublicURL)
+		if err != nil {
+			return nil, err
+		}
+		n, err := notifysmtp.New(notifysmtp.Options{
+			Host:     cfg.SMTPHost,
+			Port:     cfg.SMTPPort,
+			TLS:      cfg.SMTPTLS,
+			Username: cfg.SMTPUsername,
+			Password: cfg.SMTPPassword,
+			From:     cfg.SMTPFrom,
+			HeloName: helo,
+		})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	if cfg.ChatConfigured() {
+		n, err := googlechat.New(cfg.GoogleChatWebhookURL, cfg.GoogleChatSpace, googlechat.Options{})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+// heloName returns the EHLO name of PUBLIC_URL (ADR 0017 decision 6): the
+// host notify.PublicHost gives, or for an IP literal the address literal of
+// RFC 5321 §4.1.3, "[10.0.0.1]" or "[IPv6:::1]". The Message-ID host comes
+// from notify.PublicHost too, inside the notify service.
+func heloName(publicURL string) (string, error) {
+	host, err := notify.PublicHost(publicURL)
+	if err != nil {
+		return "", errors.New("PUBLIC_URL is not canonical")
+	}
+	addr, err := netip.ParseAddr(host)
+	switch {
+	case err != nil:
+		return host, nil
+	case addr.Is4():
+		return "[" + host + "]", nil
+	default:
+		return "[IPv6:" + host + "]", nil
+	}
 }
 
 // errorTextWithheld is the job error text stored and logged when the
