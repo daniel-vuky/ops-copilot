@@ -64,6 +64,8 @@ import (
 	projhttp "github.com/daniel-vuky/ops-copilot/internal/projects/adapters/httpapi"
 	projsqlite "github.com/daniel-vuky/ops-copilot/internal/projects/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/secretfilter"
+	"github.com/daniel-vuky/ops-copilot/internal/serverconfig"
+	serverconfighttp "github.com/daniel-vuky/ops-copilot/internal/serverconfig/adapters/httpapi"
 	"github.com/daniel-vuky/ops-copilot/internal/stacks"
 	stackhttp "github.com/daniel-vuky/ops-copilot/internal/stacks/adapters/httpapi"
 	"github.com/daniel-vuky/ops-copilot/internal/stacks/adapters/manifest"
@@ -350,7 +352,8 @@ type httpDeps struct {
 // single guard (ADR 0007 §6), itself behind the body policy of ADR 0009:
 // documents, projects, declared stacks, the webhooks admin API, the
 // notifications API, API keys and MCP connections, each when its service
-// is set. The policy's drain limit is the largest /api body bound (ADR 0009
+// is set, and the read-only server configuration view built from
+// d.Config (ADR 0019), always. The policy's drain limit is the largest /api body bound (ADR 0009
 // §3, ADR 0016 decision 7): the larger of d.Knowledge's MaxBodyBytes
 // (knowledge.BodySlack without a library) and d.Stacks' MaxBodyBytes, the
 // upload bounds, which are above the 64 KiB of the project, webhook and
@@ -399,6 +402,7 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 	if d.APIKeys != nil {
 		apikeyshttp.Register(signIn, d.APIKeys, d.Config.DisplayTZ)
 	}
+	serverconfighttp.Register(signIn, serverconfig.FromConfig(d.Config))
 	api := httpserver.BodyLimits{
 		DrainLimit: drainLimit,
 		Base:       httpserver.DefaultBodyBase,
