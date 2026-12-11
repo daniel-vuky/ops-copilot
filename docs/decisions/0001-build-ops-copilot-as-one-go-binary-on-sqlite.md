@@ -4,7 +4,7 @@ Date: 2026-11-27
 
 ## Status
 
-Amended by [0004](0004-settle-open-points-in-adrs-0001-0003.md), [0005](0005-set-conventions-for-the-sqlite-store.md), [0006](0006-set-conventions-for-the-job-scheduler.md), [0008](0008-set-conventions-for-documents.md) and [0010](0010-set-conventions-for-document-search.md)
+Amended by [0004](0004-settle-open-points-in-adrs-0001-0003.md), [0005](0005-set-conventions-for-the-sqlite-store.md), [0006](0006-set-conventions-for-the-job-scheduler.md), [0008](0008-set-conventions-for-documents.md), [0010](0010-set-conventions-for-document-search.md) and [0018](0018-enrich-osv-findings-with-cloudflare-zero-wire-briefings.md)
 
 ## Context
 
