@@ -21,8 +21,10 @@ const (
 	// maxHeaderLine is the hard limit of a header line without its CRLF
 	// (RFC 5322 §2.1.1).
 	maxHeaderLine = 998
-	// maxEncodedWord is the longest RFC 2047 encoded word (§2).
+	// maxEncodedWord is the longest RFC 2047 encoded word, and
+	// maxEncodedLine the longest header line that holds one (§2).
 	maxEncodedWord = 75
+	maxEncodedLine = 76
 	// qPrefix and qSuffix wrap the text of a Q-encoded UTF-8 word.
 	qPrefix = "=?utf-8?q?"
 	qSuffix = "?="
@@ -56,7 +58,7 @@ type EmailHeader struct {
 // never over 998 bytes; body lines are at most 76 bytes.
 //
 // No header carries a CR or LF from data. The subject is "[Ops Copilot] "
-// and m.Title, written as Q-encoded words of at most 75 bytes when it is
+// and m.Title without trailing spaces, written as Q-encoded words of at most 75 bytes when it is
 // not printable ASCII, holds "=?", or holds a word too long for one line;
 // the title is used as Prepare left it, already cut inside Sanitize. From
 // and every To address must pass ValidAddress, and Host must be a host name
@@ -87,6 +89,7 @@ func BuildEmail(m Message, h EmailHeader) ([]byte, error) {
 			to[i] += ","
 		}
 	}
+	subject, encoded := subjectUnits(subjectPrefix + m.Title)
 	fields := []struct {
 		name       string
 		units      []string
@@ -94,7 +97,7 @@ func BuildEmail(m Message, h EmailHeader) ([]byte, error) {
 	}{
 		{"From", []string{" Ops", " Copilot", " <" + h.From + ">"}, false},
 		{"To", to, true},
-		{"Subject", subjectUnits(subjectPrefix + m.Title), false},
+		{"Subject", subject, encoded},
 		{"Date", []string{" " + h.Date.Format(time.RFC1123Z)}, false},
 		{"Message-ID", []string{" <notify-" + strconv.FormatInt(h.SendID, 10) + "." +
 			strconv.FormatInt(h.CreatedAt.UnixMilli(), 10) + "@" + idHost + ">"}, false},
@@ -127,8 +130,8 @@ func BuildEmail(m Message, h EmailHeader) ([]byte, error) {
 var crlfToLF = strings.NewReplacer("\r\n", "\n", "\r", "\n")
 
 // emailBody is the plain text of m: the title, the Severity and Project
-// lines when set, a blank line, the summary, then a blank line and the link
-// when there is one. Every line ends in LF.
+// lines when set, then a blank line and the summary when there is one, and
+// a blank line and the link when there is one. Every line ends in LF.
 func emailBody(m Message) string {
 	var s strings.Builder
 	s.WriteString(m.Title + "\n")
@@ -138,7 +141,9 @@ func emailBody(m Message) string {
 	if m.Project != "" {
 		s.WriteString("Project: " + m.Project + "\n")
 	}
-	s.WriteString("\n" + m.Summary + "\n")
+	if m.Summary != "" {
+		s.WriteString("\n" + m.Summary + "\n")
+	}
 	if m.Link != "" {
 		s.WriteString("\n" + m.Link + "\n")
 	}
@@ -182,21 +187,23 @@ func writeField(b *bytes.Buffer, name string, units []string, onePerLine bool) b
 	return true
 }
 
-// subjectUnits returns the Subject value as units for writeField. A value
-// of printable ASCII without "=?" whose words each fit a line is kept as
-// it is, split before each run of spaces, with trailing spaces kept on the
-// last word so no line is only white space. Any other value becomes
+// subjectUnits returns the Subject value v, without its trailing spaces,
+// as units for writeField, and whether they are encoded words, which go
+// one per line. A value of printable ASCII without "=?" whose words each
+// fit a line is kept as it is, split before each run of spaces; with no
+// trailing space, every unit ends in a word, so a folded line is never
+// only white space and never ends in a fold point. Any other value becomes
 // Q-encoded words.
-func subjectUnits(v string) []string {
-	units, ok := asciiUnits(" " + v)
-	if ok {
-		return units
+func subjectUnits(v string) (units []string, encoded bool) {
+	v = strings.TrimRight(v, " ")
+	if units, ok := asciiUnits(" " + v); ok {
+		return units, false
 	}
-	return qWords(v)
+	return qWords(v), true
 }
 
-// asciiUnits splits v, which starts with a space, into units of a run of
-// spaces then a run of other bytes. It reports false when v holds a byte
+// asciiUnits splits v, which starts with a space and does not end in one,
+// into units of a run of spaces then a run of other bytes. It reports false when v holds a byte
 // outside printable ASCII or "=?", or when a unit could not fit on a line
 // after "Subject:".
 func asciiUnits(v string) ([]string, bool) {
@@ -217,10 +224,6 @@ func asciiUnits(v string) ([]string, bool) {
 		} else {
 			end += word
 		}
-		if end == word && len(units) > 0 { // trailing spaces
-			units[len(units)-1] += v
-			break
-		}
 		units = append(units, v[:end])
 		v = v[end:]
 	}
@@ -233,9 +236,10 @@ func asciiUnits(v string) ([]string, bool) {
 }
 
 // qWords encodes v as RFC 2047 Q-encoded UTF-8 words, each prefixed by a
-// space for writeField. The first word fits after "Subject:" in foldWidth
-// bytes; every word is at most maxEncodedWord bytes; no word splits a
-// character. Only ASCII letters, digits and "!*+-/" stay as they are; a
+// space for writeField, one per line. The first word fits after
+// "Subject: " in maxEncodedLine bytes; every word is at most
+// maxEncodedWord bytes, so a continuation line is at most maxEncodedLine;
+// no word splits a character. Only ASCII letters, digits and "!*+-/" stay as they are; a
 // space becomes "_" and every other byte "=XX", so "=", "?", "_", controls
 // and non-ASCII bytes are always encoded.
 func qWords(v string) []string {
@@ -244,7 +248,7 @@ func qWords(v string) []string {
 		words []string
 		text  strings.Builder
 	)
-	limit := foldWidth - len("Subject: ") - wrap
+	limit := maxEncodedLine - len("Subject: ") - wrap
 	flush := func() {
 		words = append(words, " "+qPrefix+text.String()+qSuffix)
 		text.Reset()

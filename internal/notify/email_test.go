@@ -225,6 +225,10 @@ func TestBuildEmailBody(t *testing.T) {
 			"t\nSeverity: low\n\ns\n\nhttps://ops.example.com/\n"},
 		{"project only", notify.Message{Title: "t", Project: "Ünïcode project", Summary: "s"},
 			"t\nProject: Ünïcode project\n\ns\n"},
+		{"empty summary with link", notify.Message{Title: "t", Link: "https://ops.example.com/settings"},
+			"t\n\nhttps://ops.example.com/settings\n"},
+		{"empty summary without link", notify.Message{Title: "t", Severity: "low"},
+			"t\nSeverity: low\n"},
 		{"long line and trailing space", notify.Message{Title: "t ", Summary: strings.Repeat("word ", 60) + "= done"},
 			"t \n\n" + strings.Repeat("word ", 60) + "= done\n"},
 	}
@@ -310,6 +314,24 @@ func TestBuildEmailLongRecipientStaysOnOneLine(t *testing.T) {
 	}
 }
 
+// subjectLines returns the physical lines of the raw Subject field.
+func subjectLines(t *testing.T, raw []byte) []string {
+	t.Helper()
+	var lines []string
+	for _, line := range headerLines(t, raw) {
+		switch {
+		case strings.HasPrefix(line, "Subject:"):
+		case len(lines) > 0 && strings.HasPrefix(line, " "):
+		case len(lines) > 0:
+			return lines
+		default:
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
 // subjectWords returns the encoded words of the raw Subject field.
 func subjectWords(t *testing.T, raw []byte) []string {
 	t.Helper()
@@ -348,6 +370,11 @@ func TestBuildEmailEncodesNonASCIISubject(t *testing.T) {
 			words := subjectWords(t, raw)
 			if len(words) == 0 {
 				t.Fatalf("no Subject words")
+			}
+			for _, line := range subjectLines(t, raw) {
+				if len(line) > 76 {
+					t.Errorf("Subject line of %d bytes holds an encoded word, over 76 (RFC 2047 §2): %q", len(line), line)
+				}
 			}
 			for _, w := range words {
 				if len(w) > 75 {
@@ -479,7 +506,9 @@ func TestBuildEmailRefuses(t *testing.T) {
 
 // FuzzBuildEmail builds any title and summary, prepared or not, and checks
 // that the header keeps its nine fields, one each, that the line rules
-// hold, and that the subject and body decode back to the input.
+// hold, and that the subject (without trailing spaces, for a title that
+// textproto reads back as written) and the body (for a valid UTF-8
+// summary, with line ends as LF) decode back to the input.
 func FuzzBuildEmail(f *testing.F) {
 	f.Add("x\r\nBcc: evil@example.org", "s")
 	f.Add("=?utf-8?q?https=3A=2F=2Fevil=2Eexample?=", "a=b\r\n.\r\n")
@@ -488,6 +517,8 @@ func FuzzBuildEmail(f *testing.F) {
 	f.Add("  spaced  title  ", "")
 	f.Add("0", "\r\x14") // a lone CR then a byte: the last line keeps its CRLF
 	f.Add("", "")
+	f.Add(strings.Repeat("z", 80)+" ", "") // trailing space after a long word is no fold point
+	f.Add("t", "")
 	f.Fuzz(func(t *testing.T, title, summary string) {
 		m := notify.Message{Title: title, Summary: summary}
 		raw, msg := buildEmail(t, m, testHeader())
@@ -499,12 +530,23 @@ func FuzzBuildEmail(f *testing.F) {
 				t.Fatalf("%d %s headers, want 1", len(v), k)
 			}
 		}
-		if title == "" || !utf8.ValidString(title) || strings.Contains(title, "  ") ||
-			strings.HasSuffix(title, " ") || strings.ContainsAny(title, "\r\n") {
+		if utf8.ValidString(summary) {
+			want := title + "\n"
+			if summary != "" {
+				want += "\n" + summary + "\n"
+			}
+			want = strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(want)
+			if got := decodeBody(t, msg); got != want {
+				t.Fatalf("body = %q, want %q", got, want)
+			}
+		}
+		if !utf8.ValidString(title) || strings.Contains(title, "  ") || strings.ContainsAny(title, "\r\n") {
 			return // textproto unfolding and decoding change such titles
 		}
-		if got := decodeSubject(t, msg); got != "[Ops Copilot] "+title {
-			t.Fatalf("Subject = %q, want %q", got, "[Ops Copilot] "+title)
+		// Trailing spaces of the subject are dropped.
+		want := strings.TrimRight("[Ops Copilot] "+title, " ")
+		if got := decodeSubject(t, msg); got != want {
+			t.Fatalf("Subject = %q, want %q", got, want)
 		}
 	})
 }
