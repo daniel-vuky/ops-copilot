@@ -33,7 +33,8 @@ CREATE TABLE cve_scans (
 -- Scanned ecosystems only; package is a stack package name (ADR 0016
 -- decision 6). aliases is a JSON array; summary is cut by the domain to
 -- 300 bytes plus its ellipsis; source is a stack file name or "by_hand";
--- fixed comes from OSV and is checked by the domain only. The state
+-- fixed is a version from OSV, at most 128 bytes like installed;
+-- ignored_by is the member's email, at most 254 bytes. The state
 -- columns follow decision 12: an open row has no resolved_at, a resolved
 -- row has one, an ignored row may keep it; the ignore columns are set
 -- exactly on an ignored row. The unique constraint serves the cascade from
@@ -55,14 +56,16 @@ CREATE TABLE cve_findings (
     guessed           INTEGER NOT NULL CHECK (guessed IN (0, 1)),
     source            TEXT    NOT NULL CHECK (length(CAST(source AS BLOB)) BETWEEN 1 AND 64
                                               AND instr(source, char(0)) = 0),
-    fixed             TEXT,
+    fixed             TEXT    CHECK (fixed IS NULL OR (length(CAST(fixed AS BLOB)) BETWEEN 1 AND 128
+                                                       AND instr(fixed, char(0)) = 0)),
     state             TEXT    NOT NULL CHECK (state IN ('open', 'resolved', 'ignored')),
     first_seen_at     INTEGER NOT NULL,
     new_scan_id       INTEGER NOT NULL REFERENCES cve_scans (id),
     last_seen_scan_id INTEGER NOT NULL REFERENCES cve_scans (id),
     resolved_at       INTEGER,
     ignored_at        INTEGER,
-    ignored_by        TEXT,
+    ignored_by        TEXT    CHECK (ignored_by IS NULL OR (length(CAST(ignored_by AS BLOB)) BETWEEN 1 AND 254
+                                                            AND instr(ignored_by, char(0)) = 0)),
     ignore_reason     TEXT    CHECK (ignore_reason IS NULL OR (length(CAST(ignore_reason AS BLOB)) BETWEEN 1 AND 500
                                                                AND instr(ignore_reason, char(0)) = 0)),
     updated_at        INTEGER NOT NULL,
@@ -81,7 +84,7 @@ CREATE INDEX cve_findings_state ON cve_findings (state, project_id);
 -- (ADR 0018 decision 6). The primary key serves the cascade.
 CREATE TABLE finding_cves (
     finding_id INTEGER NOT NULL REFERENCES cve_findings (id) ON DELETE CASCADE,
-    cve_id     TEXT    NOT NULL CHECK (length(cve_id) BETWEEN 13 AND 16
+    cve_id     TEXT    NOT NULL CHECK (length(CAST(cve_id AS BLOB)) BETWEEN 13 AND 16 AND instr(cve_id, char(0)) = 0
                                        AND cve_id GLOB 'CVE-[0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9]*'
                                        AND substr(cve_id, 14) NOT GLOB '*[^0-9]*'),
     PRIMARY KEY (finding_id, cve_id)
@@ -92,7 +95,8 @@ CREATE TABLE finding_cves (
 -- reviewed_at is the item's pubDate instant. The title is cleaned and cut
 -- by the domain to 300 bytes plus its ellipsis.
 CREATE TABLE zero_wire_briefings (
-    slug        TEXT    NOT NULL PRIMARY KEY CHECK (length(slug) BETWEEN 1 AND 128
+    slug        TEXT    NOT NULL PRIMARY KEY CHECK (length(CAST(slug AS BLOB)) BETWEEN 1 AND 128
+                                                    AND instr(slug, char(0)) = 0
                                                     AND slug GLOB '[a-z0-9]*'
                                                     AND slug NOT GLOB '*[^a-z0-9-]*'),
     title       TEXT    NOT NULL CHECK (length(CAST(title AS BLOB)) BETWEEN 1 AND 400 AND instr(title, char(0)) = 0),
@@ -104,7 +108,7 @@ CREATE TABLE zero_wire_briefings (
 -- serves the match from a finding's CVE ids; zero_wire_cves_slug serves
 -- the cascade from a briefing.
 CREATE TABLE zero_wire_cves (
-    cve_id TEXT NOT NULL CHECK (length(cve_id) BETWEEN 13 AND 16
+    cve_id TEXT NOT NULL CHECK (length(CAST(cve_id AS BLOB)) BETWEEN 13 AND 16 AND instr(cve_id, char(0)) = 0
                                 AND cve_id GLOB 'CVE-[0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9]*'
                                 AND substr(cve_id, 14) NOT GLOB '*[^0-9]*'),
     slug   TEXT NOT NULL REFERENCES zero_wire_briefings (slug) ON DELETE CASCADE,

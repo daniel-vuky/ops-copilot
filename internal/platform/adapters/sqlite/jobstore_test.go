@@ -889,23 +889,7 @@ func TestActiveKeyReadsCommittedRows(t *testing.T) {
 func TestActiveKeyUsesTheIndex(t *testing.T) {
 	t.Parallel()
 	db, _ := openJobs(t)
-	rows, err := db.Reader().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+activeKeyQuery, "cve.scan", "scan")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var plan []string
-	for rows.Next() {
-		var id, parent, unused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		plan = append(plan, detail)
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		t.Fatal(err)
-	}
-	got := strings.Join(plan, "\n")
+	got := cvePlan(t, db, activeKeyQuery, "cve.scan", "scan")
 	if !strings.Contains(got, "SEARCH jobs USING INDEX jobs_active_key (kind=? AND unique_key=?)") {
 		t.Errorf("plan = %q, want a search of jobs_active_key on kind and unique_key", got)
 	}
