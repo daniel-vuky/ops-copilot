@@ -34,7 +34,7 @@ function channels(over: Partial<ChannelsResponse> = {}): ChannelsResponse {
         state: "working",
         last_at: "2026-11-27T02:31:00Z",
       }),
-      channel({ channel: "chat", target: "spaces/AAAAexample", state: "retrying", failed_attempts: 1 }),
+      channel({ channel: "chat", target: "space AAAAexample", state: "retrying", failed_attempts: 1 }),
     ],
     display_tz: "Asia/Ho_Chi_Minh",
     ...over,
@@ -135,7 +135,7 @@ describe("NotificationsPanel for a member", () => {
     expect(within(email).getByText("Working")).toHaveClass("pill", "p-success");
 
     const chat = await row("Google Chat");
-    expect(within(chat).getByText("spaces/AAAAexample")).toBeInTheDocument();
+    expect(within(chat).getByText("space AAAAexample")).toBeInTheDocument();
     expect(within(chat).getByText("Retrying · 1 failed")).toHaveClass("pill", "p-warning");
 
     expect(within(panel()).queryByRole("button")).toBeNull();
@@ -169,6 +169,30 @@ describe("NotificationsPanel pills", () => {
 
     const email = await row("Email (SMTP)");
     expect(within(email).getByText(text)).toHaveClass("pill", cls);
+  });
+
+  it("shows an unknown state as its raw text in a neutral pill", async () => {
+    serve({
+      "GET /api/notifications/channels": () =>
+        json(
+          200,
+          channels({
+            channels: [
+              channel({
+                channel: "email",
+                target: "smtp.example.com:465",
+                state: "paused" as unknown as ChannelStatus["state"],
+              }),
+              channel({ channel: "chat", configured: false, state: "not_configured" }),
+            ],
+          }),
+        ),
+    });
+    renderPanel(member);
+
+    const email = await row("Email (SMTP)");
+    expect(within(email).getByText("paused")).toHaveClass("pill", "p-neutral");
+    expect(within(email).queryByText("Not configured")).toBeNull();
   });
 
   it("renders the target as text, never as markup", async () => {

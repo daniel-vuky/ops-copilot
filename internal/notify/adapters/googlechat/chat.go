@@ -52,7 +52,8 @@ func New(webhook config.Secret, space string, o Options) (*Notifier, error) {
 		return nil, errors.New("googlechat: webhook URL not set")
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Hostname(), chatHost) ||
+	if err != nil || u.Scheme != "https" ||
+		len(u.Hostname()) != len(chatHost) || !strings.EqualFold(u.Hostname(), chatHost) ||
 		(u.Port() != "" && u.Port() != "443") {
 		return nil, errors.New("googlechat: webhook URL invalid")
 	}

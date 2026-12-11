@@ -299,10 +299,15 @@ func (s *Service) update(ctx context.Context, u SendUpdate) (bool, error) {
 }
 
 // logWrite logs the outcome of an attempt that ended with a state Write:
-// a warning with the scrubbed error when the Write failed, outcome
-// unchanged when the row was already final or gone, else outcome.
+// a warning when the Write failed, outcome unchanged when the row was
+// already final or gone, else outcome. The warning holds the scrubbed
+// error except for a sent or skipped Write: the handler returns that
+// error, so the scheduler logs it.
 func (s *Service) logWrite(send Send, attempt int, outcome string, changed bool, err error) {
 	switch {
+	case err != nil && (outcome == outcomeSent || outcome == outcomeSkipped):
+		s.log.Warn("notification send attempt", "send_id", send.ID, "channel", string(send.Channel),
+			"attempt", attempt, "outcome", outcome, "recorded", false)
 	case err != nil:
 		s.log.Warn("notification send attempt", "send_id", send.ID, "channel", string(send.Channel),
 			"attempt", attempt, "outcome", outcome, "recorded", false, "error", s.errorText(err.Error()))

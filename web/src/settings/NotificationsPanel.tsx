@@ -32,8 +32,10 @@ function pillOf(c: ChannelStatus): Pill {
       return { className: "pill p-danger", text: "Failed" };
     case "none":
       return { className: "pill p-neutral", text: "No sends yet" };
-    default:
+    case "not_configured":
       return { className: "pill p-neutral", text: "Not configured" };
+    default:
+      return { className: "pill p-neutral", text: String(c.state) };
   }
 }
 

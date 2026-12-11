@@ -298,29 +298,33 @@ func TestTargetAndChannel(t *testing.T) {
 }
 
 func TestNewRefuses(t *testing.T) {
+	const invalid = "googlechat: webhook URL invalid"
 	tests := []struct {
 		name    string
 		webhook config.Secret
 		space   string
+		want    string
 	}{
-		{"zero webhook", config.Secret{}, testSpace},
-		{"empty webhook", config.NewSecret(""), testSpace},
-		{"not https", config.NewSecret("http://chat.googleapis.com" + webhookPath + "?key=" + testKey + "&token=" + testToken), testSpace},
-		{"unparsable", config.NewSecret("https://chat.googleapis.com/%zz?key=" + testKey + "&token=" + testToken), testSpace},
-		{"no host", config.NewSecret("https://" + webhookPath + "?key=" + testKey + "&token=" + testToken), testSpace},
-		{"empty space", config.NewSecret(testWebhook), ""},
-		{"other host", config.NewSecret("https://chat.example.com" + webhookPath + "?key=" + testKey + "&token=" + testToken), testSpace},
-		{"look-alike host", config.NewSecret("https://chat.googleapis.com.evil.example" + webhookPath + "?key=" + testKey + "&token=" + testToken), testSpace},
-		{"other port", config.NewSecret("https://chat.googleapis.com:8443" + webhookPath + "?key=" + testKey + "&token=" + testToken), testSpace},
+		{"zero webhook", config.Secret{}, testSpace, "googlechat: webhook URL not set"},
+		{"empty webhook", config.NewSecret(""), testSpace, "googlechat: webhook URL not set"},
+		{"not https", config.NewSecret("http://chat.googleapis.com" + webhookPath + "?key=" + testKey + "&token=" + testToken), testSpace, invalid},
+		{"unparsable", config.NewSecret("https://chat.googleapis.com/%zz?key=" + testKey + "&token=" + testToken), testSpace, invalid},
+		{"no host", config.NewSecret("https://" + webhookPath + "?key=" + testKey + "&token=" + testToken), testSpace, invalid},
+		{"empty space", config.NewSecret(testWebhook), "", "googlechat: space not set"},
+		{"other host", config.NewSecret("https://chat.example.com" + webhookPath + "?key=" + testKey + "&token=" + testToken), testSpace, invalid},
+		{"look-alike host", config.NewSecret("https://chat.googleapis.com.evil.example" + webhookPath + "?key=" + testKey + "&token=" + testToken), testSpace, invalid},
+		// U+017F (long s) case-folds to "s", so EqualFold alone accepts it.
+		{"long s host", config.NewSecret("https://chat.googleapi\u017f.com" + webhookPath + "?key=" + testKey + "&token=" + testToken), testSpace, invalid},
+		{"other port", config.NewSecret("https://chat.googleapis.com:8443" + webhookPath + "?key=" + testKey + "&token=" + testToken), testSpace, invalid},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			n, err := New(tt.webhook, tt.space, Options{})
 			if err == nil {
-				t.Fatalf("New = %v, nil; want an error", n)
+				t.Fatalf("New = %v, nil; want %q", n, tt.want)
 			}
-			if strings.Contains(tt.name, "host") && err.Error() != "googlechat: webhook URL invalid" {
-				t.Errorf("error = %q, want googlechat: webhook URL invalid", err)
+			if err.Error() != tt.want {
+				t.Errorf("error = %q, want %q", err, tt.want)
 			}
 			checkSecretFree(t, err.Error(), fmt.Sprintf("%+v", err))
 		})

@@ -245,6 +245,7 @@ func TestHandleSkippedWriteFails(t *testing.T) {
 	if s := e.repo.send(id); s.State.Final() {
 		t.Errorf("send state = %s, want non-final", s.State)
 	}
+	checkWriteWarnedOnce(t, e.log.String(), id, "skipped")
 }
 
 func TestHandleSanitiserFailure(t *testing.T) {
@@ -489,6 +490,21 @@ func TestHandleSentWriteFails(t *testing.T) {
 	}
 	if s := e.repo.send(id); s.State.Final() {
 		t.Errorf("state = %s, want non-final", s.State)
+	}
+	checkWriteWarnedOnce(t, e.log.String(), id, "sent")
+}
+
+// checkWriteWarnedOnce checks that a failed sent or skipped Write is
+// warned without the error: the handler returns it, so the scheduler logs
+// it.
+func checkWriteWarnedOnce(t *testing.T, logs string, id int64, outcome string) {
+	t.Helper()
+	want := "level=WARN msg=\"notification send attempt\" send_id=" + itoa64(id)
+	if !strings.Contains(logs, want) || !strings.Contains(logs, "outcome="+outcome+" recorded=false") {
+		t.Errorf("log = %s, want a warning with outcome=%s recorded=false", logs, outcome)
+	}
+	if strings.Contains(logs, "error=") {
+		t.Errorf("log = %s, want no error attribute", logs)
 	}
 }
 
