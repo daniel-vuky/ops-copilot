@@ -13,7 +13,6 @@ import (
 
 // Email rendering of ADR 0017 decision 15.
 const (
-	fromName      = "Ops Copilot"
 	subjectPrefix = "[Ops Copilot] "
 	// foldWidth is the line length a header is folded at where a fold
 	// point exists (RFC 5322 §2.1.1).
@@ -58,12 +57,13 @@ type EmailHeader struct {
 // never over 998 bytes; body lines are at most 76 bytes.
 //
 // No header carries a CR or LF from data. The subject is "[Ops Copilot] "
-// and m.Title without trailing spaces, written as Q-encoded words of at most 75 bytes when it is
-// not printable ASCII, holds "=?", or holds a word too long for one line;
-// the title is used as Prepare left it, already cut inside Sanitize. From
-// and every To address must pass ValidAddress, and Host must be a host name
-// or an IP literal (written "[ip]" in the Message-ID); otherwise, or when
-// To is empty, BuildEmail returns an error and no bytes.
+// and m.Title without trailing spaces, written as Q-encoded words of at
+// most 75 bytes when it is not printable ASCII, holds "=?", or holds a
+// word too long for one line; the title is used as Prepare left it,
+// already cut inside Sanitize. From and every To address must pass
+// ValidAddress, and Host must be a host name or an IP literal (written
+// "[ip]" in the Message-ID); otherwise, or when To is empty, BuildEmail
+// returns an error and no bytes.
 func BuildEmail(m Message, h EmailHeader) ([]byte, error) {
 	if len(h.To) == 0 {
 		return nil, errNoRecipient
@@ -203,9 +203,9 @@ func subjectUnits(v string) (units []string, encoded bool) {
 }
 
 // asciiUnits splits v, which starts with a space and does not end in one,
-// into units of a run of spaces then a run of other bytes. It reports false when v holds a byte
-// outside printable ASCII or "=?", or when a unit could not fit on a line
-// after "Subject:".
+// into units of a run of spaces then a run of other bytes. It reports
+// false when v holds a byte outside printable ASCII or "=?", or when a
+// unit could not fit on a line after "Subject:".
 func asciiUnits(v string) ([]string, bool) {
 	if strings.Contains(v, "=?") {
 		return nil, false
@@ -239,9 +239,9 @@ func asciiUnits(v string) ([]string, bool) {
 // space for writeField, one per line. The first word fits after
 // "Subject: " in maxEncodedLine bytes; every word is at most
 // maxEncodedWord bytes, so a continuation line is at most maxEncodedLine;
-// no word splits a character. Only ASCII letters, digits and "!*+-/" stay as they are; a
-// space becomes "_" and every other byte "=XX", so "=", "?", "_", controls
-// and non-ASCII bytes are always encoded.
+// no word splits a character. Only ASCII letters, digits and "!*+-/" stay
+// as they are; a space becomes "_" and every other byte "=XX", so "=",
+// "?", "_", controls and non-ASCII bytes are always encoded.
 func qWords(v string) []string {
 	const wrap = len(qPrefix) + len(qSuffix)
 	var (

@@ -519,6 +519,7 @@ func FuzzBuildEmail(f *testing.F) {
 	f.Add("", "")
 	f.Add(strings.Repeat("z", 80)+" ", "") // trailing space after a long word is no fold point
 	f.Add("t", "")
+	f.Add(" "+strings.Repeat("z", 70), "") // a fold before a run of two spaces
 	f.Fuzz(func(t *testing.T, title, summary string) {
 		m := notify.Message{Title: title, Summary: summary}
 		raw, msg := buildEmail(t, m, testHeader())
@@ -540,8 +541,11 @@ func FuzzBuildEmail(f *testing.F) {
 				t.Fatalf("body = %q, want %q", got, want)
 			}
 		}
-		if !utf8.ValidString(title) || strings.Contains(title, "  ") || strings.ContainsAny(title, "\r\n") {
-			return // textproto unfolding and decoding change such titles
+		// textproto unfolding collapses a run of spaces at a fold, and the
+		// decoder changes invalid UTF-8 and CR or LF.
+		if !utf8.ValidString(title) || strings.Contains("[Ops Copilot] "+title, "  ") ||
+			strings.ContainsAny(title, "\r\n") {
+			return
 		}
 		// Trailing spaces of the subject are dropped.
 		want := strings.TrimRight("[Ops Copilot] "+title, " ")
