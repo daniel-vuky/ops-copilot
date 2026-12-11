@@ -7,6 +7,8 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -340,6 +342,9 @@ func TestFetchNetworkClasses(t *testing.T) {
 		cancel()
 		_, err := f.Fetch(ctx)
 		wantFeedError(t, err, "network", "other")
+		if n := calls.Load(); n != 0 {
+			t.Fatalf("server got %d calls, want 0", n)
+		}
 	})
 	t.Run("refused", func(t *testing.T) {
 		srv := httptest.NewServer(http.NotFoundHandler())
@@ -351,7 +356,9 @@ func TestFetchNetworkClasses(t *testing.T) {
 		wantFeedError(t, err, "network", "refused")
 	})
 	t.Run("tls", func(t *testing.T) {
-		srv := httptest.NewTLSServer(serve(fixture(t), "application/rss+xml"))
+		srv := httptest.NewUnstartedServer(serve(fixture(t), "application/rss+xml"))
+		srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+		srv.StartTLS()
 		t.Cleanup(srv.Close)
 		f := New(testUA)
 		f.url = srv.URL + "/zero-wire/feed"
@@ -386,6 +393,8 @@ func TestNetClass(t *testing.T) {
 		{"refused", live, live, wrap(&net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}), "refused"},
 		{"tls unknown authority", live, live, wrap(x509.UnknownAuthorityError{}), "tls"},
 		{"tls hostname", live, live, wrap(x509.HostnameError{Host: "example.com"}), "tls"},
+		{"tls remote alert", live, live, wrap(&net.OpError{Op: "remote error", Err: errors.New("tls: protocol version not supported")}), "tls"},
+		{"tls local alert", live, live, wrap(&net.OpError{Op: "local error", Err: errors.New("tls: handshake failure")}), "tls"},
 		{"own deadline", live, expired, wrap(context.DeadlineExceeded), "timeout"},
 		{"net timeout", live, live, wrap(timeoutErr{}), "timeout"},
 		{"cancelled job", cancelled, cancelled, wrap(context.Canceled), "other"},

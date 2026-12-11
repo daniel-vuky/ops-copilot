@@ -187,7 +187,7 @@ func netClass(ctx, rctx context.Context, err error) string {
 }
 
 // isTLS reports whether err comes from the TLS handshake or certificate
-// verification.
+// verification, an alert either side sent included.
 func isTLS(err error) bool {
 	var (
 		verify    *tls.CertificateVerificationError
@@ -197,8 +197,14 @@ func isTLS(err error) bool {
 		hostname  x509.HostnameError
 		invalid   x509.CertificateInvalidError
 	)
-	return errors.As(err, &verify) || errors.As(err, &header) || errors.As(err, &alert) ||
-		errors.As(err, &authority) || errors.As(err, &hostname) || errors.As(err, &invalid)
+	if errors.As(err, &verify) || errors.As(err, &header) || errors.As(err, &alert) ||
+		errors.As(err, &authority) || errors.As(err, &hostname) || errors.As(err, &invalid) {
+		return true
+	}
+	// Over TCP, crypto/tls reports an alert sent or received as a
+	// *net.OpError with one of these ops; tls.AlertError is QUIC only.
+	var op *net.OpError
+	return errors.As(err, &op) && (op.Op == "remote error" || op.Op == "local error")
 }
 
 // capReader reads r up to left bytes and fails with errOverCap past them.
