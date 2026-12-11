@@ -77,6 +77,7 @@ const (
 	reasonFileMB     = "must be a whole number of MB from 1 to 100"
 	reasonTotalMB    = "must be a whole number of MB from 1 to 1024"
 	reasonStackMB    = "must be a whole number of MB from 1 to 50"
+	reasonBool       = "must be true or false"
 )
 
 // asciiSpace is the ASCII whitespace trimmed around each list entry.
@@ -156,6 +157,10 @@ type Config struct {
 	// GoogleChatSpace is the <space> of GoogleChatWebhookURL, which is not
 	// secret, or "" when Chat is not configured.
 	GoogleChatSpace string
+	// ZeroWireEnabled is ZERO_WIRE_ENABLED: whether each CVE scan fetches
+	// the Zero Wire feed and the CVE screen shows its matches (ADR 0018
+	// decision 3, ADR 0020 decision 20). Default true.
+	ZeroWireEnabled bool
 }
 
 // VarError reports one environment variable with a bad value.
@@ -178,7 +183,7 @@ func (e *VarError) Error() string {
 // GOOGLE_CLIENT_SECRET, ALLOWED_EMAILS, ALLOWED_DOMAINS, ADMIN_EMAILS,
 // TRUSTED_IP_HEADER, DOCUMENT_MAX_FILE_MB, DOCUMENT_MAX_TOTAL_MB,
 // STACK_MAX_FILE_MB, SMTP_HOST, SMTP_TLS, SMTP_PORT, SMTP_USERNAME,
-// SMTP_PASSWORD, SMTP_FROM, GOOGLE_CHAT_WEBHOOK_URL.
+// SMTP_PASSWORD, SMTP_FROM, GOOGLE_CHAT_WEBHOOK_URL, ZERO_WIRE_ENABLED.
 func Load(getenv func(string) string) (Config, error) {
 	var (
 		cfg  Config
@@ -231,6 +236,9 @@ func Load(getenv func(string) string) (Config, error) {
 		getenv("GOOGLE_CHAT_WEBHOOK_URL")); err != nil {
 		errs = append(errs, err)
 	}
+	if cfg.ZeroWireEnabled, err = parseBool(getenv("ZERO_WIRE_ENABLED"), "ZERO_WIRE_ENABLED", true); err != nil {
+		errs = append(errs, err)
+	}
 
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
@@ -258,6 +266,7 @@ func (c Config) LogAttrs() []slog.Attr {
 		slog.Int64("stack_max_file_bytes", c.StackMaxFileBytes),
 		slog.Bool("email_configured", c.EmailConfigured()),
 		slog.Bool("chat_configured", c.ChatConfigured()),
+		slog.Bool("zero_wire_enabled", c.ZeroWireEnabled),
 	}
 }
 
@@ -500,6 +509,21 @@ func parseMB(raw, name string, def, limit int64, reason string) (int64, error) {
 		return 0, &VarError{Name: name, Reason: reason}
 	}
 	return n * bytesPerMB, nil
+}
+
+// parseBool reads a switch: "" gives def, and only the exact words "true"
+// and "false" are accepted, so a typo fails start instead of silently
+// picking a value (ADR 0018 decision 3).
+func parseBool(raw, name string, def bool) (bool, error) {
+	switch raw {
+	case "":
+		return def, nil
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	}
+	return false, &VarError{Name: name, Reason: reasonBool}
 }
 
 // validPort reports whether s is a decimal port from 1 to 65535. Only ASCII

@@ -107,6 +107,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.StackMaxFileBytes != 10<<20 {
 		t.Errorf("StackMaxFileBytes = %d, want %d", cfg.StackMaxFileBytes, 10<<20)
 	}
+	if !cfg.ZeroWireEnabled {
+		t.Error("ZeroWireEnabled = false, want true")
+	}
 }
 
 func TestLoadPublicURLAccepted(t *testing.T) {
@@ -378,7 +381,7 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 			prefixes: []string{"PUBLIC_URL: ", "DISPLAY_TZ: ", "LOG_LEVEL: "},
 		},
 		{
-			name: "all twenty bad",
+			name: "all twenty-one bad",
 			env: map[string]string{
 				"PUBLIC_URL":            "http://ops.example.test",
 				"DISPLAY_TZ":            "Nope/Zone",
@@ -402,6 +405,7 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 				"SMTP_USERNAME":           "mailer-account",
 				"SMTP_FROM":               "ops-mailer",
 				"GOOGLE_CHAT_WEBHOOK_URL": "http://chat.googleapis.com/v1/spaces/AAAA/messages?key=k&token=t",
+				"ZERO_WIRE_ENABLED":       "maybe",
 			},
 			prefixes: []string{
 				"PUBLIC_URL: ", "DISPLAY_TZ: ", "LISTEN_ADDR: ", "LOG_LEVEL: ", "DATA_DIR: ",
@@ -409,6 +413,7 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 				"ADMIN_EMAILS: ", "TRUSTED_IP_HEADER: ", "DOCUMENT_MAX_FILE_MB: ",
 				"DOCUMENT_MAX_TOTAL_MB: ", "STACK_MAX_FILE_MB: ", "SMTP_HOST: ", "SMTP_TLS: ",
 				"SMTP_PORT: ", "SMTP_PASSWORD: ", "SMTP_FROM: ", "GOOGLE_CHAT_WEBHOOK_URL: ",
+				"ZERO_WIRE_ENABLED: ",
 			},
 		},
 	}
@@ -459,6 +464,7 @@ func TestLogAttrs(t *testing.T) {
 		"DOCUMENT_MAX_FILE_MB":  "5",
 		"DOCUMENT_MAX_TOTAL_MB": "1024",
 		"STACK_MAX_FILE_MB":     "50",
+		"ZERO_WIRE_ENABLED":     "false",
 	})))
 	if err != nil {
 		t.Fatalf("Load: unexpected error: %v", err)
@@ -473,7 +479,7 @@ func TestLogAttrs(t *testing.T) {
 		"public_url", "display_tz", "listen_addr", "log_level", "data_dir",
 		"allowed_emails", "allowed_domains", "admin_emails", "trusted_ip_header",
 		"document_max_file_bytes", "document_max_total_bytes", "stack_max_file_bytes",
-		"email_configured", "chat_configured",
+		"email_configured", "chat_configured", "zero_wire_enabled",
 	}
 	if strings.Join(keys, ",") != strings.Join(want, ",") {
 		t.Errorf("keys = %v, want %v", keys, want)
@@ -493,6 +499,7 @@ func TestLogAttrs(t *testing.T) {
 		"stack_max_file_bytes":     "52428800",
 		"email_configured":         "false",
 		"chat_configured":          "false",
+		"zero_wire_enabled":        "false",
 	}
 	for k, v := range wantValues {
 		if got[k] != v {
@@ -945,6 +952,48 @@ func TestLoadStackMaxFile(t *testing.T) {
 			_, err := config.Load(env(withRequired(map[string]string{"STACK_MAX_FILE_MB": raw})))
 			if varError(err, "STACK_MAX_FILE_MB") == nil {
 				t.Fatalf("Load(%q): want a STACK_MAX_FILE_MB *VarError, got %v", raw, err)
+			}
+			// The fixed phrase, so the reason never carries the raw value.
+			if err.Error() != want {
+				t.Errorf("error = %q, want the fixed phrase %q", err, want)
+			}
+		})
+	}
+}
+
+func TestLoadZeroWireEnabled(t *testing.T) {
+	t.Parallel()
+
+	accepted := []struct {
+		raw  string
+		want bool
+	}{
+		{"", true},
+		{"true", true},
+		{"false", false},
+	}
+	for _, tt := range accepted {
+		t.Run("ok "+tt.raw, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := config.Load(env(withRequired(map[string]string{"ZERO_WIRE_ENABLED": tt.raw})))
+			if err != nil {
+				t.Fatalf("Load: unexpected error: %v", err)
+			}
+			if cfg.ZeroWireEnabled != tt.want {
+				t.Errorf("ZeroWireEnabled = %v, want %v", cfg.ZeroWireEnabled, tt.want)
+			}
+		})
+	}
+
+	// Only the two exact words: any other value fails start (ADR 0018
+	// decision 3).
+	const want = "ZERO_WIRE_ENABLED: must be true or false"
+	for _, raw := range []string{"TRUE", "True", "FALSE", "1", "0", "yes", "no", "on", " true", "true ", "t", "enabled"} {
+		t.Run("bad "+raw, func(t *testing.T) {
+			t.Parallel()
+			_, err := config.Load(env(withRequired(map[string]string{"ZERO_WIRE_ENABLED": raw})))
+			if varError(err, "ZERO_WIRE_ENABLED") == nil {
+				t.Fatalf("Load(%q): want a ZERO_WIRE_ENABLED *VarError, got %v", raw, err)
 			}
 			// The fixed phrase, so the reason never carries the raw value.
 			if err.Error() != want {

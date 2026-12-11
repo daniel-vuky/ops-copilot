@@ -809,3 +809,104 @@ func TestNextExhausted(t *testing.T) {
 		t.Errorf("NextExhausted on the readers = (%+v, %v, %v), want job %d with 4 attempts", r, ok, err, old1)
 	}
 }
+
+// TestActiveKey checks ADR 0020 decision 1: a queued or running job of the
+// kind with the key is active; a final one, another kind, another key or
+// a job without a key is not.
+func TestActiveKey(t *testing.T) {
+	t.Parallel()
+	db, s := openJobs(t)
+	ctx := t.Context()
+
+	activeKey := func(kind, key string) bool {
+		t.Helper()
+		ok, err := s.ActiveKey(ctx, kind, key)
+		if err != nil {
+			t.Fatalf("ActiveKey(%s, %s): %v", kind, key, err)
+		}
+		return ok
+	}
+
+	if activeKey("cve.scan", "scan") {
+		t.Error("ActiveKey with no job = true, want false")
+	}
+	j := newJob("cve.scan", jobNow)
+	j.UniqueKey = "scan"
+	id := mustInsert(t, db, s, j)
+	mustInsert(t, db, s, newJob("cve.scan", jobNow)) // no key
+
+	if !activeKey("cve.scan", "scan") {
+		t.Error("ActiveKey with a queued job = false, want true")
+	}
+	if activeKey("doc.extract", "scan") || activeKey("cve.scan", "other") || activeKey("cve.scan", "") {
+		t.Error("ActiveKey of another kind, another key or no key = true, want false")
+	}
+
+	mark(t, db, func(ctx context.Context) (bool, error) { return s.MarkRunning(ctx, id, jobNow) })
+	if !activeKey("cve.scan", "scan") {
+		t.Error("ActiveKey with a running job = false, want true")
+	}
+
+	mark(t, db, func(ctx context.Context) (bool, error) { return s.MarkSucceeded(ctx, id, jobNow) })
+	if activeKey("cve.scan", "scan") {
+		t.Error("ActiveKey after the job succeeded = true, want false")
+	}
+
+	for _, to := range []jobs.State{jobs.StateFailed, jobs.StateCancelled} {
+		id := mustInsert(t, db, s, j)
+		mark(t, db, func(ctx context.Context) (bool, error) {
+			return s.MarkFinal(ctx, id, jobs.StateQueued, to, nil, jobNow)
+		})
+		if activeKey("cve.scan", "scan") {
+			t.Errorf("ActiveKey after the job became %s = true, want false", to)
+		}
+	}
+}
+
+// TestActiveKeyReadsCommittedRows checks ActiveKey reads on the reader
+// pool, so a Write's uncommitted job is not seen.
+func TestActiveKeyReadsCommittedRows(t *testing.T) {
+	t.Parallel()
+	db, s := openJobs(t)
+	j := newJob("cve.scan", jobNow)
+	j.UniqueKey = "scan"
+	write(t, db, func(ctx context.Context) error {
+		if _, _, err := s.Insert(ctx, j); err != nil {
+			return err
+		}
+		ok, err := s.ActiveKey(ctx, "cve.scan", "scan")
+		if err != nil {
+			return err
+		}
+		if ok {
+			t.Error("ActiveKey inside the Write saw its uncommitted job, want the reader pool")
+		}
+		return nil
+	})
+}
+
+// TestActiveKeyUsesTheIndex checks the read is a search of jobs_active_key.
+func TestActiveKeyUsesTheIndex(t *testing.T) {
+	t.Parallel()
+	db, _ := openJobs(t)
+	rows, err := db.Reader().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+activeKeyQuery, "cve.scan", "scan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(plan, "\n")
+	if !strings.Contains(got, "SEARCH jobs USING INDEX jobs_active_key (kind=? AND unique_key=?)") {
+		t.Errorf("plan = %q, want a search of jobs_active_key on kind and unique_key", got)
+	}
+}

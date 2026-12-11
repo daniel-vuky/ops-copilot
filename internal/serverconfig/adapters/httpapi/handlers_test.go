@@ -72,8 +72,9 @@ var (
 // sentinelConfig fills every field of config.Config by reflection with a
 // distinct sentinel and returns the config and the sentinels of each field
 // by name. Strings are ASCII letters and digits only, so JSON escaping
-// cannot hide one; numbers have at least 7 digits. A field of a kind it
-// does not know fails the test, so a new field is never left out.
+// cannot hide one; numbers have at least 7 digits; a bool is true and has
+// no sentinel (ADR 0020 decision 22). A field of a kind it does not know
+// fails the test, so a new field is never left out.
 func sentinelConfig(t *testing.T) (config.Config, map[string][]string) {
 	t.Helper()
 	var cfg config.Config
@@ -102,6 +103,13 @@ func sentinelConfig(t *testing.T) (config.Config, map[string][]string) {
 		case f.Type.Kind() == reflect.String:
 			fv.SetString(s)
 			sentinels[f.Name] = []string{s}
+		case f.Type.Kind() == reflect.Bool:
+			// A bool has no value to spot in the answer: it is filled
+			// true and carries no sentinel; a row test asserts its row
+			// for both values (ADR 0020 decision 22, amending 0019
+			// decision 4).
+			fv.SetBool(true)
+			sentinels[f.Name] = nil
 		case f.Type.Kind() == reflect.Slice && f.Type.Elem().Kind() == reflect.String:
 			list := []string{s + "a0", s + "b1", s + "c2"}
 			fv.Set(reflect.ValueOf(list))

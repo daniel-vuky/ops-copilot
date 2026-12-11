@@ -40,6 +40,13 @@ FROM stack_packages WHERE project_id = ? AND file_id IS NULL ORDER BY ecosystem,
 // stack_packages_hand index.
 const countHandEntriesQuery = `SELECT count(*) FROM stack_packages WHERE project_id = ? AND file_id IS NULL`
 
+// scanPackagesQuery lists every package of every project with its
+// source, in the order stacks.Repository.ScanPackages documents.
+const scanPackagesQuery = `SELECT p.project_id, p.ecosystem, p.name, p.version, p.guessed,
+	coalesce(f.name, '` + stacks.SourceByHand + `') AS source
+FROM stack_packages AS p LEFT JOIN stack_files AS f ON f.id = p.file_id
+ORDER BY p.project_id, p.ecosystem, p.name, p.version, source`
+
 // Store implements stacks.Repository. Writes use the write transaction of
 // the caller's Write (ADR 0005 §2); reads run in the caller's Write if ctx
 // carries one, else on the reader pool. No write touches the projects
@@ -147,6 +154,71 @@ func readHandEntries(ctx context.Context, q platformsqlite.Querier, projectID in
 		return nil, fmt.Errorf("hand entries: %w", err)
 	}
 	return out, nil
+}
+
+// ScanPackages implements stacks.Repository. Outside a Write it reads in
+// one read transaction on the reader pool, so the whole scan sees one WAL
+// snapshot. A stored ecosystem or file name the domain does not know
+// fails the scan; no error quotes row data.
+func (s *Store) ScanPackages(ctx context.Context, fn func(stacks.ScanPackage) error) error {
+	if q, err := s.db.WriteTx(ctx); err == nil {
+		return scanPackages(ctx, q, fn)
+	}
+	tx, err := s.db.Reader().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("stacks store: scan packages: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	return scanPackages(ctx, tx, fn)
+}
+
+// scanPackages streams the rows of scanPackagesQuery to fn with q. fn's
+// error is returned as it is; any other is wrapped.
+func scanPackages(ctx context.Context, q platformsqlite.Querier, fn func(stacks.ScanPackage) error) (err error) {
+	rows, err := q.QueryContext(ctx, scanPackagesQuery)
+	if err != nil {
+		return fmt.Errorf("stacks store: scan packages: %w", err)
+	}
+	defer func() {
+		if cerr := rows.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("stacks store: scan packages: %w", cerr)
+		}
+	}()
+	for rows.Next() {
+		var (
+			p           stacks.ScanPackage
+			eco, source string
+			ok          bool
+		)
+		if err := rows.Scan(&p.ProjectID, &eco, &p.Name, &p.Version, &p.Guessed, &source); err != nil {
+			return fmt.Errorf("stacks store: scan packages: %w", err)
+		}
+		if p.Ecosystem, ok = stacks.ParseEcosystem(eco); !ok {
+			return fmt.Errorf("stacks store: scan packages: a package of project %d has an unknown ecosystem",
+				p.ProjectID)
+		}
+		if p.Source, ok = scanSource(source); !ok {
+			return fmt.Errorf("stacks store: scan packages: a package of project %d has an unknown file name",
+				p.ProjectID)
+		}
+		if err := fn(p); err != nil {
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("stacks store: scan packages: %w", err)
+	}
+	return nil
+}
+
+// scanSource returns the domain's constant for a stored source: an
+// accepted file name or stacks.SourceByHand.
+func scanSource(s string) (string, bool) {
+	if s == stacks.SourceByHand {
+		return stacks.SourceByHand, true
+	}
+	name, ok := stacks.LookupFileName(s)
+	return string(name), ok
 }
 
 // ReplaceFile implements stacks.Repository.

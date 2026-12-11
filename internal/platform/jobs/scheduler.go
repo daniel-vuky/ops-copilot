@@ -557,6 +557,22 @@ func (s *Scheduler) Get(ctx context.Context, kind string, id int64) (Row, bool, 
 	return row, true, nil
 }
 
+// Active reports whether a queued or running job of kind holds the unique
+// key key, read from the reader pool, so only committed jobs count (ADR
+// 0020 decision 1). It returns ErrUnknownKind for an unregistered kind. A
+// caller that must not race an Enqueue relies on Enqueue's
+// ErrAlreadyActive; Active is for showing the state.
+func (s *Scheduler) Active(ctx context.Context, kind, key string) (bool, error) {
+	if s.kind(kind) == nil {
+		return false, fmt.Errorf("jobs: active %q: %w", kind, ErrUnknownKind)
+	}
+	ok, err := s.st.ActiveKey(ctx, kind, key)
+	if err != nil {
+		return false, fmt.Errorf("jobs: active %q: %w", kind, err)
+	}
+	return ok, nil
+}
+
 // jobOf returns the Job a hook of k sees for row: Attempt is row.Attempts,
 // the attempts started (0 for a job never claimed). The claim adds one for
 // the attempt it starts, so a handler sees Attempt 1 the first time.
