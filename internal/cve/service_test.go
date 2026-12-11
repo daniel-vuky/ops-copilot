@@ -190,6 +190,8 @@ type fakeBriefings struct {
 	res   cve.FeedResult
 	err   error
 	calls int
+	// panics makes Fetch panic, as a buggy adapter would.
+	panics bool
 }
 
 func (f *fakeBriefings) Fetch(ctx context.Context) (cve.FeedResult, error) {
@@ -200,6 +202,9 @@ func (f *fakeBriefings) Fetch(ctx context.Context) (cve.FeedResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
+	if f.panics {
+		panic("feed adapter bug: invented-slug")
+	}
 	if f.err != nil {
 		return cve.FeedResult{}, f.err
 	}

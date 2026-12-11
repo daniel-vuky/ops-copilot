@@ -69,6 +69,7 @@ type recRepo struct {
 	*cvesqlite.Store
 	rec        *recorder
 	replaceErr error
+	scanRowErr error
 }
 
 func inW(ctx context.Context, name string) string {
@@ -80,6 +81,9 @@ func inW(ctx context.Context, name string) string {
 
 func (r *recRepo) ScanRow(ctx context.Context, jobID int64) (cve.ScanRow, bool, error) {
 	r.rec.add(inW(ctx, "ScanRow"))
+	if r.scanRowErr != nil {
+		return cve.ScanRow{}, false, r.scanRowErr
+	}
 	return r.Store.ScanRow(ctx, jobID)
 }
 
@@ -778,12 +782,15 @@ func TestScanBounds(t *testing.T) {
 			e.returns(stacks.Npm, "left-pad", "1.0.0", ids(cve.MaxAdvisories+1)...)
 		}, cve.ErrTooManyAdvisories},
 		{"pairs", func(e *env) {
-			shared := ids(9804) // 51 x 9,804 = 500,004 pairs, 9,804 advisories
-			for i := range 51 {
+			// 50 x 10,000 + 1 = 500,001 pairs, 10,000 advisories.
+			shared := ids(cve.MaxAdvisories)
+			for i := range 50 {
 				name := fmt.Sprintf("pkg-%d", i)
 				e.pkg(1, stacks.Npm, name, "1.0.0")
 				e.returns(stacks.Npm, name, "1.0.0", shared...)
 			}
+			e.pkg(1, stacks.Npm, "pkg-last", "1.0.0")
+			e.returns(stacks.Npm, "pkg-last", "1.0.0", shared[0])
 		}, cve.ErrTooManyAdvisories},
 		{"fixed events", func(e *env) {
 			e.pkg(1, stacks.Npm, "left-pad", "1.0.0")
@@ -1401,5 +1408,131 @@ func TestScanNotificationThroughNotify(t *testing.T) {
 	}
 	if !strings.Contains(card, fmt.Sprintf("https://ops.example.test/cve/projects/%d", p)) {
 		t.Errorf("chat card lacks the project link:\n%s", card)
+	}
+}
+
+// TestScanAdapterPanics checks that a panic in a port never escapes the
+// handler: a feed panic is a failed fetch (network/other) and the scan goes
+// on (ADR 0018 decision 4); a Query panic fails the attempt, retryably,
+// with a fixed phrase and outcome osv. Neither panic value is logged.
+func TestScanAdapterPanics(t *testing.T) {
+	t.Run("feed", func(t *testing.T) {
+		e := newEnv(t, envOpts{zeroWire: true})
+		basicStack(e)
+		e.feed.panics = true
+		e.mustRun(1)
+		if row, ok := e.scanRow(1); !ok || row.Outcome != cve.OutcomeOK {
+			t.Errorf("scan after a feed panic = %+v, %v", row, ok)
+		}
+		z := e.lastLine(zwLine)
+		if z.attrs["outcome"] != "network" || z.attrs["class"] != "other" || !reflect.DeepEqual(keys(z), zwNetworkKeys) {
+			t.Errorf("Zero Wire line = %v", z.attrs)
+		}
+		if e.rec.has("ReplaceBriefings(w)") {
+			t.Errorf("briefings stored after a feed panic")
+		}
+		if strings.Contains(e.logs.text(), "adapter bug") {
+			t.Errorf("panic value logged:\n%s", e.logs.text())
+		}
+	})
+	t.Run("query", func(t *testing.T) {
+		e := newEnv(t, envOpts{})
+		basicStack(e)
+		e.adv.queryFn = func(context.Context, []cve.Query) ([][]string, error) {
+			panic("osv adapter bug: left-pad")
+		}
+		err := e.run(1)
+		if err == nil || isPermanent(err) || strings.Contains(err.Error(), "adapter bug") {
+			t.Fatalf("scan = %v, want a retryable fixed-phrase error", err)
+		}
+		if e.rec.has("write") || e.count("cve_scans") != 0 {
+			t.Errorf("a Query panic wrote")
+		}
+		if l := e.lastLine(scanLine); l.attrs["outcome"] != "osv" {
+			t.Errorf("outcome = %q, want osv", l.attrs["outcome"])
+		}
+	})
+}
+
+// TestScanCancelledDuringGets checks ADR 0006 §4 and §8: a job context
+// that ends while Gets are in flight fails the attempt, retryably, with
+// context.Canceled, writes nothing, and leaves no Get running, even when
+// the port ignores the cancellation and answers a success.
+func TestScanCancelledDuringGets(t *testing.T) {
+	e := newEnv(t, envOpts{})
+	p := e.addProject("shop")
+	e.pkg(p, stacks.Npm, "left-pad", "1.0.0")
+	var ids []string
+	for i := range 12 {
+		ids = append(ids, fmt.Sprintf("GHSA-%04d", i))
+	}
+	e.returns(stacks.Npm, "left-pad", "1.0.0", ids...)
+	first := make(chan struct{})
+	var once sync.Once
+	var entered, exited atomic.Int32
+	e.adv.getFn = func(ctx context.Context, id string, pkgs []cve.PackageKey) (cve.Advisory, bool, error) {
+		entered.Add(1)
+		defer exited.Add(1)
+		once.Do(func() { close(first) })
+		<-ctx.Done()
+		return cve.Advisory{ID: id, Packages: map[cve.PackageKey]cve.PackageDetail{pkgs[0]: {}}}, true, nil
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- e.svc.ScanKind().Handler(ctx, jobs.Job{ID: 1, Kind: cve.KindScan, Attempt: 1, MaxAttempts: 3})
+	}()
+	<-first
+	cancel()
+	err := <-done
+	if !errors.Is(err, context.Canceled) || isPermanent(err) {
+		t.Errorf("scan = %v, want a retryable context.Canceled", err)
+	}
+	if e.rec.has("write") {
+		t.Errorf("a Write was opened")
+	}
+	if _, ok := e.scanRow(1); ok {
+		t.Errorf("scan row written")
+	}
+	if l := e.lastLine(scanLine); l.attrs["outcome"] != "osv" {
+		t.Errorf("outcome = %q, want osv", l.attrs["outcome"])
+	}
+	if entered.Load() != exited.Load() {
+		t.Errorf("Gets still running: %d entered, %d exited", entered.Load(), exited.Load())
+	}
+}
+
+// TestScanStoreReadFailures checks ADR 0020 decision 17: a failed read of
+// the scan row or of the stacks fails the attempt, retryably, with
+// outcome store, before any OSV call or Write; a good fetch is then logged
+// not_stored (ADR 0018 decision 12).
+func TestScanStoreReadFailures(t *testing.T) {
+	for name, setup := range map[string]func(e *env){
+		"scan row": func(e *env) { e.repo.scanRowErr = errors.New("sqlite: read failed") },
+		"stacks":   func(e *env) { e.stk.err = errors.New("stacks: read failed") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, envOpts{zeroWire: true})
+			basicStack(e)
+			e.feed.res = zwFeed()
+			setup(e)
+			err := e.run(1)
+			if err == nil || isPermanent(err) {
+				t.Fatalf("scan = %v, want a retryable error", err)
+			}
+			if e.adv.queryCount() != 0 || e.adv.getCount() != 0 {
+				t.Errorf("Advisories called")
+			}
+			if e.rec.has("write") {
+				t.Errorf("a Write was opened")
+			}
+			if l := e.lastLine(scanLine); l.attrs["outcome"] != "store" {
+				t.Errorf("outcome = %q, want store", l.attrs["outcome"])
+			}
+			if z := e.lastLine(zwLine); z.attrs["outcome"] != "not_stored" {
+				t.Errorf("Zero Wire line = %v, want not_stored", z.attrs)
+			}
+		})
 	}
 }

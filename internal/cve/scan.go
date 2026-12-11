@@ -17,8 +17,8 @@ import (
 // 5). The OSV adapter limits itself to the same number.
 const getWorkers = 4
 
-// errAdvisoryPanic replaces a panic in the Advisories port: a fixed
-// phrase, since the panic value may hold OSV data.
+// errAdvisoryPanic replaces a panic in the Advisories port (Query or
+// Get): a fixed phrase, since the panic value may hold OSV data.
 var errAdvisoryPanic = errors.New("cve: advisory read panicked")
 
 // errQueryAnswer reports an Advisories.Query answer with a result count
@@ -127,7 +127,7 @@ func (a *attempt) run(ctx context.Context) error {
 func (a *attempt) fetch(ctx context.Context) {
 	s := a.s
 	start := s.clock.Now()
-	res, err := s.briefings.Fetch(ctx)
+	res, err := s.fetchFeed(ctx)
 	a.fetchedAt = s.clock.Now()
 	a.fetchDur = a.fetchedAt.Sub(start)
 	if err == nil {
@@ -257,7 +257,7 @@ func (s *Service) queryOSV(ctx context.Context, in *scanInputs) ([][]string, map
 	if len(in.queries) == 0 {
 		return nil, map[string]Advisory{}, nil
 	}
-	results, err := s.advisories.Query(ctx, in.queries)
+	results, err := s.queryAdvisories(ctx, in.queries)
 	if err != nil {
 		return nil, nil, fmt.Errorf("cve: query advisories: %w", err)
 	}
@@ -368,6 +368,32 @@ send:
 		return nil, fmt.Errorf("cve: read advisories: %w", err)
 	}
 	return out, nil
+}
+
+// errFeedPanic replaces a panic in the Briefings port. It is not a
+// *FeedError, so the fetch is logged as network/other and the scan goes on
+// (ADR 0018 decision 4).
+var errFeedPanic = errors.New("cve: feed fetch panicked")
+
+// fetchFeed calls Briefings.Fetch, turning a panic into errFeedPanic.
+func (s *Service) fetchFeed(ctx context.Context) (res FeedResult, err error) {
+	defer func() {
+		if recover() != nil {
+			res, err = FeedResult{}, errFeedPanic
+		}
+	}()
+	return s.briefings.Fetch(ctx)
+}
+
+// queryAdvisories calls Advisories.Query, turning a panic into
+// errAdvisoryPanic (retryable, outcome osv).
+func (s *Service) queryAdvisories(ctx context.Context, qs []Query) (results [][]string, err error) {
+	defer func() {
+		if recover() != nil {
+			results, err = nil, errAdvisoryPanic
+		}
+	}()
+	return s.advisories.Query(ctx, qs)
 }
 
 // getAdvisory calls Advisories.Get, turning a panic into errAdvisoryPanic.
