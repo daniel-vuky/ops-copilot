@@ -90,7 +90,7 @@ func TestSanitizeRemovesLinks(t *testing.T) {
 		// U+0E17 THAI CHARACTER THO THAHAN, then the combining marks U+0E35 and U+0E48.
 		{"label ending in a combining mark", "\u0e17\u0e35\u0e48.com", removed},
 		{"file name", "main.go", removed},
-		{"punycode", "xn--80ak6aa92e.com", removed},
+		{"punycode", "xn--80ak6aa92e.example", removed},
 		{"upper case data scheme", "Data:x", removed},
 		{"scheme inside a word", "metadata:x", removed},
 		{"file scheme inside a word", "profile:", removed + ":"},
@@ -103,7 +103,7 @@ func TestSanitizeRemovesLinks(t *testing.T) {
 		// U+043E CYRILLIC SMALL LETTER O.
 		{"cyrillic homograph url", "https://\u043eps.example.com/x", removed},
 		{"cyrillic homograph host", "\u043eps.example.com", removed},
-		{"punycode last label", "a.xn--p1ai", removed},
+		{"punycode last label", "a.xn--zckzah", removed},
 		{"in a sentence", "Open evil.example, or main.go.", "Open " + removed + ", or " + removed + "."},
 		{"quoted", `"https://evil.example"`, `"` + removed + `"`},
 	}

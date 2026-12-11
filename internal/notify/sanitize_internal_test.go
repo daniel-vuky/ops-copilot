@@ -72,6 +72,51 @@ func TestReplaceLinksLinearOnAdversarialInput(t *testing.T) {
 	}
 }
 
+// TestIsLinkReadsEveryDot calls isLink on the raw dots of ADR 0017 §14
+// that NFKC folds before the token stage, so each branch of isDot is read.
+func TestIsLinkReadsEveryDot(t *testing.T) {
+	t.Parallel()
+	for _, tok := range []string{
+		"evil\u2024example", "evil\ufe52example", "evil\uff0eexample", "evil\uff61example",
+		"evil\u3002example", "www\uff0ex", "10\uff0e0\uff0e0\uff0e1",
+	} {
+		if !isLink(tok) {
+			t.Errorf("isLink(%q) = false, want true", tok)
+		}
+		if got := replaceLinks(tok, testOrigin); got != LinkRemoved {
+			t.Errorf("replaceLinks(%q) = %q, want %q", tok, got, LinkRemoved)
+		}
+	}
+}
+
+// oracleSchemes are the schemes of ADR 0017 §14, kept apart from
+// linkSchemes so the fuzz oracle does not share the detector's list.
+var oracleSchemes = []string{
+	"http:", "https:", "mailto:", "tel:", "sms:", "callto:", "sip:", "sips:",
+	"skype:", "facetime:", "ftp:", "file:", "data:", "blob:", "javascript:",
+	"vbscript:", "xmpp:", "geo:", "magnet:", "news:", "webcal:", "intent:",
+}
+
+// oracleLower folds A-Z to a-z only.
+func oracleLower(s string) string {
+	return strings.Map(func(r rune) rune {
+		if 'A' <= r && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return r
+	}, s)
+}
+
+// oracleKept reports whether core is testOrigin, testOrigin plus "/", or
+// testOrigin plus a valid link path, with A-Z folded in the origin part.
+func oracleKept(core string) bool {
+	if len(core) < len(testOrigin) || oracleLower(core[:len(testOrigin)]) != testOrigin {
+		return false
+	}
+	rest := core[len(testOrigin):]
+	return rest == "" || rest == "/" || ValidLinkPath(rest)
+}
+
 func FuzzSanitize(f *testing.F) {
 	seeds := []string{
 		"",
@@ -116,6 +161,24 @@ func FuzzSanitize(f *testing.F) {
 			_, core, _ := splitPunct(tok)
 			if isLink(tok) && !keepLink(core, testOrigin) {
 				t.Fatalf("Sanitize(%q) = %q, keeps link token %q", s, out, tok)
+			}
+		}
+		// An oracle that shares no code with the detector: a token whose
+		// core is not a kept on-origin link holds no "://", no `\\` and no
+		// scheme.
+		for _, tok := range strings.FieldsFunc(out, unicode.IsSpace) {
+			core := strings.TrimRight(strings.TrimLeft(tok, `(<[{"'`), `.,;:!?)>]}"'`)
+			if oracleKept(core) {
+				continue
+			}
+			lower := oracleLower(tok)
+			if strings.Contains(lower, "://") || strings.Contains(lower, `\\`) {
+				t.Fatalf("Sanitize(%q) = %q, keeps token %q with :// or a double backslash", s, out, tok)
+			}
+			for _, scheme := range oracleSchemes {
+				if strings.Contains(lower, scheme) {
+					t.Fatalf("Sanitize(%q) = %q, keeps token %q with scheme %q", s, out, tok, scheme)
+				}
 			}
 		}
 		if again := replaceLinks(out, testOrigin); again != out {
