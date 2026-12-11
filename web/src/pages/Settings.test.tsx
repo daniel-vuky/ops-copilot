@@ -180,7 +180,7 @@ function csrfOf(init: RequestInit): string | null {
 
 /**
  * serve stubs fetch: routes keyed "METHOD /path" answer; GET /api/webhooks,
- * GET /api/projects/1, GET /api/connections, GET /api/keys and
+ * GET /api/projects/1, GET /api/connections, GET /api/keys,
  * GET /api/notifications/channels and GET /api/settings/server have
  * defaults; unknown requests answer 404.
  */
@@ -971,6 +971,20 @@ describe("Settings for a member", () => {
     expect(await within(server).findByText("18")).toBeInTheDocument();
     expect(within(server).getByText("ada.lovelace@example.com")).toBeInTheDocument();
     expect(within(server).queryByRole("button")).toBeNull();
+  });
+});
+
+describe("Settings while the server configuration has not answered", () => {
+  it("shows the other panels without waiting for it", async () => {
+    serve({ "GET /api/settings/server": () => never() });
+    renderSettings(member);
+
+    const server = screen.getByRole("region", { name: "Server configuration" });
+    expect(within(server).getByText("Loading the server configuration…")).toBeInTheDocument();
+    expect(await connectionRow("Claude Code")).toBeInTheDocument();
+    const notifications = screen.getByRole("region", { name: "Notifications" });
+    expect(await within(notifications).findByText("Email (SMTP)")).toBeInTheDocument();
+    expect(within(server).getByText("Loading the server configuration…")).toBeInTheDocument();
   });
 });
 
