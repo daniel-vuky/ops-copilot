@@ -138,6 +138,7 @@ describe("routes", () => {
       "/api/keys",
       "/api/notifications/channels",
       "/api/projects/1",
+      "/api/settings/server",
       "/api/webhooks",
     ]);
   });
