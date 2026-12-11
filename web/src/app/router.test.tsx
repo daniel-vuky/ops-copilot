@@ -136,6 +136,7 @@ describe("routes", () => {
     expect(calls.map((c) => c.url).sort()).toEqual([
       "/api/connections",
       "/api/keys",
+      "/api/notifications/channels",
       "/api/projects/1",
       "/api/webhooks",
     ]);

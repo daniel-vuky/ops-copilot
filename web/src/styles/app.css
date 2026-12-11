@@ -192,3 +192,9 @@ body { margin: 0; }
 .oc-st-copied p { margin: 0; }
 /* Focused by script when a click inside it lands on no control; it is not one. */
 .oc-st-dialog:focus { outline: none; }
+/* Notifications: the design's inline column with a 14px gap, for the
+   channel rows and the recipients form alike. */
+.oc-st-notify, .oc-st-channels { display: flex; flex-direction: column; gap: 14px; }
+.oc-st-channels { list-style: none; margin: 0; padding: 0; }
+.oc-st-channel-text { min-width: 0; }
+.oc-st-channel .oc-st-status p, .oc-st-msg { margin: 6px 0 0; overflow-wrap: anywhere; }

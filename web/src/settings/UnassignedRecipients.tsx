@@ -94,7 +94,7 @@ function RecipientsForm({ project, titleId }: RecipientsFormProps) {
     .join(" ");
 
   return (
-    <form className="card-b oc-st-form" aria-labelledby={titleId} onSubmit={onSubmit} noValidate>
+    <form className="oc-st-form" aria-labelledby={titleId} onSubmit={onSubmit} noValidate>
       <div className="small oc-st-status" role="status">
         {status !== null && <p>{status}</p>}
       </div>
@@ -138,24 +138,28 @@ function RecipientsForm({ project, titleId }: RecipientsFormProps) {
   );
 }
 
+/** UnassignedRecipientsProps name the heading of the panel the field sits in. */
+type UnassignedRecipientsProps = { titleId: string };
+
 /**
  * UnassignedRecipients is the admin-only "Recipients for the Unassigned
- * project" field with Save (UC-12, ADR 0012 §15). It reads and writes project
- * 1 through the projects API (ADR 0012 §4); the server checks that every
- * recipient may receive mail.
+ * project" field with Save (UC-12, ADR 0012 §15). It sits inside the
+ * Notifications panel (ADR 0017 decision 19), whose heading titleId names,
+ * and has no card of its own. It reads and writes project 1 through the
+ * projects API (ADR 0012 §4); the server checks that every recipient may
+ * receive mail.
  */
-export function UnassignedRecipients() {
-  const titleId = useId();
+export function UnassignedRecipients({ titleId }: UnassignedRecipientsProps) {
   const project = useProject(unassignedId, true);
 
-  let content;
   if (project.isSuccess && project.isFetchedAfterMount) {
     // The form starts from the project once and then saves the whole list,
     // so it waits for an answer fetched now: a cached one could miss a
     // recipient another admin added, and a save would drop it.
-    content = <RecipientsForm key={project.data.id} project={project.data} titleId={titleId} />;
-  } else if (project.error !== null) {
-    content = (
+    return <RecipientsForm key={project.data.id} project={project.data} titleId={titleId} />;
+  }
+  if (project.error !== null) {
+    return (
       <div className="state" role="alert">
         <p className="state-title">Could not load the recipients</p>
         <p className="state-body">{errorText(project.error)}</p>
@@ -164,24 +168,11 @@ export function UnassignedRecipients() {
         </button>
       </div>
     );
-  } else {
-    content = (
-      <div className="card-b oc-st-skel" aria-busy="true">
-        <span className="sr">Loading the recipients…</span>
-        <span className="skel oc-skel-line" />
-      </div>
-    );
   }
-
   return (
-    <section className="glass" aria-labelledby={titleId}>
-      <div className="card-h">
-        <h2 className="card-t" id={titleId}>
-          Notifications
-        </h2>
-        <span className="tag">Admin</span>
-      </div>
-      {content}
-    </section>
+    <div className="oc-st-skel" aria-busy="true">
+      <span className="sr">Loading the recipients…</span>
+      <span className="skel oc-skel-line" />
+    </div>
   );
 }
