@@ -352,13 +352,14 @@ type httpDeps struct {
 // single guard (ADR 0007 §6), itself behind the body policy of ADR 0009:
 // documents, projects, declared stacks, the webhooks admin API, the
 // notifications API, API keys and MCP connections, each when its service
-// is set, and the read-only server configuration view built from
-// d.Config (ADR 0019), always. The policy's drain limit is the largest /api body bound (ADR 0009
-// §3, ADR 0016 decision 7): the larger of d.Knowledge's MaxBodyBytes
-// (knowledge.BodySlack without a library) and d.Stacks' MaxBodyBytes, the
-// upload bounds, which are above the 64 KiB of the project, webhook and
-// notification test routes, the 4 KiB of a hand entry and of a key create,
-// so a later /api route with a larger bound must raise it here.
+// is set, and the read-only server configuration view built from d.Config
+// (ADR 0019), always. The policy's drain limit is the largest /api body
+// bound (ADR 0009 §3, ADR 0016 decision 7): the larger of d.Knowledge's
+// MaxBodyBytes (knowledge.BodySlack without a library) and d.Stacks'
+// MaxBodyBytes, the upload bounds, which are above the 64 KiB of the
+// project, webhook and notification test routes, the 4 KiB of a hand entry
+// and of a key create, so a later /api route with a larger bound must raise
+// it here.
 // Sessions live in d.DB; the login cookie is sealed with a key made here,
 // so one handler is built per process (ADR 0007 §3). It fails only when
 // that key cannot be made.

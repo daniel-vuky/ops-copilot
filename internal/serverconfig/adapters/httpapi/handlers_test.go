@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -43,8 +44,9 @@ var rowFields = map[string]string{
 	"AdminEmails":    "admins",
 }
 
-// rowMembers are the JSON members of the answer, exactly.
-var rowMembers = []string{"admins", "allowed_domains", "allowed_people"}
+// rowMembers are the JSON members of the answer, exactly: those of
+// rowFields, sorted.
+var rowMembers = slices.Sorted(maps.Values(rowFields))
 
 var (
 	secretType   = reflect.TypeFor[config.Secret]()
@@ -75,7 +77,11 @@ func sentinelConfig(t *testing.T) (config.Config, map[string][]string) {
 		case f.Type == locationType:
 			fv.Set(reflect.ValueOf(time.FixedZone(s, 0)))
 			sentinels[f.Name] = []string{s}
-		case f.Type == levelType, f.Type.Kind() == reflect.Int, f.Type.Kind() == reflect.Int64:
+		case f.Type == levelType:
+			// A level prints as a number or as its name ("ERROR+<n-8>").
+			fv.SetInt(n)
+			sentinels[f.Name] = []string{strconv.FormatInt(n, 10), slog.Level(n).String()}
+		case f.Type.Kind() == reflect.Int, f.Type.Kind() == reflect.Int64:
 			fv.SetInt(n)
 			sentinels[f.Name] = []string{strconv.FormatInt(n, 10)}
 		case f.Type.Kind() == reflect.String:

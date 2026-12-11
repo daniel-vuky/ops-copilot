@@ -4,52 +4,76 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"os"
+	"io/fs"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
 
-// viewDirs are the packages of the view: the domain and its adapter.
-var viewDirs = []string{".", filepath.Join("adapters", "httpapi")}
+// configPath is the import path of the process configuration.
+const configPath = "github.com/daniel-vuky/ops-copilot/internal/platform/config"
 
 // TestViewNeverRevealsASecret is the source rule of ADR 0019 decision 3:
-// the view's non-test files never call Reveal and never name
-// config.Secret, so a credential cannot reach the answer in any form.
+// no non-test file of the view, in this package or any package below it,
+// calls Reveal or names config.Secret, so a credential cannot reach the
+// answer in any form.
 func TestViewNeverRevealsASecret(t *testing.T) {
 	files := 0
-	for _, dir := range viewDirs {
-		entries, err := os.ReadDir(dir)
+	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			t.Fatalf("read %s: %v", dir, err)
+			return err
 		}
-		for _, e := range entries {
-			name := e.Name()
-			if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-				continue
-			}
-			path := filepath.Join(dir, name)
-			f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
-			if err != nil {
-				t.Fatalf("parse %s: %v", path, err)
-			}
-			files++
-			ast.Inspect(f, func(n ast.Node) bool {
-				sel, ok := n.(*ast.SelectorExpr)
-				if !ok {
-					return true
-				}
-				if sel.Sel.Name == "Reveal" {
-					t.Errorf("%s calls or names Reveal", path)
-				}
-				if x, ok := sel.X.(*ast.Ident); ok && x.Name == "config" && sel.Sel.Name == "Secret" {
-					t.Errorf("%s names config.Secret", path)
-				}
-				return true
-			})
+		name := d.Name()
+		if d.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return nil
 		}
+		f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
+		if err != nil {
+			return err
+		}
+		files++
+		checkFile(t, path, f)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk: %v", err)
 	}
 	if files < 4 {
 		t.Fatalf("checked %d files, want the domain and adapter files", files)
 	}
+}
+
+// checkFile fails on a Reveal selector, on a dot import of the
+// configuration, and on the configuration's Secret under whatever name f
+// imports it.
+func checkFile(t *testing.T, path string, f *ast.File) {
+	t.Helper()
+	local := ""
+	for _, spec := range f.Imports {
+		p, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || p != configPath {
+			continue
+		}
+		local = "config"
+		if spec.Name != nil {
+			local = spec.Name.Name
+		}
+		if local == "." {
+			t.Errorf("%s dot-imports the configuration", path)
+		}
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if sel.Sel.Name == "Reveal" {
+			t.Errorf("%s calls or names Reveal", path)
+		}
+		if x, ok := sel.X.(*ast.Ident); ok && local != "" && x.Name == local && sel.Sel.Name == "Secret" {
+			t.Errorf("%s names config.Secret", path)
+		}
+		return true
+	})
 }
