@@ -19,11 +19,15 @@ type scoreCase struct {
 // bandCases hold, for each of v3.0, v3.1 and v4.0, one real vector per
 // band (ADR 0020 decisions 7 and 23). The vectors and scores are copied
 // from go-cvss v0.6.4's own FIRST-derived test tables
-// ({30,31,40}/*_test.go), except the two low v3 vectors: those tables hold
-// no low v3 vector, so they are FIRST's SSLv3 POODLE example
-// (CVE-2014-3566, 3.1 under both v3.0 and v3.1; hand-checked against the
-// v3.1 specification's formulas: impact 1.4124 plus exploitability
-// 1.6201, rounded up).
+// ({30,31,40}/*_test.go), with these exceptions:
+//   - the v3.1 9.8 vector is the task's literal; go-cvss's 30/ table has
+//     the same metrics under CVSS:3.0/ as CVE-2020-2931;
+//   - the two low v3 vectors are FIRST's SSLv3 POODLE example
+//     (CVE-2014-3566, 3.1 under both v3.0 and v3.1), as those tables hold
+//     no low v3 vector;
+//   - the three "cut" vectors score exactly 9.0, 7.0 and 4.0, so their
+//     band depends on float equality with go-cvss's rounding (scores
+//     verified by probe in review).
 var bandCases = []scoreCase{
 	{"v3.0 critical CVE-2020-2931", "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 9.8, cve.Critical},
 	{"v3.0 high all-defined", "CVSS:3.0/AV:A/AC:H/PR:L/UI:N/S:C/C:H/I:L/A:L/E:F/RL:U/RC:R/CR:H/IR:M/AR:L/MAV:N/MAC:L/MPR:N/MUI:N/MS:C/MC:H/MI:H/MA:H", 7.1, cve.High},
@@ -35,6 +39,9 @@ var bandCases = []scoreCase{
 	{"v3.1 high CVE-2020-14144", "CVSS:3.1/AV:N/AC:L/PR:H/UI:N/S:U/C:H/I:H/A:H", 7.2, cve.High},
 	{"v3.1 medium CVE-2021-28378", "CVSS:3.1/AV:N/AC:L/PR:L/UI:R/S:C/C:L/I:L/A:N", 5.4, cve.Medium},
 	{"v3.1 low CVE-2014-3566", "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N", 3.1, cve.Low},
+	{"v3.1 critical cut 9.0", "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:C/C:H/I:H/A:H", 9.0, cve.Critical},
+	{"v3.1 high cut 7.0", "CVSS:3.1/AV:L/AC:H/PR:L/UI:N/S:U/C:H/I:H/A:H", 7.0, cve.High},
+	{"v3.1 medium cut 4.0", "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N", 4.0, cve.Medium},
 
 	{"v4.0 critical full-impact", "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H", 10.0, cve.Critical},
 	{"v4.0 critical full-system", "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N", 9.3, cve.Critical},
@@ -78,6 +85,14 @@ var v4WithExtras = []struct {
 		"CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:N/VI:N/VA:N/SC:N/SI:N/SA:N",
 		0.0,
 	},
+	{
+		// Only the 11 base metrics are read: a malformed tail is ignored,
+		// not refused (ADR 0020 decision 7).
+		"malformed tail",
+		"CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H/E:Z",
+		"CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H",
+		10.0,
+	},
 }
 
 // v4Pad returns a v4 vector of exactly n bytes: the full-impact base
@@ -93,7 +108,7 @@ var refused = []struct {
 	vector string
 }{
 	{"empty", ""},
-	{"257 bytes", v4Pad(MaxVectorBytes + 1)},
+	{"257 bytes", v4Pad(maxVectorBytes + 1)},
 	{"CVSS 2.0 prefix", "CVSS:2.0/AV:N/AC:L/Au:N/C:P/I:P/A:P"},
 	{"CVSS v2 without prefix", "AV:N/AC:L/Au:N/C:P/I:P/A:P"},
 	{"prefix without slash", "CVSS:3.1"},
@@ -179,14 +194,14 @@ func TestScoreV4BaseOnly(t *testing.T) {
 func TestScoreLength(t *testing.T) {
 	t.Parallel()
 
-	at := v4Pad(MaxVectorBytes)
+	at := v4Pad(maxVectorBytes)
 	if len(at) != 256 {
 		t.Fatalf("len = %d, want 256", len(at))
 	}
 	if got, ok := (Scorer{}).Score(at); !ok || got != 10.0 {
 		t.Errorf("Score(256 bytes) = %v, %v; want 10, true", got, ok)
 	}
-	if got, ok := (Scorer{}).Score(v4Pad(MaxVectorBytes + 1)); ok {
+	if got, ok := (Scorer{}).Score(v4Pad(maxVectorBytes + 1)); ok {
 		t.Errorf("Score(257 bytes) = %v, true; want false", got)
 	}
 }
@@ -221,6 +236,20 @@ func TestScoreThroughPort(t *testing.T) {
 	}
 }
 
+// TestGuardRecovers checks that a panic inside go-cvss gives false (ADR
+// 0020 decision 7).
+func TestGuardRecovers(t *testing.T) {
+	t.Parallel()
+
+	got, ok := guard(func() (float64, bool) { panic("x") })
+	if ok || got != 0 {
+		t.Errorf("guard(panic) = %v, %v; want 0, false", got, ok)
+	}
+	if got, ok := guard(func() (float64, bool) { return 5.4, true }); !ok || got != 5.4 {
+		t.Errorf("guard(5.4) = %v, %v; want 5.4, true", got, ok)
+	}
+}
+
 // FuzzScore checks that Score never panics and that whatever it accepts
 // is a bounded vector with a known prefix and a score in [0, 10].
 func FuzzScore(f *testing.F) {
@@ -241,7 +270,7 @@ func FuzzScore(f *testing.F) {
 			}
 			return
 		}
-		if len(v) > MaxVectorBytes {
+		if len(v) > maxVectorBytes {
 			t.Fatalf("Score accepted %d bytes", len(v))
 		}
 		if !strings.HasPrefix(v, "CVSS:3.0/") && !strings.HasPrefix(v, "CVSS:3.1/") && !strings.HasPrefix(v, "CVSS:4.0/") {

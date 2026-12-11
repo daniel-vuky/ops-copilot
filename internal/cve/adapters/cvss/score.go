@@ -11,8 +11,8 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/cve"
 )
 
-// MaxVectorBytes is the longest vector Score reads (ADR 0020 decision 7).
-const MaxVectorBytes = 256
+// maxVectorBytes is the longest vector Score reads (ADR 0020 decision 7).
+const maxVectorBytes = 256
 
 // The vector prefixes Score accepts (ADR 0020 decision 7).
 const (
@@ -32,20 +32,30 @@ type Scorer struct{}
 var _ cve.Scorer = Scorer{}
 
 // Score returns the CVSS base score of vector, or false when the vector is
-// longer than MaxVectorBytes, does not start with CVSS:3.0/, CVSS:3.1/ or
-// CVSS:4.0/, does not parse, or makes go-cvss panic. A v3 vector is parsed
-// whole and scored by BaseScore; a v4 vector keeps only its leading 11
-// base metrics, which must come first and in the specification's order,
-// so its threat, environmental and supplemental metrics never change the
-// score and are not read.
-func (Scorer) Score(vector string) (score float64, ok bool) {
+// longer than maxVectorBytes, does not start with CVSS:3.0/, CVSS:3.1/ or
+// CVSS:4.0/, does not parse, scores outside [0, 10], or makes go-cvss
+// panic. A v3 vector is parsed whole and scored by BaseScore; a v4 vector
+// keeps only its leading 11 base metrics, which must come first and in the
+// specification's order, so its threat, environmental and supplemental
+// metrics never change the score and are not read.
+func (Scorer) Score(vector string) (float64, bool) {
+	return guard(func() (float64, bool) { return score(vector) })
+}
+
+// guard runs f and turns a panic inside it into (0, false).
+func guard(f func() (float64, bool)) (got float64, ok bool) {
 	defer func() {
 		if recover() != nil {
-			score, ok = 0, false
+			got, ok = 0, false
 		}
 	}()
+	return f()
+}
 
-	if len(vector) > MaxVectorBytes {
+// score is Score without the panic guard.
+func score(vector string) (float64, bool) {
+	var s float64
+	if len(vector) > maxVectorBytes {
 		return 0, false
 	}
 	switch {
@@ -54,26 +64,26 @@ func (Scorer) Score(vector string) (score float64, ok bool) {
 		if err != nil {
 			return 0, false
 		}
-		score = v.BaseScore()
+		s = v.BaseScore()
 	case strings.HasPrefix(vector, prefixV31):
 		v, err := gocvss31.ParseVector(vector)
 		if err != nil {
 			return 0, false
 		}
-		score = v.BaseScore()
+		s = v.BaseScore()
 	case strings.HasPrefix(vector, prefixV40):
 		v, err := gocvss40.ParseVector(v4Base(vector))
 		if err != nil {
 			return 0, false
 		}
-		score = v.Score()
+		s = v.Score()
 	default:
 		return 0, false
 	}
-	if math.IsNaN(score) || score < 0 || score > 10 {
+	if math.IsNaN(s) || s < 0 || s > 10 {
 		return 0, false
 	}
-	return score, true
+	return s, true
 }
 
 // v4Base returns the CVSS:4.0/ prefix and the first 11 metrics of vector,
