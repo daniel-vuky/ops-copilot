@@ -10,7 +10,12 @@
 // config.Secret field.
 package serverconfig
 
-import "github.com/daniel-vuky/ops-copilot/internal/platform/config"
+import (
+	"context"
+	"time"
+
+	"github.com/daniel-vuky/ops-copilot/internal/platform/config"
+)
 
 // View is the server configuration shown in Settings, one field per row,
 // in the order of design/ui/Settings.dc.html (ADR 0019 decision 1). A
@@ -24,6 +29,20 @@ type View struct {
 	AllowedDomains []string
 	// Admins is ADMIN_EMAILS, normalised and sorted; never nil.
 	Admins []string
+	// ZeroWireEnabled is ZERO_WIRE_ENABLED, the first part of the Zero
+	// Wire row, last in the panel (ADR 0020 decision 21). The row's last
+	// fetch changes at run time and is read through ZeroWireStatus.
+	ZeroWireEnabled bool
+}
+
+// ZeroWireStatus is the run-time part of the Zero Wire row (ADR 0019
+// decision 1, ADR 0020 decision 21), implemented by internal/cve and
+// wired in cmd/ops-copilot. It is called only when Zero Wire is on.
+type ZeroWireStatus interface {
+	// LastFetched returns the last successful fetch of the feed
+	// (MAX(fetched_at) of the stored briefings), or false when there is
+	// none.
+	LastFetched(ctx context.Context) (time.Time, bool, error)
 }
 
 // FromConfig returns the View of cfg. Its slices are copies, empty rather
@@ -33,6 +52,8 @@ func FromConfig(cfg config.Config) View {
 		AllowedPeople:  len(cfg.AllowedEmails),
 		AllowedDomains: copyList(cfg.AllowedDomains),
 		Admins:         copyList(cfg.AdminEmails),
+		// A bool carries no credential (ADR 0020 decision 22).
+		ZeroWireEnabled: cfg.ZeroWireEnabled,
 	}
 }
 
