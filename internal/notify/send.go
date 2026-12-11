@@ -81,7 +81,10 @@ func parsePayload(b []byte) (int64, bool) {
 // fail the address syntax or ReceivesMail, and makes the send skipped when
 // none is left; prepares and builds the message, failing permanently with
 // a fixed phrase when that fails; then calls Send and records the outcome
-// in one Write.
+// in one Write. A permanent failure before Send (channel not configured,
+// sanitiser, builder) still records, best effort, the attempts and that
+// attempt's skipped recipients, leaving the state and last_error to the
+// hook.
 //
 // State Writes run under context.WithoutCancel of ctx with a 5 s limit. A
 // failed sent or skipped Write returns a retryable error, so the handler
@@ -103,56 +106,62 @@ func (s *Service) handleSend(ctx context.Context, job jobs.Job) error {
 		return jobs.Permanent(errors.New(textSendMissing))
 	}
 	send := loaded.Send
-	logAttempt := func(outcome string, attrs ...any) {
-		s.logAttempt(send.ID, send.Channel, job.Attempt, outcome, attrs...)
-	}
 	if send.State.Final() {
-		logAttempt(outcomeAlreadyFinal)
+		s.logAttempt(send.ID, send.Channel, job.Attempt, outcomeAlreadyFinal)
 		return nil
 	}
-	notifier := s.notifiers[send.Channel]
-	if notifier == nil {
-		logAttempt(outcomeNotConfigured)
-		return jobs.Permanent(errors.New(textNotConfigured))
-	}
 
+	// The recipient check is pure, so it runs before the channel check:
+	// an attempt that fails before Send still records its skips.
 	var to []string
 	skipped := []Skipped{}
 	if send.Channel == Email {
 		to, skipped = s.checkRecipients(send.Recipients)
-		if len(to) == 0 {
-			err := s.update(ctx, SendUpdate{ID: send.ID, State: StateSkipped, Attempts: job.Attempt, Skipped: skipped})
-			if err != nil {
-				logAttempt(outcomeSkipped, "recorded", false)
-				return fmt.Errorf("notify: record skipped send: %w", err)
-			}
-			logAttempt(outcomeSkipped)
-			return nil
+	}
+	// failEarly records the attempt and its skips, leaving the state and
+	// last_error to the hook, and fails permanently with text.
+	failEarly := func(outcome, text string) error {
+		changed, err := s.update(ctx, SendUpdate{ID: send.ID, Attempts: job.Attempt, Skipped: skipped})
+		s.logWrite(send, job.Attempt, outcome, changed, err)
+		return jobs.Permanent(errors.New(text))
+	}
+
+	notifier := s.notifiers[send.Channel]
+	if notifier == nil {
+		return failEarly(outcomeNotConfigured, textNotConfigured)
+	}
+	if send.Channel == Email && len(to) == 0 {
+		changed, err := s.update(ctx, SendUpdate{ID: send.ID, State: StateSkipped, Attempts: job.Attempt, Skipped: skipped})
+		s.logWrite(send, job.Attempt, outcomeSkipped, changed, err)
+		if err != nil {
+			return fmt.Errorf("notify: record skipped send: %w", err)
 		}
+		return nil
 	}
 
 	body, outcome, err := s.build(loaded, to)
 	if err != nil {
-		logAttempt(outcome)
-		return jobs.Permanent(err)
+		return failEarly(outcome, err.Error())
 	}
 
 	refusals, sendErr := notifier.Send(ctx, Delivery{SendID: send.ID, Recipients: to, Body: body})
 	skipped = append(skipped, keepRefusals(refusals, to)...)
 	if sendErr == nil {
-		err := s.update(ctx, SendUpdate{ID: send.ID, State: StateSent, Attempts: job.Attempt, Skipped: skipped})
+		changed, err := s.update(ctx, SendUpdate{ID: send.ID, State: StateSent, Attempts: job.Attempt, Skipped: skipped})
+		s.logWrite(send, job.Attempt, outcomeSent, changed, err)
 		if err != nil {
-			logAttempt(outcomeSent, "recorded", false)
 			return fmt.Errorf("notify: record sent send: %w", err)
 		}
-		logAttempt(outcomeSent)
 		return nil
 	}
 
 	text, permanent := textSendFailed, false
 	var se *SendError
-	if errors.As(sendErr, &se) && se != nil && se.Text != "" {
-		text, permanent = se.Text, se.Permanent
+	if errors.As(sendErr, &se) && se != nil {
+		permanent = se.Permanent
+		if se.Text != "" {
+			text = se.Text
+		}
 	}
 	stored := s.errorText(text)
 	u := SendUpdate{ID: send.ID, Attempts: job.Attempt, Skipped: skipped, LastError: &stored}
@@ -161,11 +170,8 @@ func (s *Service) handleSend(ctx context.Context, job jobs.Job) error {
 		u.State = StateRetrying
 		outcome = outcomeRetrying
 	}
-	if err := s.update(ctx, u); err != nil {
-		logAttempt(outcome, "recorded", false)
-	} else {
-		logAttempt(outcome)
-	}
+	changed, werr := s.update(ctx, u)
+	s.logWrite(send, job.Attempt, outcome, changed, werr)
 	if permanent {
 		return jobs.Permanent(errors.New(stored))
 	}
@@ -277,19 +283,37 @@ func (s *Service) build(loaded Loaded, to []string) ([]byte, string, error) {
 
 // update applies u in its own Write, under context.WithoutCancel of ctx
 // with a 5 s limit, so a state change survives the attempt's deadline. At
-// is set to now. A send already final is left as it is.
-func (s *Service) update(ctx context.Context, u SendUpdate) error {
+// is set to now. It reports whether the row changed: a send already final,
+// or gone, is left as it is.
+func (s *Service) update(ctx context.Context, u SendUpdate) (bool, error) {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stateWriteTimeout)
 	defer cancel()
-	return s.tx.Write(wctx, func(ctx context.Context) error {
+	var changed bool
+	err := s.tx.Write(wctx, func(ctx context.Context) error {
 		u.At = s.clock.Now()
-		_, err := s.repo.UpdateSend(ctx, u)
+		var err error
+		changed, err = s.repo.UpdateSend(ctx, u)
 		return err
 	})
+	return changed && err == nil, err
+}
+
+// logWrite logs the outcome of an attempt that ended with a state Write:
+// a warning with the scrubbed error when the Write failed, outcome
+// unchanged when the row was already final or gone, else outcome.
+func (s *Service) logWrite(send Send, attempt int, outcome string, changed bool, err error) {
+	switch {
+	case err != nil:
+		s.log.Warn("notification send attempt", "send_id", send.ID, "channel", string(send.Channel),
+			"attempt", attempt, "outcome", outcome, "recorded", false, "error", s.errorText(err.Error()))
+	case !changed:
+		s.logAttempt(send.ID, send.Channel, attempt, outcomeUnchanged)
+	default:
+		s.logAttempt(send.ID, send.Channel, attempt, outcome)
+	}
 }
 
 // logAttempt logs one attempt's outcome with ids and fixed values only.
-func (s *Service) logAttempt(id int64, ch Channel, attempt int, outcome string, attrs ...any) {
-	args := append([]any{"send_id", id, "channel", string(ch), "attempt", attempt, "outcome", outcome}, attrs...)
-	s.log.Info("notification send attempt", args...)
+func (s *Service) logAttempt(id int64, ch Channel, attempt int, outcome string) {
+	s.log.Info("notification send attempt", "send_id", id, "channel", string(ch), "attempt", attempt, "outcome", outcome)
 }

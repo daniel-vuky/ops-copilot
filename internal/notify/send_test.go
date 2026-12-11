@@ -133,8 +133,8 @@ func TestHandleChannelNotConfigured(t *testing.T) {
 	if !isPermanent(err) || err.Error() != "channel not configured" {
 		t.Errorf("handler = %v, want permanent \"channel not configured\"", err)
 	}
-	if len(e.repo.updateList()) != 0 {
-		t.Error("handler wrote the send; the hook records the failure")
+	if ups := e.repo.updateList(); len(ups) != 1 || ups[0].State != "" || ups[0].LastError != nil || ups[0].Attempts != 1 {
+		t.Errorf("updates = %+v, want one recording the attempt only; the hook records the failure", ups)
 	}
 }
 
@@ -519,8 +519,8 @@ func TestHandleStateWriteSurvivesCancel(t *testing.T) {
 	}
 	e.tx.mu.Lock()
 	defer e.tx.mu.Unlock()
-	if n := len(e.tx.cancelled); n != 1 || e.tx.cancelled[0] || !e.tx.deadlines[0] {
-		t.Errorf("Write ctx cancelled=%v deadline=%v, want live with a deadline", e.tx.cancelled, e.tx.deadlines)
+	if n := len(e.tx.cancelled); n != 1 || e.tx.cancelled[0] || e.tx.deadlines[0] <= 0 || e.tx.deadlines[0] > 5*time.Second {
+		t.Errorf("Write ctx cancelled=%v deadline left=%v, want live with at most 5s left", e.tx.cancelled, e.tx.deadlines)
 	}
 }
 
@@ -540,16 +540,20 @@ func TestHandleLogsNoData(t *testing.T) {
 	_ = e.run(t, failID, 1)
 	skipID := e.repo.addSend(n, Email, []string{"gone@example.com"}, StateQueued)
 	_ = e.run(t, skipID, 1)
+	if err := e.hook(t, job(failID, 4), jobs.ReasonFailed, "chat: request failed: Post \"https://chat.googleapis.com/v1/spaces/X/messages?key=K&token=T\""); err != nil {
+		t.Fatalf("hook = %v", err)
+	}
 
 	logs := e.log.String()
 	lines := strings.Split(strings.TrimSpace(logs), "\n")
-	if len(lines) != 3 {
-		t.Errorf("log lines = %d, want one per attempt:\n%s", len(lines), logs)
+	if len(lines) != 4 {
+		t.Errorf("log lines = %d, want one per attempt and one for the hook:\n%s", len(lines), logs)
 	}
 	for _, want := range []string{
 		"send_id=" + itoa64(okID) + " channel=email attempt=1 outcome=sent",
 		"send_id=" + itoa64(failID) + " channel=chat attempt=1 outcome=retrying",
 		"send_id=" + itoa64(skipID) + " channel=email attempt=1 outcome=skipped",
+		"send_id=" + itoa64(failID) + " reason=failed attempt=4 outcome=failed",
 	} {
 		if !strings.Contains(logs, want) {
 			t.Errorf("log lacks %q:\n%s", want, logs)
@@ -677,5 +681,125 @@ func TestErrorText(t *testing.T) {
 	e.svc.filter = func(string, secretfilter.Options) (string, error) { return "", secretfilter.ErrInput }
 	if got := e.svc.errorText("anything"); got != "error text withheld" {
 		t.Errorf("errorText with a failing filter = %q", got)
+	}
+}
+
+// skipRecipients are recipients whose email attempt
+// skips gone@example.com as not_allowed and keeps a@example.com.
+var skipRecipients = []string{"a@example.com", "gone@example.com"}
+
+func TestHandleEarlyPermanentFailureRecordsSkips(t *testing.T) {
+	t.Parallel()
+	want := []Skipped{{"gone@example.com", ReasonNotAllowed}}
+	tests := []struct {
+		name  string
+		setup func(e *env) int64
+		text  string
+	}{
+		{"sanitiser", func(e *env) int64 {
+			e.svc.publicURL = "http://ops.example.com"
+			return e.repo.addSend(testNotification(), Email, skipRecipients, StateRetrying)
+		}, "sanitiser failed"},
+		{"builder", func(e *env) int64 {
+			e.svc.buildChat = func(Message) ([]byte, error) { return nil, ErrChatTooLarge }
+			return e.repo.addSend(testNotification(), Chat, []string{}, StateRetrying)
+		}, "message too large"},
+		{"channel not configured", func(e *env) int64 {
+			delete(e.svc.notifiers, Email)
+			return e.repo.addSend(testNotification(), Email, skipRecipients, StateRetrying)
+		}, "channel not configured"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t, true, true)
+			id := tt.setup(e)
+			err := e.run(t, id, 2)
+			if !isPermanent(err) || err.Error() != tt.text {
+				t.Fatalf("handler = %v, want permanent %q", err, tt.text)
+			}
+			if len(e.email.deliveries())+len(e.chat.deliveries()) != 0 {
+				t.Error("sent after an early failure")
+			}
+			want := want
+			if e.repo.send(id).Channel == Chat {
+				want = []Skipped{}
+			}
+			ups := e.repo.updateList()
+			if len(ups) != 1 || ups[0].State != "" || ups[0].Attempts != 2 || ups[0].LastError != nil ||
+				ups[0].Skipped == nil || !slices.Equal(ups[0].Skipped, want) {
+				t.Fatalf("updates = %+v, want one keeping state and error with attempts 2 and %+v", ups, want)
+			}
+			if s := e.repo.send(id); s.State != StateRetrying {
+				t.Errorf("state = %s, want it left for the hook", s.State)
+			}
+		})
+	}
+}
+
+func TestHandleEarlyFailureWriteErrorKeepsPermanentError(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, true, true)
+	e.svc.publicURL = "http://ops.example.com"
+	e.repo.updateErr = func(SendUpdate) error { return errors.New("disk full") }
+	id := e.repo.addSend(testNotification(), Email, skipRecipients, StateQueued)
+	err := e.run(t, id, 1)
+	if !isPermanent(err) || err.Error() != "sanitiser failed" {
+		t.Errorf("handler = %v, want permanent \"sanitiser failed\"", err)
+	}
+	if logs := e.log.String(); !strings.Contains(logs, "level=WARN") || !strings.Contains(logs, "error=\"disk full\"") {
+		t.Errorf("log = %s, want a warning with the write error", logs)
+	}
+}
+
+func TestHandleEmptyPermanentSendError(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, true, true)
+	e.chat.err = &SendError{Text: "", Permanent: true}
+	id := e.repo.addSend(testNotification(), Chat, []string{}, StateQueued)
+	err := e.run(t, id, 1)
+	if !isPermanent(err) || err.Error() != "send failed" {
+		t.Errorf("handler = %v, want permanent \"send failed\"", err)
+	}
+	if s := e.repo.send(id); s.State != StateQueued || s.LastError != "send failed" {
+		t.Errorf("send = %s %q, want the state left alone with \"send failed\"", s.State, s.LastError)
+	}
+}
+
+func TestHandleLogsUnchangedWhenRowAlreadyFinal(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, true, true)
+	id := e.repo.addSend(testNotification(), Chat, []string{}, StateQueued)
+	e.chat.onSend = func(context.Context) {
+		e.repo.mu.Lock()
+		e.repo.sends[id].State = StateFailed
+		e.repo.mu.Unlock()
+	}
+	if err := e.run(t, id, 1); err != nil {
+		t.Fatalf("handler = %v, want nil", err)
+	}
+	logs := e.log.String()
+	if !strings.Contains(logs, "outcome=unchanged") || strings.Contains(logs, "outcome=sent") {
+		t.Errorf("log = %s, want outcome=unchanged", logs)
+	}
+}
+
+func TestHandleRetryingWriteFailureIsWarned(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, true, true)
+	e.repo.updateErr = func(SendUpdate) error {
+		return errors.New("write failed for https://h.example/p?token=T")
+	}
+	e.chat.err = &SendError{Text: "chat: status 429"}
+	id := e.repo.addSend(testNotification(), Chat, []string{}, StateQueued)
+	_ = e.run(t, id, 1)
+	logs := e.log.String()
+	want := "level=WARN msg=\"notification send attempt\" send_id=" + itoa64(id) +
+		" channel=chat attempt=1 outcome=retrying recorded=false error=\"write failed for https://h.example\""
+	if !strings.Contains(logs, want) {
+		t.Errorf("log = %s\nwant %s", logs, want)
+	}
+	if strings.Contains(logs, "token=") {
+		t.Errorf("log holds the query: %s", logs)
 	}
 }

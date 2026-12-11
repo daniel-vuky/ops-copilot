@@ -43,22 +43,25 @@ func (s *fakeTxState) Done() bool {
 
 // fakeTx is a store.Transactor that records its Writes: how many ran, how
 // many rolled back, whether the caller's ctx was already cancelled and
-// whether it had a deadline.
+// the time left on its deadline.
 type fakeTx struct {
 	mu         sync.Mutex
 	writes     int
 	rollbacks  int
 	cancelled  []bool
-	deadlines  []bool
-	failWrites error // when set, Write returns it without running fn
+	deadlines  []time.Duration // time left on the ctx; -1 when none
+	failWrites error           // when set, Write returns it without running fn
 }
 
 func (t *fakeTx) Write(ctx context.Context, fn func(ctx context.Context) error) error {
 	t.mu.Lock()
 	t.writes++
 	t.cancelled = append(t.cancelled, ctx.Err() != nil)
-	_, hasDeadline := ctx.Deadline()
-	t.deadlines = append(t.deadlines, hasDeadline)
+	left := time.Duration(-1)
+	if d, ok := ctx.Deadline(); ok {
+		left = time.Until(d)
+	}
+	t.deadlines = append(t.deadlines, left)
 	fail := t.failWrites
 	t.mu.Unlock()
 	if fail != nil {
