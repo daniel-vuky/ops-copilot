@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -35,18 +34,34 @@ func serve(t *testing.T, v serverconfig.View, method string) *httptest.ResponseR
 	return rec
 }
 
-// rowFields are the config.Config fields that are rows of the view, with
-// the JSON member each feeds (ADR 0019 decision 4). A ticket that adds a
-// row adds its field here.
-var rowFields = map[string]string{
-	"AllowedEmails":  "allowed_people",
-	"AllowedDomains": "allowed_domains",
-	"AdminEmails":    "admins",
+// row is one row of the view: the JSON member it feeds, and whether the
+// answer shows the field's values as they are. A row that shows a
+// derivation (a count, whether a credential is set) is not verbatim, so its
+// raw values stay under the leak check.
+type row struct {
+	member   string
+	verbatim bool
+}
+
+// rowFields are the config.Config fields that are rows of the view (ADR
+// 0019 decision 4). A ticket that adds a row adds its field here, with
+// verbatim false unless the answer shows the value itself.
+var rowFields = map[string]row{
+	"AllowedEmails":  {member: "allowed_people", verbatim: false},
+	"AllowedDomains": {member: "allowed_domains", verbatim: true},
+	"AdminEmails":    {member: "admins", verbatim: true},
 }
 
 // rowMembers are the JSON members of the answer, exactly: those of
 // rowFields, sorted.
-var rowMembers = slices.Sorted(maps.Values(rowFields))
+var rowMembers = func() []string {
+	var members []string
+	for _, r := range rowFields {
+		members = append(members, r.member)
+	}
+	slices.Sort(members)
+	return members
+}()
 
 var (
 	secretType   = reflect.TypeFor[config.Secret]()
@@ -151,10 +166,11 @@ func TestAnswerHoldsOnlyTheRows(t *testing.T) {
 	}
 
 	for name, values := range sentinels {
-		if _, row := rowFields[name]; row && name != "AllowedEmails" {
+		if r, ok := rowFields[name]; ok && r.verbatim {
 			continue
 		}
 		for _, s := range values {
+			// The admins are shown as the admins row (ADR 0019 decision 2).
 			if name == "AllowedEmails" && slices.Contains(cfg.AdminEmails, s) {
 				continue
 			}
