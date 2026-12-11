@@ -10,6 +10,12 @@
 // outside this module), unless that package is explicitly allowed. Adapter
 // packages and the commands under cmd/ are exempt. Test files are not checked.
 //
+// A domain package under internal/notify must not import net/smtp, net/http
+// or crypto/tls, nor a sub-package of them (ADR 0017 decision 1): the
+// notification domain builds messages as pure functions, and only its
+// adapters under internal/notify/adapters/ talk to a mail server or to
+// Google Chat.
+//
 // The rule walks internal/, cmd/ and web/, and each must exist. Every
 // package under web/ (the go:embed of the SPA build, ADR 0001 §13) is held to
 // a stricter rule: the standard library only, so no package of this module

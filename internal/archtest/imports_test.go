@@ -34,6 +34,7 @@ const (
 	reasonThirdParty   = "domain package imports a third-party package"
 	reasonWebNotStdlib = "web package imports a non-standard-library package"
 	reasonMCPSDK       = "the MCP SDK is imported outside an adapter or a cmd test"
+	reasonNotifyNet    = "notify domain package imports net/smtp, net/http or crypto/tls"
 )
 
 // violation is one import that breaks the rule.
@@ -42,6 +43,14 @@ type violation struct {
 	Import string // the imported package path
 	Reason string // why the import is not allowed
 }
+
+// notifyDomain is the directory of the notify domain, whose non-adapter
+// packages must not import notifyNetImports (ADR 0017 decision 1).
+const notifyDomain = "internal/notify"
+
+// notifyNetImports are the packages, with their sub-packages, that notify
+// domain code must not import: the transports belong to its adapters.
+var notifyNetImports = []string{"net/smtp", "net/http", "crypto/tls"}
 
 // walkRoots are the trees checkImports walks. Each must exist.
 var walkRoots = []string{"internal", "cmd", "web"}
@@ -61,7 +70,9 @@ var skipPaths = map[string]bool{
 // and cmd, files in an adapters directory may import anything; every other
 // file there may not import the MCP SDK (ADR 0014 decision 1). Domain
 // packages under internal are held to importViolation too; cmd, which
-// wires adapters, is not. Files under web are held to webImportViolation.
+// wires adapters, is not. Domain packages under internal/notify are also
+// held to notifyImportViolation. Files under web are held to
+// webImportViolation.
 func checkImports(fsys fs.FS, module string) ([]violation, error) {
 	var out []violation
 	fset := token.NewFileSet()
@@ -107,6 +118,9 @@ func checkImports(fsys fs.FS, module string) ([]violation, error) {
 					reason = reasonMCPSDK
 				case root != "cmd":
 					reason = importViolation(imp, module)
+					if reason == "" && inTree(path.Dir(p), notifyDomain) {
+						reason = notifyImportViolation(imp)
+					}
 				}
 				if reason != "" {
 					out = append(out, violation{File: p, Import: imp, Reason: reason})
@@ -154,6 +168,22 @@ func importViolation(imp, module string) string {
 	return ""
 }
 
+// notifyImportViolation returns why a notify domain package may not import
+// imp, or "" when the import is allowed.
+func notifyImportViolation(imp string) string {
+	for _, banned := range notifyNetImports {
+		if inTree(imp, banned) {
+			return reasonNotifyNet
+		}
+	}
+	return ""
+}
+
+// inTree reports whether the slash-separated path p is root or lies below it.
+func inTree(p, root string) bool {
+	return p == root || strings.HasPrefix(p, root+"/")
+}
+
 // webImportViolation returns why a package under web may not import imp, or
 // "" when the import is allowed. web may use the standard library only: no
 // package of this module and no path whose first segment contains a dot.
@@ -176,8 +206,9 @@ func hasSegment(p, seg string) bool {
 }
 
 // TestRepositoryFollowsImportRule checks the real repository: no domain
-// package imports an adapter or a third-party package, and no file outside
-// an adapter or a cmd test imports the MCP SDK.
+// package imports an adapter or a third-party package, no notify domain
+// package imports net/smtp, net/http or crypto/tls, and no file outside an
+// adapter or a cmd test imports the MCP SDK.
 func TestRepositoryFollowsImportRule(t *testing.T) {
 	t.Parallel()
 
@@ -225,6 +256,25 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		"cmd/app/lookalike.go":              goFile("main", "github.com/modelcontextprotocol/go-sdk-extra"),
 		"internal/docs/tools.go":            goFile("docs", "github.com/modelcontextprotocol/go-sdk"),
 		"internal/docs/adapters/sdk/sdk.go": goFile("sdk", "github.com/modelcontextprotocol/go-sdk/mcp"),
+		// Notify domain code never imports net/smtp, net/http (or a
+		// sub-package) or crypto/tls (ADR 0017 decision 1); its adapters,
+		// other domains, a look-alike directory and tests may.
+		"internal/notify/send.go": goFile("notify",
+			"fmt",
+			"net/smtp",
+			"net/http",
+			"crypto/tls",
+			"net/mail",
+			"net/netip",
+			"crypto/sha256",
+		),
+		"internal/notify/sub/y.go":                    goFile("sub", "crypto/tls"),
+		"internal/notify/x.go":                        goFile("notify", "net/http/httputil"),
+		"internal/notify/x_test.go":                   goFile("notify", "net/http", "net/smtp", "crypto/tls"),
+		"internal/notify/adapters/smtp/smtp.go":       goFile("smtp", "net/smtp", "crypto/tls"),
+		"internal/notify/adapters/googlechat/chat.go": goFile("googlechat", "net/http", "net/http/httptrace"),
+		"internal/notifyx/z.go":                       goFile("notifyx", "net/http", "crypto/tls"),
+		"internal/billing/http.go":                    goFile("billing", "net/http", "net/smtp"),
 		"internal/billing/ok.go": goFile("billing",
 			"fmt",
 			module+"/internal/platform/clock",
@@ -268,6 +318,11 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		{"vendor sdk", "internal/billing/domain.go", "github.com/vendor/sdk", reasonThirdParty},
 		{"x/text outside norm", "internal/billing/title.go", "golang.org/x/text/cases", reasonThirdParty},
 		{"MCP SDK in a domain package", "internal/docs/tools.go", "github.com/modelcontextprotocol/go-sdk", reasonMCPSDK},
+		{"net/smtp in notify", "internal/notify/send.go", "net/smtp", reasonNotifyNet},
+		{"net/http in notify", "internal/notify/send.go", "net/http", reasonNotifyNet},
+		{"crypto/tls in notify", "internal/notify/send.go", "crypto/tls", reasonNotifyNet},
+		{"crypto/tls in a notify sub-package", "internal/notify/sub/y.go", "crypto/tls", reasonNotifyNet},
+		{"net/http sub-package in notify", "internal/notify/x.go", "net/http/httputil", reasonNotifyNet},
 		{"MCP SDK in a cmd file", "cmd/app/mcp.go", "github.com/modelcontextprotocol/go-sdk/mcp", reasonMCPSDK},
 		{"web adapter not exempt", "web/adapters/x/x.go", "github.com/vendor/sdk", reasonWebNotStdlib},
 		{"web module package", "web/embed.go", module + "/internal/platform/clock", reasonWebNotStdlib},
