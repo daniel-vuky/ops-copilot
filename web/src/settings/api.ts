@@ -1,6 +1,7 @@
 // The Settings screen's calls and their queries: webhooks (ADR 0012 §8),
-// MCP connections (ADR 0014 decision 9), API keys (ADR 0014 decision 8) and
-// notification channels (ADR 0017 decisions 18, 19).
+// MCP connections (ADR 0014 decision 9), API keys (ADR 0014 decision 8),
+// notification channels (ADR 0017 decisions 18, 19) and the read-only
+// server configuration (ADR 0019 decision 2).
 // The one-time URL of a webhook create or rotate, and the one-time key of
 // a key create, never enter the query or mutation cache: each lives only in
 // its panel's state while the dialog shows it (ADR 0012 §15, ADR 0014
@@ -14,6 +15,7 @@ import type {
   CreateKeyBody,
   CreatedApiKey,
   NotifyChannel,
+  ServerConfigResponse,
   TestSendResponse,
   WebhookSource,
   WebhookURLResponse,
@@ -177,6 +179,23 @@ export function useChannels() {
     queryKey: channelsQueryKey,
     queryFn: ({ signal }) => fetchChannels(signal),
     refetchInterval: (query) => channelsPollInterval(query.state.data),
+    retry: retryUnlessRefused,
+  });
+}
+
+/** serverConfigQueryKey is the cache key of GET /api/settings/server. */
+export const serverConfigQueryKey = ["settings", "server"] as const;
+
+/** fetchServerConfig loads the read-only server configuration; any signed-in person may ask. */
+export function fetchServerConfig(signal?: AbortSignal): Promise<ServerConfigResponse> {
+  return apiFetch<ServerConfigResponse>("/api/settings/server", { signal });
+}
+
+/** useServerConfig loads the server configuration (ADR 0019 decision 5). */
+export function useServerConfig() {
+  return useQuery({
+    queryKey: serverConfigQueryKey,
+    queryFn: ({ signal }) => fetchServerConfig(signal),
     retry: retryUnlessRefused,
   });
 }

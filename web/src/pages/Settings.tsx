@@ -2,6 +2,7 @@ import { useUser } from "../auth/UserContext";
 import { ApiKeysPanel } from "../settings/ApiKeysPanel";
 import { ConnectionsPanel } from "../settings/ConnectionsPanel";
 import { NotificationsPanel } from "../settings/NotificationsPanel";
+import { ServerConfigPanel } from "../settings/ServerConfigPanel";
 import { WebhooksPanel } from "../settings/WebhooksPanel";
 
 /**
@@ -11,7 +12,8 @@ import { WebhooksPanel } from "../settings/WebhooksPanel";
  * also get the Webhooks panel (UC-12, ADR 0012 §15); a member's page never
  * asks for it. Everyone gets the Notifications panel (UC-15, ADR 0017
  * decision 19), which holds the recipients of the Unassigned project for
- * admins only. The server configuration panel is left for its ticket.
+ * admins only, and the read-only Server configuration panel (UC-17, ADR 0019
+ * decision 5), last, as the design orders it.
  */
 export function Settings() {
   const { user } = useUser();
@@ -23,6 +25,7 @@ export function Settings() {
         <ApiKeysPanel admin={admin} />
         {admin && <WebhooksPanel />}
         <NotificationsPanel admin={admin} />
+        <ServerConfigPanel />
       </div>
     </div>
   );

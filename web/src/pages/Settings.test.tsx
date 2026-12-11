@@ -11,6 +11,7 @@ import type {
   McpConnection,
   Me,
   Project,
+  ServerConfigResponse,
   Webhook,
   WebhooksResponse,
 } from "../api/types";
@@ -84,6 +85,13 @@ const notificationChannels: ChannelsResponse = {
     },
   ],
   display_tz: "Asia/Ho_Chi_Minh",
+};
+
+/** serverConfig is the default answer of GET /api/settings/server. */
+const serverConfig: ServerConfigResponse = {
+  allowed_people: 18,
+  allowed_domains: [],
+  admins: ["ada.lovelace@example.com"],
 };
 
 /** connection builds one item of GET /api/connections. */
@@ -172,8 +180,9 @@ function csrfOf(init: RequestInit): string | null {
 
 /**
  * serve stubs fetch: routes keyed "METHOD /path" answer; GET /api/webhooks,
- * GET /api/projects/1, GET /api/connections, GET /api/keys and
- * GET /api/notifications/channels have defaults; unknown requests answer 404.
+ * GET /api/projects/1, GET /api/connections, GET /api/keys,
+ * GET /api/notifications/channels and GET /api/settings/server have
+ * defaults; unknown requests answer 404.
  */
 function serve(routes: Record<string, Handler> = {}) {
   const sent: Sent[] = [];
@@ -196,6 +205,9 @@ function serve(routes: Record<string, Handler> = {}) {
     }
     if (method === "GET" && url === "/api/projects/1") {
       return json(200, unassigned);
+    }
+    if (method === "GET" && url === "/api/settings/server") {
+      return json(200, serverConfig);
     }
     if (method === "GET" && url === "/api/notifications/channels") {
       return json(200, notificationChannels);
@@ -926,7 +938,7 @@ describe("Settings Unassigned recipients", () => {
 });
 
 describe("Settings for a member", () => {
-  it("shows their own connections and keys and the channels, no Webhooks, Send test or Unassigned recipients, and asks for none of them", async () => {
+  it("shows their own connections and keys, the channels and the server configuration, no Webhooks, Send test or Unassigned recipients, and asks for none of them", async () => {
     const sent = serve();
     renderSettings(member);
 
@@ -945,8 +957,47 @@ describe("Settings for a member", () => {
         "GET /api/connections",
         "GET /api/keys",
         "GET /api/notifications/channels",
+        "GET /api/settings/server",
       ]),
     );
+  });
+
+  it("shows the read-only server configuration", async () => {
+    serve();
+    renderSettings(member);
+
+    const server = screen.getByRole("region", { name: "Server configuration" });
+    expect(within(server).getByText("Set in env · restart to change")).toBeInTheDocument();
+    expect(await within(server).findByText("18")).toBeInTheDocument();
+    expect(within(server).getByText("ada.lovelace@example.com")).toBeInTheDocument();
+    expect(within(server).queryByRole("button")).toBeNull();
+  });
+});
+
+describe("Settings while the server configuration has not answered", () => {
+  it("shows the other panels without waiting for it", async () => {
+    serve({ "GET /api/settings/server": () => never() });
+    renderSettings(member);
+
+    const server = screen.getByRole("region", { name: "Server configuration" });
+    expect(within(server).getByText("Loading the server configuration…")).toBeInTheDocument();
+    expect(await connectionRow("Claude Code")).toBeInTheDocument();
+    const notifications = screen.getByRole("region", { name: "Notifications" });
+    expect(await within(notifications).findByText("Email (SMTP)")).toBeInTheDocument();
+    expect(within(server).getByText("Loading the server configuration…")).toBeInTheDocument();
+  });
+});
+
+describe("Settings server configuration for an admin", () => {
+  it("shows the same read-only panel, last", async () => {
+    serve();
+    renderSettings();
+
+    const server = screen.getByRole("region", { name: "Server configuration" });
+    expect(await within(server).findByText("18")).toBeInTheDocument();
+    expect(within(server).queryByRole("button")).toBeNull();
+    const regions = screen.getAllByRole("region");
+    expect(regions[regions.length - 1]).toBe(server);
   });
 });
 

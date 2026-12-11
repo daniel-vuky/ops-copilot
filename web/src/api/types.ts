@@ -366,3 +366,17 @@ export type ChannelsResponse = {
 
 /** TestSendResponse is the 202 answer of POST /api/notifications/test (admins only). */
 export type TestSendResponse = { send_id: number };
+
+/**
+ * ServerConfigResponse is the answer of GET /api/settings/server (ADR 0019
+ * decision 2): the read-only server configuration, one member per row. It
+ * never holds a credential or an ALLOWED_EMAILS entry that is not an admin.
+ */
+export type ServerConfigResponse = {
+  /** allowed_people is the number of ALLOWED_EMAILS entries. */
+  allowed_people: number;
+  /** allowed_domains is ALLOWED_DOMAINS, sorted; empty when none. */
+  allowed_domains: string[];
+  /** admins is ADMIN_EMAILS, sorted; empty when none. */
+  admins: string[];
+};

@@ -1,0 +1,42 @@
+// Package serverconfig is the read-only server configuration view of
+// Settings (ADR 0019): the values a person needs to know how the server
+// behaves, never a credential.
+//
+// View is built once at start from the validated config.Config by naming
+// each field it copies, never by reflection or a deny-list (ADR 0019
+// decisions 1 and 3). It is the one domain package that imports
+// internal/platform/config; neither config nor internal/auth imports it.
+// This package and its adapter never call config.Secret.Reveal and hold no
+// config.Secret field.
+package serverconfig
+
+import "github.com/daniel-vuky/ops-copilot/internal/platform/config"
+
+// View is the server configuration shown in Settings, one field per row,
+// in the order of design/ui/Settings.dc.html (ADR 0019 decision 1). A
+// ticket that adds a row adds its field here, to the answer, to the panel
+// and to the adapter test's row list (decision 3).
+type View struct {
+	// AllowedPeople is the number of ALLOWED_EMAILS entries after
+	// normalisation and deduplication. The entries are never shown.
+	AllowedPeople int
+	// AllowedDomains is ALLOWED_DOMAINS, normalised and sorted; never nil.
+	AllowedDomains []string
+	// Admins is ADMIN_EMAILS, normalised and sorted; never nil.
+	Admins []string
+}
+
+// FromConfig returns the View of cfg. Its slices are copies, empty rather
+// than nil when the list is empty, so the answer has [] and never null.
+func FromConfig(cfg config.Config) View {
+	return View{
+		AllowedPeople:  len(cfg.AllowedEmails),
+		AllowedDomains: copyList(cfg.AllowedDomains),
+		Admins:         copyList(cfg.AdminEmails),
+	}
+}
+
+// copyList returns a copy of list, empty and non-nil when list is empty.
+func copyList(list []string) []string {
+	return append(make([]string, 0, len(list)), list...)
+}

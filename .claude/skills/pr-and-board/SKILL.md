@@ -56,8 +56,8 @@ gh pr create --base main --assignee daniel-vuky \
 | `area:cve` | OSV scanning and stacks, Zero Wire enrichment (0001: 11; 0016: 1–9, 11–15; 0018: 1–10, 12–13) |
 | `area:investigation` | Investigator modes, cli lockdown, secret filter, reports, budgets, runs (0003; 0012: 10–13; 0013: 1–7) |
 | `area:notify` | SMTP and Google Chat, sanitiser, sends (0001: 12; 0017: 1–18) |
-| `area:ui` | React SPA (0001: 13; 0012: 14–15; 0014: 11; 0015: 13; 0016: 16; 0017: 19; 0018: 11) |
-| `area:platform` | Binary shape, HTTP, SQLite, backups, retention, scheduler (0001: 1–6; 0016: 10) |
+| `area:ui` | React SPA (0001: 13; 0012: 14–15; 0014: 11; 0015: 13; 0016: 16; 0017: 19; 0018: 11; 0019: 5) |
+| `area:platform` | Binary shape, HTTP, SQLite, backups, retention, scheduler, server configuration view (0001: 1–6; 0016: 10; 0019: 1–4) |
 | `area:delivery` | Toolchain, images, CI, install and updater (0001: 14–15) |
 | `adr` | Adds or changes an ADR (with `documentation`) |
 
