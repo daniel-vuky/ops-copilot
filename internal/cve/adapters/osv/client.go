@@ -83,6 +83,8 @@ func New(userAgent string) *Client {
 	} else {
 		tr = &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true}
 	}
+	// Up to maxGets requests run at once; keep that many idle connections.
+	tr.MaxIdleConnsPerHost = maxGets
 	return &Client{
 		client: &http.Client{
 			Transport: tr,

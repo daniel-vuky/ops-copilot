@@ -765,7 +765,7 @@ func TestGetAtMostFourAtOnce(t *testing.T) {
 }
 
 func TestGetWaitingForSlotHonoursContext(t *testing.T) {
-	c := New(testUA)
+	c, _, _ := testClient(t, func(http.ResponseWriter, *http.Request) { t.Error("request sent") })
 	for range maxGets {
 		c.gets <- struct{}{}
 	}
@@ -788,9 +788,13 @@ func TestTimeoutsCoverHeadersAndBody(t *testing.T) {
 			}
 		})
 		c.batchTimeout = 50 * time.Millisecond
+		start := time.Now()
 		_, err := c.Query(context.Background(), queries(1))
 		if err == nil || err.Error() != "osv: querybatch: timeout" {
 			t.Fatalf("err = %v, want osv: querybatch: timeout", err)
+		}
+		if el := time.Since(start); el > 5*time.Second {
+			t.Fatalf("took %v: querybatch did not use batchTimeout", el)
 		}
 		if fmt.Sprint(sl.got()) != "[1s 3s]" {
 			t.Fatalf("sleeps = %v, want [1s 3s]", sl.got())
@@ -809,9 +813,13 @@ func TestTimeoutsCoverHeadersAndBody(t *testing.T) {
 			}
 		})
 		c.vulnTimeout = 50 * time.Millisecond
+		start := time.Now()
 		_, _, err := c.Get(context.Background(), "GHSA-1", nil)
 		if err == nil || err.Error() != "osv: vuln: timeout" {
 			t.Fatalf("err = %v, want osv: vuln: timeout", err)
+		}
+		if el := time.Since(start); el > 5*time.Second {
+			t.Fatalf("took %v: vuln did not use vulnTimeout", el)
 		}
 	})
 }
@@ -839,6 +847,9 @@ func TestNewDefaults(t *testing.T) {
 	tr, ok := c.client.Transport.(*http.Transport)
 	if !ok || tr == http.DefaultTransport || tr.Proxy == nil || tr.TLSClientConfig != nil && tr.TLSClientConfig.InsecureSkipVerify {
 		t.Fatalf("transport = %T, want a clone of the default transport", c.client.Transport)
+	}
+	if tr.MaxIdleConnsPerHost != maxGets {
+		t.Fatalf("MaxIdleConnsPerHost = %d, want %d", tr.MaxIdleConnsPerHost, maxGets)
 	}
 	if fmt.Sprint(retryDelays) != "[1s 3s]" || batchSize != 500 || maxPages != 10 {
 		t.Fatalf("retry delays %v, batch %d, pages %d", retryDelays, batchSize, maxPages)

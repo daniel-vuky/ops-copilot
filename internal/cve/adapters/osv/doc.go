@@ -21,7 +21,8 @@
 // reading, and the body, after any transfer decompression, is read
 // through the cap (32 MiB for querybatch, 8 MiB for a vuln) into narrow
 // structs, the rest read and discarded within the cap. Both size failures
-// match cve.ErrAnswerTooLarge.
+// match cve.ErrAnswerTooLarge. The caps bound the body, not its decoded
+// form: an adversarial body can decode to roughly 25 times its size.
 //
 // A network error, 429 or 5xx is retried up to twice, after 1 s and then
 // 3 s, under the caller's context; any other status, 404 included, fails
