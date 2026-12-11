@@ -378,7 +378,7 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 			prefixes: []string{"PUBLIC_URL: ", "DISPLAY_TZ: ", "LOG_LEVEL: "},
 		},
 		{
-			name: "all fourteen bad",
+			name: "all twenty bad",
 			env: map[string]string{
 				"PUBLIC_URL":            "http://ops.example.test",
 				"DISPLAY_TZ":            "Nope/Zone",
@@ -394,12 +394,21 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 				"DOCUMENT_MAX_FILE_MB":  "101",
 				"DOCUMENT_MAX_TOTAL_MB": "1025",
 				"STACK_MAX_FILE_MB":     "51",
+				// SMTP_USERNAME without SMTP_PASSWORD is reported on
+				// SMTP_PASSWORD.
+				"SMTP_HOST":               "mail example.com",
+				"SMTP_TLS":                "none",
+				"SMTP_PORT":               "abc",
+				"SMTP_USERNAME":           "mailer-account",
+				"SMTP_FROM":               "ops-mailer",
+				"GOOGLE_CHAT_WEBHOOK_URL": "http://chat.googleapis.com/v1/spaces/AAAA/messages?key=k&token=t",
 			},
 			prefixes: []string{
 				"PUBLIC_URL: ", "DISPLAY_TZ: ", "LISTEN_ADDR: ", "LOG_LEVEL: ", "DATA_DIR: ",
 				"GOOGLE_CLIENT_ID: ", "GOOGLE_CLIENT_SECRET: ", "ALLOWED_EMAILS: ", "ALLOWED_DOMAINS: ",
 				"ADMIN_EMAILS: ", "TRUSTED_IP_HEADER: ", "DOCUMENT_MAX_FILE_MB: ",
-				"DOCUMENT_MAX_TOTAL_MB: ", "STACK_MAX_FILE_MB: ",
+				"DOCUMENT_MAX_TOTAL_MB: ", "STACK_MAX_FILE_MB: ", "SMTP_HOST: ", "SMTP_TLS: ",
+				"SMTP_PORT: ", "SMTP_PASSWORD: ", "SMTP_FROM: ", "GOOGLE_CHAT_WEBHOOK_URL: ",
 			},
 		},
 	}
@@ -464,6 +473,7 @@ func TestLogAttrs(t *testing.T) {
 		"public_url", "display_tz", "listen_addr", "log_level", "data_dir",
 		"allowed_emails", "allowed_domains", "admin_emails", "trusted_ip_header",
 		"document_max_file_bytes", "document_max_total_bytes", "stack_max_file_bytes",
+		"email_configured", "chat_configured",
 	}
 	if strings.Join(keys, ",") != strings.Join(want, ",") {
 		t.Errorf("keys = %v, want %v", keys, want)
@@ -481,6 +491,8 @@ func TestLogAttrs(t *testing.T) {
 		"document_max_file_bytes":  "5242880",
 		"document_max_total_bytes": "1073741824",
 		"stack_max_file_bytes":     "52428800",
+		"email_configured":         "false",
+		"chat_configured":          "false",
 	}
 	for k, v := range wantValues {
 		if got[k] != v {
