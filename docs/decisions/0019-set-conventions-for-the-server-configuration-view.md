@@ -4,7 +4,7 @@ Date: 2026-12-11
 
 ## Status
 
-Accepted
+Amended by [0020](0020-set-conventions-for-osv-scanning-and-cve-findings.md)
 
 Clarifies [0002](0002-sign-in-with-google-and-an-embedded-oauth-server.md) §1, §3 and its Consequences ("Changing the allowlist or admins needs a restart": what Settings shows of that configuration, and to whom). Applies [0007](0007-set-conventions-for-web-sign-in-and-sessions.md) §6 (one guarded `/api` route, its envelope and existing codes) without changing it. Builds on [0017](0017-set-conventions-for-notifications.md) decision 4 (a channel's non-secret target) and [0018](0018-enrich-osv-findings-with-cloudflare-zero-wire-briefings.md) §3 (the Zero Wire row of this view) without changing either.
 
