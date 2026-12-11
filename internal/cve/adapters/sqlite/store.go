@@ -15,7 +15,7 @@ import (
 var _ cve.Repository = (*Store)(nil)
 
 // batchSize is the most rows or ids one multi-row statement writes (ADR
-// 0001 §3, ADR 0020 decision 11, ADR 0018 decision 8).
+// 0020 decision 11, ADR 0018 decision 8).
 const batchSize = 100
 
 // latestOKExpr is the id of the latest ok scan, or 0 when there is none;
@@ -58,9 +58,6 @@ FROM cve_findings WHERE state = 'open' GROUP BY project_id ORDER BY project_id`
 // run in the caller's Write if ctx carries one, else on the reader pool.
 type Store struct {
 	db *platformsqlite.DB
-	// now is the clock of SetReopened's updated_at, the one write whose
-	// port method carries no time.
-	now func() time.Time
 	// observe, when set by a test, sees every statement run on the write
 	// transaction and its number of bound values.
 	observe func(query string, args int)
@@ -68,7 +65,7 @@ type Store struct {
 
 // NewStore returns a CVE repository on db.
 func NewStore(db *platformsqlite.DB) *Store {
-	return &Store{db: db, now: time.Now}
+	return &Store{db: db}
 }
 
 // writeTx returns the write transaction ctx carries, or an error matching
@@ -238,10 +235,15 @@ func (s *Store) SetIgnored(ctx context.Context, id int64, at time.Time, by, reas
 
 // SetReopened implements cve.Repository: the state, resolved_at and the
 // cleared ignore columns in one statement (ADR 0020 decision 12). state
-// is cve.Open with a nil resolvedAt, or cve.Resolved with one set. Its
-// updated_at is the store's clock. A missing finding gives an error
-// matching cve.ErrNotFound.
-func (s *Store) SetReopened(ctx context.Context, id int64, state cve.State, resolvedAt *time.Time) error {
+// is cve.Open with a nil resolvedAt, or cve.Resolved with one set; at,
+// the caller's clock (ADR 0005 §1), is its updated_at. A missing finding
+// gives an error matching cve.ErrNotFound.
+func (s *Store) SetReopened(ctx context.Context, id int64, state cve.State, resolvedAt *time.Time,
+	at time.Time,
+) error {
+	if at.IsZero() {
+		return errors.New("cve store: set reopened: at must be set")
+	}
 	switch {
 	case state == cve.Open && resolvedAt == nil:
 	case state == cve.Resolved && resolvedAt != nil && !resolvedAt.IsZero():
@@ -252,7 +254,7 @@ func (s *Store) SetReopened(ctx context.Context, id int64, state cve.State, reso
 	if err != nil {
 		return fmt.Errorf("cve store: set reopened: %w", err)
 	}
-	res, err := q.ExecContext(ctx, setReopenedSQL, string(state), nullTime(resolvedAt), s.now(), id)
+	res, err := q.ExecContext(ctx, setReopenedSQL, string(state), nullTime(resolvedAt), at, id)
 	if err != nil {
 		return fmt.Errorf("cve store: set reopened: %w", err)
 	}

@@ -13,8 +13,8 @@
 //
 // Every value is bound as a parameter; statement text is built only from
 // constant fragments. Multi-row statements write at most 100 rows or ids
-// (ADR 0001 §3); the one exception is the resolve of ADR 0020 decision
-// 11.2, one statement by design.
+// (ADR 0020 decision 11, ADR 0018 decision 8); the one exception is the
+// resolve of ADR 0020 decision 11.2, one statement by design.
 //
 // Times are stored as INTEGER Unix ms in UTC (ADR 0005 §1). updated_at
 // changes whenever a column other than last_seen_scan_id does: a touch

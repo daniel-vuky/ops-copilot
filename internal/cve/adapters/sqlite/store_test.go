@@ -22,13 +22,12 @@ var (
 	t1 = time.Date(2026, 12, 9, 6, 0, 0, 0, time.UTC)
 	t2 = time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC)
 	t3 = time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
-	// storeNow is the store's clock in these tests (SetReopened's
-	// updated_at).
-	storeNow = time.Date(2026, 12, 11, 9, 30, 0, 0, time.UTC)
+	// reopenAt is the time the tests reopen findings at.
+	reopenAt = time.Date(2026, 12, 11, 9, 30, 0, 0, time.UTC)
 )
 
 // openStore opens a database with the embedded migrations in a temp dir
-// and returns it with a store on it whose clock reads storeNow.
+// and returns it with a store on it.
 func openStore(t *testing.T) (*platformsqlite.DB, *Store) {
 	t.Helper()
 	db, err := platformsqlite.Open(t.Context(), platformsqlite.Options{
@@ -44,9 +43,7 @@ func openStore(t *testing.T) (*platformsqlite.DB, *Store) {
 			t.Errorf("Close: %v", err)
 		}
 	})
-	st := NewStore(db)
-	st.now = func() time.Time { return storeNow }
-	return db, st
+	return db, NewStore(db)
 }
 
 // mustWrite runs fn in its own Write and fails the test on error.
@@ -275,10 +272,12 @@ func TestWritesNeedAWrite(t *testing.T) {
 		"Apply": func() error {
 			return st.Apply(ctx, 1, t1, cve.Changes{New: map[int64]map[cve.Severity]int{}})
 		},
-		"ReplaceBriefings": func() error { return st.ReplaceBriefings(ctx, nil, t1) },
-		"LatestOK":         func() error { _, _, err := st.LatestOK(ctx); return err },
-		"SetIgnored":       func() error { return st.SetIgnored(ctx, 1, t1, "dev@example.com", "unused") },
-		"SetReopened":      func() error { return st.SetReopened(ctx, 1, cve.Open, nil) },
+		"ReplaceBriefings": func() error {
+			return st.ReplaceBriefings(ctx, []cve.Briefing{{Slug: "x", Title: "x", ReviewedAt: t1}}, t1)
+		},
+		"LatestOK":    func() error { _, _, err := st.LatestOK(ctx); return err },
+		"SetIgnored":  func() error { return st.SetIgnored(ctx, 1, t1, "dev@example.com", "unused") },
+		"SetReopened": func() error { return st.SetReopened(ctx, 1, cve.Open, nil, reopenAt) },
 	}
 	for name, call := range calls {
 		if err := call(); !errors.Is(err, store.ErrNoWriteTx) {
@@ -364,7 +363,7 @@ func TestSetIgnoredAndSetReopened(t *testing.T) {
 	}
 	setReopened := func(state cve.State, resolvedAt *time.Time) {
 		t.Helper()
-		mustWrite(t, db, func(ctx context.Context) error { return st.SetReopened(ctx, id, state, resolvedAt) })
+		mustWrite(t, db, func(ctx context.Context) error { return st.SetReopened(ctx, id, state, resolvedAt, reopenAt) })
 	}
 
 	setIgnored(t2, "dev@example.com", "Not reachable from the web.")
@@ -384,8 +383,8 @@ func TestSetIgnoredAndSetReopened(t *testing.T) {
 		v.IgnoreReason != "" {
 		t.Errorf("after SetReopened(resolved): %+v", v)
 	}
-	if n := queryInt(t, db, "SELECT updated_at FROM cve_findings WHERE id = ?", id); n != storeNow.UnixMilli() {
-		t.Errorf("updated_at = %d, want the store's clock %d", n, storeNow.UnixMilli())
+	if n := queryInt(t, db, "SELECT updated_at FROM cve_findings WHERE id = ?", id); n != reopenAt.UnixMilli() {
+		t.Errorf("updated_at = %d, want the reopen time %d", n, reopenAt.UnixMilli())
 	}
 
 	// Ignore keeps resolved_at; reopen to open clears it.
@@ -403,13 +402,19 @@ func TestSetIgnoredAndSetReopened(t *testing.T) {
 	}
 
 	bad := map[string]func(ctx context.Context) error{
-		"ignore with no reason":     func(ctx context.Context) error { return st.SetIgnored(ctx, id, t3, "dev@example.com", "") },
-		"ignore with no member":     func(ctx context.Context) error { return st.SetIgnored(ctx, id, t3, "", "x") },
-		"ignore at the zero time":   func(ctx context.Context) error { return st.SetIgnored(ctx, id, time.Time{}, "a@example.com", "x") },
-		"reopen open with a time":   func(ctx context.Context) error { return st.SetReopened(ctx, id, cve.Open, &resolved) },
-		"reopen resolved, no time":  func(ctx context.Context) error { return st.SetReopened(ctx, id, cve.Resolved, nil) },
-		"reopen to ignored":         func(ctx context.Context) error { return st.SetReopened(ctx, id, cve.Ignored, nil) },
-		"reopen at the zero time":   func(ctx context.Context) error { z := time.Time{}; return st.SetReopened(ctx, id, cve.Resolved, &z) },
+		"ignore with no reason":    func(ctx context.Context) error { return st.SetIgnored(ctx, id, t3, "dev@example.com", "") },
+		"ignore with no member":    func(ctx context.Context) error { return st.SetIgnored(ctx, id, t3, "", "x") },
+		"ignore at the zero time":  func(ctx context.Context) error { return st.SetIgnored(ctx, id, time.Time{}, "a@example.com", "x") },
+		"reopen open with a time":  func(ctx context.Context) error { return st.SetReopened(ctx, id, cve.Open, &resolved, reopenAt) },
+		"reopen resolved, no time": func(ctx context.Context) error { return st.SetReopened(ctx, id, cve.Resolved, nil, reopenAt) },
+		"reopen to ignored":        func(ctx context.Context) error { return st.SetReopened(ctx, id, cve.Ignored, nil, reopenAt) },
+		"reopen at the zero time": func(ctx context.Context) error {
+			z := time.Time{}
+			return st.SetReopened(ctx, id, cve.Resolved, &z, reopenAt)
+		},
+		"reopen with no time": func(ctx context.Context) error {
+			return st.SetReopened(ctx, id, cve.Open, nil, time.Time{})
+		},
 		"ignore an unknown finding": func(ctx context.Context) error { return st.SetIgnored(ctx, id+1, t3, "a@example.com", "x") },
 	}
 	for name, fn := range bad {
@@ -419,7 +424,7 @@ func TestSetIgnoredAndSetReopened(t *testing.T) {
 	}
 	for name, fn := range map[string]func(ctx context.Context) error{
 		"SetIgnored":  func(ctx context.Context) error { return st.SetIgnored(ctx, id+1, t3, "a@example.com", "x") },
-		"SetReopened": func(ctx context.Context) error { return st.SetReopened(ctx, id+1, cve.Open, nil) },
+		"SetReopened": func(ctx context.Context) error { return st.SetReopened(ctx, id+1, cve.Open, nil, reopenAt) },
 	} {
 		if err := db.Write(t.Context(), fn); !errors.Is(err, cve.ErrNotFound) {
 			t.Errorf("%s on an unknown finding: %v, want ErrNotFound", name, err)
@@ -521,10 +526,31 @@ func TestReplaceBriefingsAndLastFetched(t *testing.T) {
 		t.Errorf("LastFetched = %v, want %v", at, t3)
 	}
 
-	if err := db.Write(t.Context(), func(ctx context.Context) error {
-		return st.ReplaceBriefings(ctx, nil, time.Time{})
-	}); err == nil {
-		t.Error("ReplaceBriefings at the zero time succeeded")
+	// Refused inputs fail before any statement and keep the old rows: a
+	// feed that kept no item never empties the stored set (ADR 0018
+	// decision 6).
+	for name, tc := range map[string]struct {
+		bs []cve.Briefing
+		at time.Time
+	}{
+		"no briefing":    {nil, t3},
+		"an empty list":  {[]cve.Briefing{}, t3},
+		"the zero time":  {[]cve.Briefing{{Slug: "x", Title: "x", ReviewedAt: t3}}, time.Time{}},
+		"no reviewed_at": {[]cve.Briefing{{Slug: "x", Title: "x", ReviewedAt: t3}, {Slug: "y", Title: "y"}}, t3},
+	} {
+		got := record(st)
+		if err := db.Write(t.Context(), func(ctx context.Context) error {
+			return st.ReplaceBriefings(ctx, tc.bs, tc.at)
+		}); err == nil {
+			t.Errorf("ReplaceBriefings with %s succeeded", name)
+		}
+		if len(*got) != 0 {
+			t.Errorf("ReplaceBriefings with %s ran %d statements, want 0", name, len(*got))
+		}
+		if n := queryInt(t, db, "SELECT count(*) FROM zero_wire_briefings WHERE slug = 'only'"); n != 1 ||
+			queryInt(t, db, "SELECT count(*) FROM zero_wire_cves") != 1 {
+			t.Errorf("ReplaceBriefings with %s lost the old rows", name)
+		}
 	}
 	// A bad row fails the Write and keeps the old rows.
 	if err := db.Write(t.Context(), func(ctx context.Context) error {

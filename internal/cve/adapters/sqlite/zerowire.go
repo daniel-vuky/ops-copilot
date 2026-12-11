@@ -43,10 +43,21 @@ const (
 
 // ReplaceBriefings implements cve.Repository (ADR 0018 decision 8): it
 // deletes every stored briefing and CVE, then inserts bs and their CVE
-// ids in statements of at most batchSize rows, in the caller's Write.
+// ids in statements of at most batchSize rows, in the caller's Write. An
+// empty bs, a zero fetchedAt or a briefing without reviewed_at is refused
+// before any statement, so a feed that kept no item never empties the
+// stored set (ADR 0018 decision 6).
 func (s *Store) ReplaceBriefings(ctx context.Context, bs []cve.Briefing, fetchedAt time.Time) error {
 	if fetchedAt.IsZero() {
 		return errors.New("cve store: replace briefings: fetchedAt must be set")
+	}
+	if len(bs) == 0 {
+		return errors.New("cve store: replace briefings: no briefing to store")
+	}
+	for _, b := range bs {
+		if b.ReviewedAt.IsZero() {
+			return errors.New("cve store: replace briefings: a briefing has no reviewed_at")
+		}
 	}
 	q, err := s.writeTx(ctx)
 	if err != nil {
@@ -64,9 +75,6 @@ func (s *Store) ReplaceBriefings(ctx context.Context, bs []cve.Briefing, fetched
 		batch := bs[start:min(start+batchSize, len(bs))]
 		args := make([]any, 0, 4*len(batch))
 		for _, b := range batch {
-			if b.ReviewedAt.IsZero() {
-				return errors.New("cve store: replace briefings: a briefing has no reviewed_at")
-			}
 			args = append(args, b.Slug, b.Title, b.ReviewedAt, fetchedAt)
 			for _, id := range b.CVEs {
 				pairs = append(pairs, pair{id, b.Slug})

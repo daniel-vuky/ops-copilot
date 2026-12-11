@@ -71,10 +71,10 @@ FROM cve_findings AS f WHERE `
 // ecosystem and name: two files naming one package of unknown version
 // make one entry.
 const (
-	stackCountsQuery = `SELECT
-	(SELECT count(DISTINCT project_id) FROM stack_packages WHERE ecosystem <> 'Other' AND version <> ''),
-	(SELECT count(*) FROM (SELECT DISTINCT project_id, ecosystem, name, version FROM stack_packages
-		WHERE ecosystem <> 'Other' AND version <> ''))`
+	// stackCountsQuery counts projects and queries in one pass over the
+	// distinct queried packages.
+	stackCountsQuery = `SELECT count(DISTINCT project_id), count(*) FROM (SELECT DISTINCT project_id, ecosystem, name,
+	version FROM stack_packages WHERE ecosystem <> 'Other' AND version <> '')`
 	notScannedTotalQuery = `SELECT count(*) FROM (SELECT DISTINCT project_id, ecosystem, name FROM stack_packages
 	WHERE ecosystem = 'Other' OR version = '')`
 	notScannedQuery = `SELECT n.project_id, p.name, n.ecosystem, n.name

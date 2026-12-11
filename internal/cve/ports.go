@@ -66,9 +66,9 @@ type Repository interface {
 	LatestOK(ctx context.Context) (int64, bool, error)
 	// SetIgnored marks finding id ignored at at by by, with reason.
 	SetIgnored(ctx context.Context, id int64, at time.Time, by, reason string) error
-	// SetReopened sets finding id to state, clearing its ignore columns,
-	// with resolvedAt as its resolved_at (nil for NULL).
-	SetReopened(ctx context.Context, id int64, state State, resolvedAt *time.Time) error
+	// SetReopened sets finding id to state at time at, clearing its
+	// ignore columns, with resolvedAt as its resolved_at (nil for NULL).
+	SetReopened(ctx context.Context, id int64, state State, resolvedAt *time.Time, at time.Time) error
 
 	// FindingByID returns finding id, with its Zero Wire mark when
 	// zeroWire is true.
