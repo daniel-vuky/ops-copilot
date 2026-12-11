@@ -26,6 +26,18 @@ func chatURL(tail, query string) string {
 	return "https://chat.googleapis.com/v1/spaces/" + tail + "?" + query
 }
 
+// longSMTPHost returns a host name of exactly n bytes made of 63-byte
+// labels of "a" and a shorter last label, ending in ".com".
+func longSMTPHost(n int) string {
+	var b strings.Builder
+	for b.Len()+64+4 < n {
+		b.WriteString(strings.Repeat("a", 63) + ".")
+	}
+	b.WriteString(strings.Repeat("b", n-b.Len()-4))
+	b.WriteString(".com")
+	return b.String()
+}
+
 func TestLoadNotificationsUnset(t *testing.T) {
 	t.Parallel()
 
@@ -118,6 +130,35 @@ func TestLoadSMTPAccepted(t *testing.T) {
 			host: "192.0.2.25", port: 587, tls: "starttls", from: validSMTPFrom,
 		},
 		{
+			name: "IPv6 literal stored in canonical form",
+			env:  map[string]string{"SMTP_HOST": "2001:DB8::1", "SMTP_FROM": validSMTPFrom},
+			host: "2001:db8::1", port: 587, tls: "starttls", from: validSMTPFrom,
+		},
+		{
+			name: "tls matched ignoring case",
+			env:  map[string]string{"SMTP_HOST": validSMTPHost, "SMTP_TLS": "TLS", "SMTP_FROM": validSMTPFrom},
+			host: validSMTPHost, port: 465, tls: "tls", from: validSMTPFrom,
+		},
+		{
+			name: "single-label host",
+			env:  map[string]string{"SMTP_HOST": "mailrelay", "SMTP_FROM": validSMTPFrom},
+			host: "mailrelay", port: 587, tls: "starttls", from: validSMTPFrom,
+		},
+		{
+			name: "host of 253 bytes with labels of 63",
+			env:  map[string]string{"SMTP_HOST": longSMTPHost(253), "SMTP_FROM": validSMTPFrom},
+			host: longSMTPHost(253), port: 587, tls: "starttls", from: validSMTPFrom,
+		},
+		{
+			name: "password with spaces and non-ASCII",
+			env: map[string]string{
+				"SMTP_HOST": validSMTPHost, "SMTP_FROM": validSMTPFrom,
+				"SMTP_USERNAME": validSMTPUser, "SMTP_PASSWORD": "correct horse ñ battery",
+			},
+			host: validSMTPHost, port: 587, tls: "starttls", from: validSMTPFrom,
+			username: validSMTPUser, password: "correct horse ñ battery",
+		},
+		{
 			name: "from lower-cased",
 			env:  map[string]string{"SMTP_HOST": validSMTPHost, "SMTP_FROM": "Ops@Example.com"},
 			host: validSMTPHost, port: 587, tls: "starttls", from: "ops@example.com",
@@ -175,12 +216,35 @@ func TestLoadSMTPRejected(t *testing.T) {
 		value string // the raw value that must not appear in the error
 	}{
 		{"tls none", base(map[string]string{"SMTP_TLS": "none"}), "SMTP_TLS", "none"},
-		{"tls ssl", base(map[string]string{"SMTP_TLS": "ssl"}), "SMTP_TLS", "ssl"},
-		{"port 0", base(map[string]string{"SMTP_PORT": "0"}), "SMTP_PORT", "0"},
+		{"tls plaintext", base(map[string]string{"SMTP_TLS": "plaintext"}), "SMTP_TLS", "plaintext"},
+		// "0" is too short to prove it is not echoed; the 70000 row does.
+		{"port 0", base(map[string]string{"SMTP_PORT": "0"}), "SMTP_PORT", ""},
 		{"port 65536", base(map[string]string{"SMTP_PORT": "65536"}), "SMTP_PORT", "65536"},
+		{"port 70000", base(map[string]string{"SMTP_PORT": "70000"}), "SMTP_PORT", "70000"},
 		{"port abc", base(map[string]string{"SMTP_PORT": "abc"}), "SMTP_PORT", "abc"},
-		{"port signed", base(map[string]string{"SMTP_PORT": "+587"}), "SMTP_PORT", "+587"},
-		{"negative port with tls", base(map[string]string{"SMTP_TLS": "tls", "SMTP_PORT": "-1"}), "SMTP_PORT", "-1"},
+		{"port service name", base(map[string]string{"SMTP_PORT": "submission"}), "SMTP_PORT", "submission"},
+		{"port signed", base(map[string]string{"SMTP_PORT": "+2526"}), "SMTP_PORT", "+2526"},
+		{"negative port with tls", base(map[string]string{"SMTP_TLS": "tls", "SMTP_PORT": "-4242"}), "SMTP_PORT", "-4242"},
+		{
+			"username with CRLF",
+			base(map[string]string{"SMTP_USERNAME": "mailer\r\nRCPT", "SMTP_PASSWORD": validSMTPPassword}),
+			"SMTP_USERNAME", "mailer\r\nRCPT",
+		},
+		{
+			"username with DEL",
+			base(map[string]string{"SMTP_USERNAME": "mailer\x7f", "SMTP_PASSWORD": validSMTPPassword}),
+			"SMTP_USERNAME", "mailer\x7f",
+		},
+		{
+			"password with trailing newline",
+			base(map[string]string{"SMTP_USERNAME": validSMTPUser, "SMTP_PASSWORD": validSMTPPassword + "\n"}),
+			"SMTP_PASSWORD", validSMTPPassword,
+		},
+		{
+			"password with NUL",
+			base(map[string]string{"SMTP_USERNAME": validSMTPUser, "SMTP_PASSWORD": "example\x00" + validSMTPPassword}),
+			"SMTP_PASSWORD", "example\x00" + validSMTPPassword,
+		},
 		{
 			"username without password",
 			base(map[string]string{"SMTP_USERNAME": validSMTPUser}),
@@ -191,8 +255,8 @@ func TestLoadSMTPRejected(t *testing.T) {
 			base(map[string]string{"SMTP_PASSWORD": validSMTPPassword}),
 			"SMTP_USERNAME", validSMTPPassword,
 		},
-		{"port without host", map[string]string{"SMTP_PORT": "587"}, "SMTP_HOST", "587"},
-		{"tls without host", map[string]string{"SMTP_TLS": "tls"}, "SMTP_HOST", "tls"},
+		{"port without host", map[string]string{"SMTP_PORT": "2525"}, "SMTP_HOST", "2525"},
+		{"tls without host", map[string]string{"SMTP_TLS": "plaintext"}, "SMTP_HOST", "plaintext"},
 		{"username without host", map[string]string{"SMTP_USERNAME": validSMTPUser}, "SMTP_HOST", validSMTPUser},
 		{
 			"password without host",
@@ -217,6 +281,13 @@ func TestLoadSMTPRejected(t *testing.T) {
 		{"host with underscore", base(map[string]string{"SMTP_HOST": "mail_relay.example.com"}), "SMTP_HOST", "mail_relay.example.com"},
 		{"host with trailing dot", base(map[string]string{"SMTP_HOST": "mail.example.com."}), "SMTP_HOST", "mail.example.com."},
 		{"host with scheme", base(map[string]string{"SMTP_HOST": "smtp://mail.example.com"}), "SMTP_HOST", "smtp://mail.example.com"},
+		{"host with empty label", base(map[string]string{"SMTP_HOST": "mail..example.com"}), "SMTP_HOST", "mail..example.com"},
+		{"host numeric not an IP", base(map[string]string{"SMTP_HOST": "999.1.1.1"}), "SMTP_HOST", "999.1.1.1"},
+		{"host short numeric", base(map[string]string{"SMTP_HOST": "10.1.2"}), "SMTP_HOST", "10.1.2"},
+		{"host label with leading hyphen", base(map[string]string{"SMTP_HOST": "mail.-example.com"}), "SMTP_HOST", "mail.-example.com"},
+		{"host label of 64", base(map[string]string{"SMTP_HOST": strings.Repeat("a", 64) + ".example.com"}), "SMTP_HOST", strings.Repeat("a", 64)},
+		{"host of 254 bytes", base(map[string]string{"SMTP_HOST": longSMTPHost(254)}), "SMTP_HOST", longSMTPHost(254)},
+		{"host of 5000 bytes", base(map[string]string{"SMTP_HOST": strings.Repeat("a", 5000)}), "SMTP_HOST", strings.Repeat("a", 5000)},
 		{"host non-ASCII", base(map[string]string{"SMTP_HOST": "mäil.example.com"}), "SMTP_HOST", "mäil.example.com"},
 	}
 	for _, tt := range tests {
@@ -256,16 +327,32 @@ func TestLoadSMTPWithoutHostReportsOnce(t *testing.T) {
 func TestLoadChatAccepted(t *testing.T) {
 	t.Parallel()
 
+	a64 := strings.Repeat("a", 64)
 	tests := []struct {
-		name, in, space string
+		name, in, space, want string
 	}{
-		{"canonical", validChatURL, "AAAA_b-1"},
-		{"upper-case scheme and host", "HTTPS://CHAT.GOOGLEAPIS.COM/v1/spaces/AAAA_b-1/messages?key=k&token=t", "AAAA_b-1"},
-		{"explicit port 443", "https://chat.googleapis.com:443/v1/spaces/AAAA_b-1/messages?key=k&token=t", "AAAA_b-1"},
-		{"token before key", chatURL("AAAA/messages", "token=t&key=k"), "AAAA"},
-		{"percent-encoded token", chatURL("AAAA/messages", "key=k&token=abc%3D"), "AAAA"},
-		{"space of 64", chatURL(strings.Repeat("a", 64)+"/messages", "key=k&token=t"), strings.Repeat("a", 64)},
-		{"space of 1", chatURL("Z/messages", "key=k&token=t"), "Z"},
+		{"canonical", validChatURL, "AAAA_b-1", validChatURL},
+		{
+			"upper-case scheme and host", "HTTPS://CHAT.GOOGLEAPIS.COM/v1/spaces/AAAA_b-1/messages?key=k&token=t",
+			"AAAA_b-1", validChatURL,
+		},
+		{
+			"explicit port 443", "https://chat.googleapis.com:443/v1/spaces/AAAA_b-1/messages?key=k&token=t",
+			"AAAA_b-1", validChatURL,
+		},
+		{"token before key", chatURL("AAAA/messages", "token=t&key=k"), "AAAA", chatURL("AAAA/messages", "key=k&token=t")},
+		{
+			"percent-encoded token", chatURL("AAAA/messages", "key=k&token=abc%3D"),
+			"AAAA", chatURL("AAAA/messages", "key=k&token=abc%3D"),
+		},
+		{
+			"needlessly encoded key", chatURL("AAAA/messages", "key=%6B&token=t"),
+			"AAAA", chatURL("AAAA/messages", "key=k&token=t"),
+		},
+		{"trailing ampersand", chatURL("AAAA/messages", "key=k&token=t&"), "AAAA", chatURL("AAAA/messages", "key=k&token=t")},
+		{"empty pairs", chatURL("AAAA/messages", "&&key=k&token=t"), "AAAA", chatURL("AAAA/messages", "key=k&token=t")},
+		{"space of 64", chatURL(a64+"/messages", "key=k&token=t"), a64, chatURL(a64+"/messages", "key=k&token=t")},
+		{"space of 1", chatURL("Z/messages", "key=k&token=t"), "Z", chatURL("Z/messages", "key=k&token=t")},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -283,16 +370,10 @@ func TestLoadChatAccepted(t *testing.T) {
 			if cfg.GoogleChatSpace != tt.space {
 				t.Errorf("GoogleChatSpace = %q, want %q", cfg.GoogleChatSpace, tt.space)
 			}
-			// The stored URL always targets the canonical host on the
-			// default port, with the query as given.
-			got := cfg.GoogleChatWebhookURL.Reveal()
-			wantPrefix := "https://chat.googleapis.com/v1/spaces/" + tt.space + "/messages?"
-			if !strings.HasPrefix(got, wantPrefix) {
-				t.Errorf("GoogleChatWebhookURL = %q, want prefix %q", got, wantPrefix)
-			}
-			_, query, _ := strings.Cut(tt.in, "?")
-			if !strings.HasSuffix(got, "?"+query) {
-				t.Errorf("GoogleChatWebhookURL = %q, want query %q", got, query)
+			// The stored URL is rebuilt: the canonical host on the default
+			// port, then key and token in that order, re-encoded.
+			if got := cfg.GoogleChatWebhookURL.Reveal(); got != tt.want {
+				t.Errorf("GoogleChatWebhookURL = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -342,6 +423,11 @@ func TestLoadChatRejected(t *testing.T) {
 		{"holds a newline", chatURL(tail, query) + "\n"},
 		{"holds a tab", chatURL(tail, "key=k\t&token=t")},
 		{"holds a non-ASCII byte", chatURL("AAAÄ/messages", query)},
+		{"host decoding to a non-ASCII letter", "https://chat.googleapi%C5%BF.com/v1/spaces/AAAA/messages?" + query},
+		{"key decoding to NUL", chatURL(tail, "key=%00&token=t")},
+		{"token decoding to a newline", chatURL(tail, "key=k&token=%0A")},
+		{"token decoding to a space", chatURL(tail, "key=k&token=a+b")},
+		{"token decoding to non-ASCII", chatURL(tail, "key=k&token=%C3%A9")},
 		{"opaque", "https:chat.googleapis.com/v1/spaces/AAAA/messages?" + query},
 		{"no scheme", "chat.googleapis.com/v1/spaces/AAAA/messages?" + query},
 		{"backslash", "https://chat.googleapis.com\\@evil.example/v1/spaces/AAAA/messages?" + query},
