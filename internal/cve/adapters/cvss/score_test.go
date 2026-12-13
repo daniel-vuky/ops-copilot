@@ -20,14 +20,15 @@ type scoreCase struct {
 // band (ADR 0020 decisions 7 and 23). The vectors and scores are copied
 // from go-cvss v0.6.4's own FIRST-derived test tables
 // ({30,31,40}/*_test.go), with these exceptions:
-//   - the v3.1 9.8 vector is the task's literal; go-cvss's 30/ table has
-//     the same metrics under CVSS:3.0/ as CVE-2020-2931;
+//   - the v3.1 9.8 vector is a common textbook vector; go-cvss's 30/
+//     table has the same metrics under CVSS:3.0/ as CVE-2020-2931;
 //   - the two low v3 vectors are FIRST's SSLv3 POODLE example
 //     (CVE-2014-3566, 3.1 under both v3.0 and v3.1), as those tables hold
 //     no low v3 vector;
 //   - the three "cut" vectors score exactly 9.0, 7.0 and 4.0, so their
-//     band depends on float equality with go-cvss's rounding (scores
-//     verified by probe in review).
+//     band depends on float equality with go-cvss's rounding
+//     (hand-checked against the v3.1 formulas: 8.9305, 6.9215 and 3.9276
+//     before rounding up).
 var bandCases = []scoreCase{
 	{"v3.0 critical CVE-2020-2931", "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 9.8, cve.Critical},
 	{"v3.0 high all-defined", "CVSS:3.0/AV:A/AC:H/PR:L/UI:N/S:C/C:H/I:L/A:L/E:F/RL:U/RC:R/CR:H/IR:M/AR:L/MAV:N/MAC:L/MPR:N/MUI:N/MS:C/MC:H/MI:H/MA:H", 7.1, cve.High},

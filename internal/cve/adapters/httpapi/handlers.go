@@ -38,7 +38,7 @@ const (
 	msgStalled         = "the request took too long or stopped arriving; try again"
 	msgUnreadable      = "the request body could not be read"
 	msgMalformed       = "send one JSON object with reason, a string"
-	msgBadReason       = "the reason must be 1 to 500 characters of text, without control characters"
+	msgBadReason       = "the reason must be 1 to 500 bytes of text on one line, without control characters"
 	msgScanActive      = "a scan is already queued or running"
 	msgInternal        = "internal error"
 )

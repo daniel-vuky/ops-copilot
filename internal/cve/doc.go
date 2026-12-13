@@ -7,11 +7,12 @@
 //
 // It is a domain package: it imports the standard library and non-adapter
 // packages of this module only (ADR 0001 §1), namely internal/stacks,
-// internal/notify and internal/platform/jobs, and never net/http or
-// encoding/xml (ADR 0020 decision 1; internal/archtest enforces it). OSV
-// lives in internal/cve/adapters/osv, CVSS scoring in
-// internal/cve/adapters/cvss (the only importer of go-cvss), the Zero Wire
-// feed in internal/cve/adapters/zerowire, SQLite in
+// internal/notify, internal/platform/clock, internal/platform/jobs and
+// internal/platform/store, and never net/http or encoding/xml (ADR 0020
+// decision 1; internal/archtest enforces it). OSV lives in
+// internal/cve/adapters/osv, CVSS scoring in internal/cve/adapters/cvss
+// (the only importer of go-cvss), the Zero Wire feed in
+// internal/cve/adapters/zerowire, SQLite in
 // internal/cve/adapters/sqlite and HTTP in internal/cve/adapters/httpapi.
 //
 // The rules in this package are pure: Reconcile, BuildCandidates and
