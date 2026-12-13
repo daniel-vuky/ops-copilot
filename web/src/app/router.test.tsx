@@ -42,7 +42,6 @@ describe("routes", () => {
     ["/", "Operate", "Dashboard"],
     ["/investigations", "Operate", "Investigations"],
     ["/investigations/42", "Operate", "Investigation", "42"],
-    ["/cve", "Operate", "CVE"],
     ["/cve/findings/7", "Operate", "CVE finding", "7"],
   ];
 
@@ -58,6 +57,41 @@ describe("routes", () => {
     if (id !== undefined) {
       expect(screen.getByText(id)).toBeInTheDocument();
     }
+  });
+
+  it("/cve renders the CVE screen in the shell", () => {
+    const calls = mockFetch(() => never());
+    const { container } = renderAt("/cve");
+
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("CVE");
+    expect(crumb(container)?.textContent).toBe("Operate");
+    expect(document.title).toBe("CVE · Ops Copilot");
+    expect(screen.getByText("Loading the findings…")).toBeInTheDocument();
+    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
+    expect(calls.map((c) => c.url).sort()).toEqual(["/api/cve/findings", "/api/projects"]);
+  });
+
+  it("/cve/projects/:projectId renders the CVE screen for that project", () => {
+    const calls = mockFetch(() => never());
+    const { container } = renderAt("/cve/projects/3?state=new");
+
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("CVE");
+    expect(crumb(container)?.textContent).toBe("Operate");
+    expect(document.title).toBe("CVE · Ops Copilot");
+    expect(screen.getByText("Loading the findings…")).toBeInTheDocument();
+    expect(calls.map((c) => c.url).sort()).toEqual([
+      "/api/cve/findings?state=new&project=3",
+      "/api/projects",
+    ]);
+  });
+
+  it("/cve/projects/abc renders the CVE screen's not-found message", () => {
+    const calls = mockFetch(() => never());
+    renderAt("/cve/projects/abc");
+
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("CVE");
+    expect(screen.getByText("Project not found")).toBeInTheDocument();
+    expect(calls).toEqual([]);
   });
 
   it("/knowledge renders the Knowledge screen in the shell", () => {
