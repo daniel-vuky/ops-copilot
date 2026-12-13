@@ -229,6 +229,7 @@ describe("Projects list", () => {
     expect(items[4].querySelector(".tag")).toBeNull();
     expect(items[0]).not.toHaveTextContent(/CVE/);
     expect(sent.filter((s) => s.url === "/api/cve/projects")).toHaveLength(1);
+    expect(within(listCard()).queryByText("New CVE counts could not be loaded.")).toBeNull();
   });
 
   it("shows the list without counts when /api/cve/projects fails", async () => {
@@ -238,6 +239,7 @@ describe("Projects list", () => {
     const items = await within(listCard()).findAllByRole("listitem");
     expect(items[1]).toHaveTextContent("atlas-storefront");
     expect(items[1]).not.toHaveTextContent(/CVE/);
+    expect(await within(listCard()).findByText("New CVE counts could not be loaded.")).toBeInTheDocument();
     expect(within(listCard()).queryByRole("alert")).toBeNull();
   });
 

@@ -48,8 +48,8 @@ function StateCard({ title, body }: { title: string; body?: string }) {
  * new-project form). Below the editor of an existing project other than
  * "Unassigned" sits its "Declared stack" section (UC-14, ADR 0016 §16), a
  * sibling of the form so nothing in it submits the project. Each row shows
- * its count of new CVE findings (ADR 0020 decision 19); when that count
- * cannot be loaded the list is shown without it.
+ * its count of new CVE findings (ADR 0020 decision 19); when the counts
+ * cannot be loaded the list is shown without them and a quiet line says so.
  */
 export function Projects() {
   const { user } = useUser();
@@ -146,6 +146,7 @@ export function Projects() {
         selectedId={selectedId}
         onNew={() => setParams({ project: "new" })}
         newCves={newCves}
+        newCvesFailed={cveCounts.isError && cveData === undefined}
       />
       <div className="stack" onDragOver={cancelDrag} onDrop={cancelDrag}>
         {editor}

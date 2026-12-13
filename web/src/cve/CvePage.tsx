@@ -16,7 +16,7 @@ import {
   cvePagePath,
   formatDateTime,
   notScannedNote,
-  parseProjectId,
+  parsePathId,
   readListFilter,
   scanPill,
   severities,
@@ -57,7 +57,7 @@ export function CvePage() {
   if (projectId === undefined) {
     return <CveScreen project={null} />;
   }
-  const project = parseProjectId(projectId);
+  const project = parsePathId(projectId);
   if (project === null) {
     return <ProjectNotFound />;
   }

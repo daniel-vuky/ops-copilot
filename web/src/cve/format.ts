@@ -108,8 +108,8 @@ export function severityClass(severity: string): string {
   return (severities as readonly string[]).includes(severity) ? `sev sev-${severity}` : "sev";
 }
 
-/** parseProjectId reads a project id from the route: a canonical positive decimal, or null. */
-export function parseProjectId(s: string | undefined): number | null {
+/** parsePathId reads an id from the route: a canonical positive decimal, or null. */
+export function parsePathId(s: string | undefined): number | null {
   if (s === undefined || !/^[1-9][0-9]*$/.test(s)) {
     return null;
   }

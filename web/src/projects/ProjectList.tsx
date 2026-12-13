@@ -22,6 +22,8 @@ export type ProjectListProps = {
    * no count is shown.
    */
   newCves?: ReadonlyMap<number, number>;
+  /** newCvesFailed is true when the counts could not be loaded; a quiet line says so under the list. */
+  newCvesFailed?: boolean;
 };
 
 /** plural is n followed by word, with an s unless n is 1. */
@@ -41,7 +43,15 @@ function plural(n: number, word: string) {
  * "N new CVE(s)" (ADR 0020 decision 19), and the "New project" button. Each
  * row links to ?project=<id>; names are always rendered as text.
  */
-export function ProjectList({ projects, loadError, onRetry, selectedId, onNew, newCves }: ProjectListProps) {
+export function ProjectList({
+  projects,
+  loadError,
+  onRetry,
+  selectedId,
+  onNew,
+  newCves,
+  newCvesFailed = false,
+}: ProjectListProps) {
   const titleId = useId();
   const count = projects?.filter((p) => !p.builtin).length;
 
@@ -67,37 +77,40 @@ export function ProjectList({ projects, loadError, onRetry, selectedId, onNew, n
     );
   } else {
     body = (
-      <ul className="list oc-pj-list">
-        {projects.map((p) => {
-          const selected = p.id === selectedId;
-          const cves = p.builtin ? 0 : (newCves?.get(p.id) ?? 0);
-          return (
-            <li key={p.id}>
-              <Link
-                className={selected ? "li li-sel" : "li"}
-                to={`/projects?project=${p.id}`}
-                aria-current={selected ? "page" : undefined}
-              >
-                <span className="grow oc-pj-row">
-                  <span className="strong oc-pj-name">{p.name}</span>
-                  <span className="small muted">
-                    {p.builtin ? (
-                      "Alerts that match no project · no repositories"
-                    ) : (
-                      <>
-                        {plural(p.newrelic_app_count, "New Relic app")} ·{" "}
-                        {plural(p.resource_group_count, "resource group")}
-                      </>
-                    )}
+      <>
+        <ul className="list oc-pj-list">
+          {projects.map((p) => {
+            const selected = p.id === selectedId;
+            const cves = p.builtin ? 0 : (newCves?.get(p.id) ?? 0);
+            return (
+              <li key={p.id}>
+                <Link
+                  className={selected ? "li li-sel" : "li"}
+                  to={`/projects?project=${p.id}`}
+                  aria-current={selected ? "page" : undefined}
+                >
+                  <span className="grow oc-pj-row">
+                    <span className="strong oc-pj-name">{p.name}</span>
+                    <span className="small muted">
+                      {p.builtin ? (
+                        "Alerts that match no project · no repositories"
+                      ) : (
+                        <>
+                          {plural(p.newrelic_app_count, "New Relic app")} ·{" "}
+                          {plural(p.resource_group_count, "resource group")}
+                        </>
+                      )}
+                    </span>
                   </span>
-                </span>
-                {p.builtin && <span className="tag">{plural(p.alert_count, "alert")}</span>}
-                {cves > 0 && <span className="tag">{plural(cves, "new CVE")}</span>}
-              </Link>
-            </li>
-          );
-        })}
-      </ul>
+                  {p.builtin && <span className="tag">{plural(p.alert_count, "alert")}</span>}
+                  {cves > 0 && <span className="tag">{plural(cves, "new CVE")}</span>}
+                </Link>
+              </li>
+            );
+          })}
+        </ul>
+        {newCvesFailed && <p className="small muted oc-doc-msg">New CVE counts could not be loaded.</p>}
+      </>
     );
   }
 

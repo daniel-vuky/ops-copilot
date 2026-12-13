@@ -4,7 +4,7 @@ import {
   cvePagePath,
   notScannedNote,
   osvLink,
-  parseProjectId,
+  parsePathId,
   readListFilter,
   scanPill,
   sourceLabel,
@@ -128,19 +128,19 @@ describe("sourceLabel", () => {
   });
 });
 
-describe("parseProjectId", () => {
+describe("parsePathId", () => {
   it.each([
     ["3", 3],
     ["42", 42],
     ["9007199254740991", 9007199254740991],
   ])("reads %s", (s, want) => {
-    expect(parseProjectId(s)).toBe(want);
+    expect(parsePathId(s)).toBe(want);
   });
 
   it.each([[undefined], [""], ["0"], ["03"], ["-1"], ["+1"], ["1e3"], ["abc"], ["1.0"], ["9007199254740993"]])(
     "refuses %j",
     (s) => {
-      expect(parseProjectId(s)).toBeNull();
+      expect(parsePathId(s)).toBeNull();
     },
   );
 });

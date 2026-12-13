@@ -5,7 +5,7 @@ import { ApiError, errorText } from "../api/client";
 import type { CveFinding, CveFindingChange, CveFindingResponse } from "../api/types";
 import { findingQueryKey, useCveFinding, useReopenFinding } from "./api";
 import { AdvisoryId } from "./FindingsTable";
-import { formatDateTime, parseProjectId, severityClass, sourceLabel, stateLabel } from "./format";
+import { formatDateTime, parsePathId, severityClass, sourceLabel, stateLabel } from "./format";
 import { IgnoreDialog } from "./IgnoreDialog";
 import { ZeroWireChip } from "./ZeroWireChip";
 
@@ -40,7 +40,7 @@ function FindingNotFound() {
  */
 export function FindingPage() {
   const { findingId } = useParams();
-  const id = parseProjectId(findingId);
+  const id = parsePathId(findingId);
   const loaded = useCveFinding(id ?? 0, id !== null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const retried = useRef(false);
@@ -84,7 +84,7 @@ export function FindingPage() {
       </section>
     );
   }
-  return <FindingCard data={data} headingRef={headingRef} />;
+  return <FindingCard key={data.finding.id} data={data} headingRef={headingRef} />;
 }
 
 /** FindingCardProps feed the card of a loaded finding. */
@@ -97,8 +97,9 @@ type FindingCardProps = {
  * FindingCard shows a loaded finding and its action: Ignore (from open or
  * resolved) opens the reason dialog, Reopen (from ignored) acts at once.
  * The action is one button whose label follows the state, so focus stays
- * on it across an ignore or a reopen. Each answer replaces the cached
- * finding at once; every CVE query is then refetched.
+ * on it across an ignore or a reopen. Every CVE query is refetched after
+ * each write, and the page shows the refetched finding; only when that
+ * refetch fails does the write's own answer replace the cached finding.
  */
 function FindingCard({ data, headingRef }: FindingCardProps) {
   const f = data.finding;
@@ -122,9 +123,13 @@ function FindingCard({ data, headingRef }: FindingCardProps) {
     }
   }, [ignoring]);
 
-  /** show puts the answer of an ignore or a reopen in the cache, so the page follows it at once. */
+  /** show puts the answer in the cache when the refetch after the write failed; a refetch that succeeded is newer and stays. */
   function show(change: CveFindingChange) {
-    queryClient.setQueryData<CveFindingResponse>(findingQueryKey(f.id), (old) =>
+    const key = findingQueryKey(f.id);
+    if (queryClient.getQueryState(key)?.status !== "error") {
+      return;
+    }
+    queryClient.setQueryData<CveFindingResponse>(key, (old) =>
       old === undefined ? old : { ...old, display_tz: change.display_tz, finding: change.finding },
     );
   }

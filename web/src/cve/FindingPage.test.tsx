@@ -325,12 +325,17 @@ describe("FindingPage actions", () => {
       state: "ignored",
       ignored: { by: "ada.lovelace@example.com", at: "2026-12-06T03:00:00Z", reason: "Dev only" },
     });
+    // The POST answer differs from the refetched finding, so the test sees which one the page keeps.
+    const posted = finding({
+      state: "ignored",
+      ignored: { by: "posted@example.com", at: "2026-12-06T03:00:00Z", reason: "Dev only" },
+    });
     let done = false;
     const sent = serve({
       "GET /api/cve/findings/7": () => json(200, answer(done ? ignored : finding())),
       "POST /api/cve/findings/7/ignore": () => {
         done = true;
-        return json(200, { display_tz: "Asia/Ho_Chi_Minh", finding: ignored });
+        return json(200, { display_tz: "Asia/Ho_Chi_Minh", finding: posted });
       },
     });
     renderFinding();
@@ -357,6 +362,8 @@ describe("FindingPage actions", () => {
     expect(await screen.findByText("GHSA-4x6r-9c2m-77qp ignored.")).toBeInTheDocument();
     expect(value(card, "State").textContent).toBe("Ignored");
     expect(value(card, "Reason").textContent).toBe("Dev only");
+    // The refetched finding is newer than the POST answer and stays.
+    expect(value(card, "Ignored by").textContent).toBe("ada.lovelace@example.com");
     const reopen = within(card).getByRole("button", { name: "Reopen" });
     await waitFor(() => expect(reopen).toHaveFocus());
     await waitFor(() => expect(sent.filter((s) => s.url === "/api/cve/findings/7")).toHaveLength(2));

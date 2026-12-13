@@ -40,8 +40,9 @@ export type IgnoreDialogProps = {
  * IgnoreDialog asks for the reason to ignore a finding (ADR 0001 §11, ADR
  * 0020 decision 18) and posts it. Focus starts on the reason, a one-line
  * field (the server refuses line breaks and other Cc, Cf, Zl and Zp
- * characters), so Enter submits. A blank, too long or multi-line reason is shown next to it, which takes focus again; a refusal
- * from the server is shown above the buttons. While the request is in
+ * characters), so Enter submits. A blank, too long or multi-line reason is
+ * shown next to it, which takes focus again; a refusal from the server is
+ * shown above the buttons. While the request is in
  * flight nothing can be changed or cancelled, so the answer is never lost.
  * Every CVE query is refetched once it settles. The caller returns focus
  * once the dialog has gone.
