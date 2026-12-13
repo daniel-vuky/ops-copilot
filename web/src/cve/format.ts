@@ -198,7 +198,7 @@ export function notScannedNote(stack: CveStack): NotScannedNote | null {
   }
   const more = total - stack.not_scanned.length;
   if (more > 0) {
-    lines.push(`And ${more} more are not listed here.`);
+    lines.push(more === 1 ? "And 1 more is not listed here." : `And ${more} more are not listed here.`);
   }
   lines.push("They stay listed in Projects for reference.");
   return { title, lines };

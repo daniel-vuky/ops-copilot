@@ -37,6 +37,8 @@ export type FindingsTableProps = {
   displayTZ: string;
   state: CveListState;
   zeroWire: boolean;
+  /** loading is true while the rows are a previous filter's, shown until this one's answer arrives. */
+  loading?: boolean;
   /** busyId is the finding whose reopen is in flight, if any. */
   busyId: number | null;
   /** onIgnore opens the ignore dialog for f; button is the control to give focus back to. */
@@ -58,6 +60,7 @@ export function FindingsTable({
   displayTZ,
   state,
   zeroWire,
+  loading = false,
   busyId,
   onIgnore,
   onReopen,
@@ -84,7 +87,7 @@ export function FindingsTable({
           {findings.length === 0 && (
             <tr>
               <td colSpan={9} className="small muted">
-                {emptyText(state, zeroWire)}
+                {loading ? "Loading the findings…" : emptyText(state, zeroWire)}
               </td>
             </tr>
           )}

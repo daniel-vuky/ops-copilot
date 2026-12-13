@@ -232,4 +232,9 @@ describe("notScannedNote", () => {
     expect(note?.lines[0]).toContain("pkg-0, pkg-1,");
     expect(note?.lines[0]).toContain("pkg-48 and pkg-49 on atlas-storefront.");
   });
+
+  it("says one more in the singular", () => {
+    const note = notScannedNote(stack([entry()], 2));
+    expect(note?.lines).toContain("And 1 more is not listed here.");
+  });
 });

@@ -81,16 +81,20 @@ function ScanCard({ first }: { first: CveFindingsResponse }) {
   const pill = scanPill(scan);
   const mutation = useScanNow();
   const [problem, setProblem] = useState<string | null>(null);
+  // conflict is a 409: its sentence is shown only while that scan is active.
+  const [conflict, setConflict] = useState(false);
 
   function startScan() {
     setProblem(null);
+    setConflict(false);
     mutation.mutate(undefined, {
-      onError: (err) =>
-        setProblem(
-          err instanceof ApiError && err.status === 409
-            ? "A scan is already queued or running"
-            : errorText(err),
-        ),
+      onError: (err) => {
+        if (err instanceof ApiError && err.status === 409) {
+          setConflict(true);
+        } else {
+          setProblem(errorText(err));
+        }
+      },
     });
   }
 
@@ -136,6 +140,7 @@ function ScanCard({ first }: { first: CveFindingsResponse }) {
         </div>
       </div>
       <div className="small oc-cve-status" role="status">
+        {conflict && scan.active && <p>A scan is already queued or running</p>}
         {problem !== null && <p>{problem}</p>}
       </div>
     </section>
@@ -307,7 +312,11 @@ function CveScreen({ project }: CveScreenProps) {
     setStatus(null);
     setProblem(null);
     reopen.mutate(f.id, {
-      onSuccess: () => setStatus(`${f.advisory_id} reopened.`),
+      onSuccess: () => {
+        setStatus(`${f.advisory_id} reopened.`);
+        // The row leaves the Ignored list, so focus goes to the heading.
+        titleRef.current?.focus();
+      },
       onError: (err) => setProblem(`Could not reopen ${f.advisory_id}: ${errorText(err)}`),
     });
   }
@@ -325,7 +334,7 @@ function CveScreen({ project }: CveScreenProps) {
 
       {first.tiles !== undefined && <Tiles tiles={first.tiles} />}
 
-      <section className="glass" aria-labelledby={titleId}>
+      <section className="glass" aria-labelledby={titleId} aria-busy={list.isPlaceholderData ? true : undefined}>
         <div className="card-h">
           <h2 className="card-t oc-cve-title" id={titleId} ref={titleRef} tabIndex={-1}>
             Findings
@@ -389,6 +398,7 @@ function CveScreen({ project }: CveScreenProps) {
           displayTZ={tz}
           state={filter.state}
           zeroWire={filter.zeroWire && first.zero_wire.enabled}
+          loading={list.isPlaceholderData}
           busyId={reopen.isPending ? (reopen.variables ?? null) : null}
           onIgnore={openIgnore}
           onReopen={doReopen}

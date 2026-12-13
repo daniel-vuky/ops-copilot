@@ -244,10 +244,14 @@ describe("CvePage header", () => {
     expect(within(await header()).getByRole("button", { name: "Scan now" })).toBeDisabled();
   });
 
-  it("a 409 says a scan is already queued or running", async () => {
+  it("a 409 says a scan is already queued or running, until that scan ends", async () => {
+    let active = false;
     serve({
-      "POST /api/cve/scan": () =>
-        json(409, { error: { code: "duplicate", message: "a scan is active (test)" } }),
+      "GET /api/cve/findings": () => json(200, list({ scan: { ...list().scan, active } })),
+      "POST /api/cve/scan": () => {
+        active = true;
+        return json(409, { error: { code: "duplicate", message: "a scan is active (test)" } });
+      },
     });
     renderCve();
     const user = userEvent.setup();
@@ -255,6 +259,11 @@ describe("CvePage header", () => {
     await user.click(within(await header()).getByRole("button", { name: "Scan now" }));
 
     expect(await screen.findByText("A scan is already queued or running")).toBeInTheDocument();
+
+    active = false;
+    await act(() => queryClient.invalidateQueries({ queryKey: ["cve"] }));
+    await waitFor(() => expect(screen.queryByText("A scan is already queued or running")).toBeNull());
+    expect(within(await header()).getByText("Scanned")).toHaveClass("pill");
   });
 
   it("shows the server's message for another refusal", async () => {
@@ -654,6 +663,58 @@ describe("CvePage actions", () => {
     expect(listGets(sent)).toEqual(["/api/cve/findings", "/api/cve/findings"]);
   });
 
+  it("says which finding was ignored", async () => {
+    serve({
+      "POST /api/cve/findings/1/ignore": () =>
+        json(200, { display_tz: "UTC", finding: finding({ state: "ignored" }) }),
+    });
+    renderCve();
+    const user = userEvent.setup();
+
+    await user.click(await screen.findByRole("button", { name: "Ignore GHSA-4x6r-9c2m-77qp" }));
+    await user.type(screen.getByLabelText("Reason"), "Dev only");
+    await user.click(screen.getByRole("button", { name: "Ignore finding" }));
+
+    expect(await screen.findByText("GHSA-4x6r-9c2m-77qp ignored.")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "Findings" })).toHaveFocus();
+  });
+
+  it("refuses a reason holding a tab, with no request", async () => {
+    const sent = serve();
+    renderCve();
+    const user = userEvent.setup();
+
+    await user.click(await screen.findByRole("button", { name: "Ignore GHSA-4x6r-9c2m-77qp" }));
+    const dialog = screen.getByRole("dialog");
+    const reason = within(dialog).getByLabelText("Reason");
+    expect(reason.tagName).toBe("INPUT");
+    await user.click(reason);
+    await user.paste("not\treachable");
+    await user.click(within(dialog).getByRole("button", { name: "Ignore finding" }));
+
+    expect(
+      within(dialog).getByText("The reason cannot hold line breaks or control characters."),
+    ).toBeInTheDocument();
+    expect(writes(sent)).toEqual([]);
+  });
+
+  it("Enter in the reason submits it", async () => {
+    const sent = serve({
+      "POST /api/cve/findings/1/ignore": () =>
+        json(200, { display_tz: "UTC", finding: finding({ state: "ignored" }) }),
+    });
+    renderCve();
+    const user = userEvent.setup();
+
+    await user.click(await screen.findByRole("button", { name: "Ignore GHSA-4x6r-9c2m-77qp" }));
+    await user.type(screen.getByLabelText("Reason"), "Dev only{Enter}");
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(writes(sent)).toEqual([
+      { method: "POST", url: "/api/cve/findings/1/ignore", body: { reason: "Dev only" } },
+    ]);
+  });
+
   it("Ignore shows a refusal in the dialog and keeps it open", async () => {
     serve({
       "POST /api/cve/findings/1/ignore": () =>
@@ -701,6 +762,25 @@ describe("CvePage actions", () => {
       expect(writes(sent)).toEqual([{ method: "POST", url: "/api/cve/findings/1/reopen", body: undefined }]),
     );
     await waitFor(() => expect(listGets(sent)).toHaveLength(2));
+    expect(await screen.findByText("GHSA-4x6r-9c2m-77qp reopened.")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "Findings" })).toHaveFocus();
+  });
+
+  it("a failed Reopen says why", async () => {
+    serve({
+      "GET /api/cve/findings?state=ignored": () =>
+        json(200, list({ findings: [finding({ state: "ignored", new: false })] })),
+      "POST /api/cve/findings/1/reopen": () =>
+        json(404, { error: { code: "not_found", message: "gone (test)" } }),
+    });
+    renderCve("/cve?state=ignored");
+    const user = userEvent.setup();
+
+    await user.click(await screen.findByRole("button", { name: "Reopen GHSA-4x6r-9c2m-77qp" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not reopen GHSA-4x6r-9c2m-77qp: gone (test)",
+    );
   });
 
   it("Show more asks for offset=200, appends and keeps the header", async () => {
@@ -731,6 +811,65 @@ describe("CvePage actions", () => {
     expect(await header()).toHaveTextContent("2 projects · 612 packages");
     expect(tile("High")).toHaveTextContent(/^High2open · 2 new$/);
     expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
+  });
+
+  it("a failed Show more offers Retry and keeps the rows", async () => {
+    const firstPage = Array.from({ length: 200 }, (_, i) =>
+      finding({ id: i + 1, advisory_id: `GHSA-a-${i + 1}` }),
+    );
+    let fail = true;
+    serve({
+      "GET /api/cve/findings": () => json(200, list({ findings: firstPage, total: 201 })),
+      "GET /api/cve/findings?offset=200": () => {
+        if (fail) {
+          return json(400, { error: { code: "bad_request", message: "refused (test)" } });
+        }
+        const rest = list({ findings: [finding({ id: 201, advisory_id: "GHSA-b-1" })], total: 201 });
+        delete rest.stack;
+        delete rest.tiles;
+        return json(200, rest);
+      },
+    });
+    renderCve();
+    const user = userEvent.setup();
+
+    expect(await bodyRows()).toHaveLength(200);
+    await user.click(screen.getByRole("button", { name: "Show more" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not load more findings: refused (test)");
+    expect(await bodyRows()).toHaveLength(200);
+    expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
+
+    fail = false;
+    await user.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(async () => expect(await bodyRows()).toHaveLength(201));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("marks the list busy while a new filter loads", async () => {
+    let answer: (r: Response) => void = () => {};
+    serve({
+      "GET /api/cve/findings": () => json(200, list({ findings: [], total: 0 })),
+      "GET /api/cve/findings?state=new": () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve;
+        }),
+    });
+    renderCve();
+    const user = userEvent.setup();
+
+    expect(await screen.findByText("No open findings.")).toBeInTheDocument();
+    await user.click(screen.getByRole("link", { name: "New 2" }));
+
+    expect(await screen.findByText("Loading the findings…")).toBeInTheDocument();
+    expect(screen.queryByText("No new findings.")).toBeNull();
+    expect(screen.queryByText("No open findings.")).toBeNull();
+    expect(screen.getByRole("region", { name: "Findings" })).toHaveAttribute("aria-busy", "true");
+
+    await act(async () => answer(json(200, list({ findings: [], total: 0 }))));
+    expect(await screen.findByText("No new findings.")).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Findings" })).not.toHaveAttribute("aria-busy");
   });
 
   it("shows an error with Retry", async () => {

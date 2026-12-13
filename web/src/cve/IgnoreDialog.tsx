@@ -16,6 +16,9 @@ function checkReason(reason: string): string | null {
   if (trimmed === "") {
     return "Give a reason for ignoring this finding.";
   }
+  if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(trimmed)) {
+    return "The reason cannot hold line breaks or control characters.";
+  }
   if (new TextEncoder().encode(trimmed).length > reasonMaxBytes) {
     return "The reason is too long: 500 bytes at most.";
   }
@@ -35,8 +38,9 @@ export type IgnoreDialogProps = {
 
 /**
  * IgnoreDialog asks for the reason to ignore a finding (ADR 0001 §11, ADR
- * 0020 decision 18) and posts it. Focus starts on the reason. A blank or
- * too long reason is shown next to it, which takes focus again; a refusal
+ * 0020 decision 18) and posts it. Focus starts on the reason, a one-line
+ * field (the server refuses line breaks and other Cc, Cf, Zl and Zp
+ * characters), so Enter submits. A blank, too long or multi-line reason is shown next to it, which takes focus again; a refusal
  * from the server is shown above the buttons. While the request is in
  * flight nothing can be changed or cancelled, so the answer is never lost.
  * Every CVE query is refetched once it settles. The caller returns focus
@@ -47,7 +51,7 @@ export function IgnoreDialog({ findingId, advisoryId, onIgnored, onCancel }: Ign
   const textId = useId();
   const reasonId = useId();
   const errorId = useId();
-  const reasonRef = useRef<HTMLTextAreaElement>(null);
+  const reasonRef = useRef<HTMLInputElement>(null);
   const [reason, setReason] = useState("");
   const [fieldError, setFieldError] = useState<FieldError | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -101,11 +105,12 @@ export function IgnoreDialog({ findingId, advisoryId, onIgnored, onCancel }: Ign
           <span>
             <label htmlFor={reasonId}>Reason</label>
           </span>
-          <textarea
+          <input
             id={reasonId}
             ref={reasonRef}
-            className="input oc-st-lines"
-            rows={3}
+            type="text"
+            className="input"
+            autoComplete="off"
             value={reason}
             readOnly={pending}
             onChange={(e) => {
