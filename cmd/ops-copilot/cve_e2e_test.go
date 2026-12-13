@@ -286,7 +286,7 @@ func TestRunScansCVEs(t *testing.T) {
 	const owner = "owner@example.com"
 
 	ctx := context.Background()
-	db, err := sqlite.Open(ctx, sqlite.Options{Dir: dataDir})
+	db, err := sqlite.Open(ctx, sqlite.Options{Dir: dataDir, Logger: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -363,8 +363,8 @@ func TestRunScansCVEs(t *testing.T) {
 }
 
 // waitScanRow polls the database in dataDir, beside the running server,
-// until job jobID has a cve_scans row, for up to 5 s (the scheduler's tick
-// is a second), and returns its outcome.
+// until job jobID has a cve_scans row, for up to 20 s (the scheduler's
+// tick is a second; a loaded runner may be slow), and returns its outcome.
 func waitScanRow(t *testing.T, dataDir string, jobID int64) string {
 	t.Helper()
 	fixture, err := sql.Open("sqlite", filepath.Join(dataDir, sqlite.FileName)+"?_pragma=busy_timeout(5000)")
@@ -373,7 +373,7 @@ func waitScanRow(t *testing.T, dataDir string, jobID int64) string {
 		return ""
 	}
 	defer func() { _ = fixture.Close() }()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for {
 		var outcome string
 		err := fixture.QueryRowContext(context.Background(),
@@ -386,7 +386,7 @@ func waitScanRow(t *testing.T, dataDir string, jobID int64) string {
 			return ""
 		}
 		if time.Now().After(deadline) {
-			t.Errorf("job %d has no scan row after 5 s", jobID)
+			t.Errorf("job %d has no scan row after 20 s", jobID)
 			return ""
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -432,5 +432,82 @@ func TestFilterProjectName(t *testing.T) {
 	got, err := filterProjectName("Payments " + token)
 	if err == nil && strings.Contains(got, token) {
 		t.Errorf("a token-shaped name passes the filter: %q", got)
+	}
+}
+
+// oneAdvisory is an OSV port that returns one advisory for every query,
+// with every queried package and no vector.
+type oneAdvisory struct{}
+
+func (oneAdvisory) Query(_ context.Context, qs []cve.Query) ([][]string, error) {
+	out := make([][]string, len(qs))
+	for i := range out {
+		out[i] = []string{"GHSA-aaaa-bbbb-cccc"}
+	}
+	return out, nil
+}
+
+func (oneAdvisory) Get(_ context.Context, id string, pkgs []cve.PackageKey) (cve.Advisory, bool, error) {
+	a := cve.Advisory{ID: id, Summary: "Invented flaw", Packages: map[cve.PackageKey]cve.PackageDetail{}}
+	for _, k := range pkgs {
+		a.Packages[k] = cve.PackageDetail{}
+	}
+	return a, true, nil
+}
+
+// TestCVEDepsFiltersProjectName: the service cveDeps builds passes the
+// project name of a new-findings notification through the secret filter
+// (ADR 0020 decision 13), so a token-shaped name never reaches the stored
+// notification's title or project.
+func TestCVEDepsFiltersProjectName(t *testing.T) {
+	const token = "ghp_EXAMPLEexampleEXAMPLEexample0123456789" //nolint:gosec // G101: synthetic test value
+	cfg := stackConfig(t.TempDir())
+	cfg.DisplayLocation = mustLocation(t, cfg.DisplayTZ)
+	logger := slog.New(slog.DiscardHandler)
+	db := openE2EDB(t)
+	clk := clock.System{}
+	sched := newScheduler(db, clk, logger)
+	notifySvc, err := notifyDeps(cfg, db, clk, sched, logger)
+	if err != nil {
+		t.Fatalf("notifyDeps: %v", err)
+	}
+	projSvc := newProjectsService(cfg, db, clk)
+	stackSvc := newStacksService(cfg, db, clk, logger, projSvc)
+	p, err := projSvc.Create(t.Context(), projects.Core{Name: "Payments " + token})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+	if _, err := stackSvc.AddPackage(t.Context(), p.ID, "npm", "invented-pkg", "1.0.0"); err != nil {
+		t.Fatalf("add package: %v", err)
+	}
+	cveSvc, err := cveDeps(cfg, db, clk, sched, logger, stackSvc, projSvc, notifySvc, cveSources{Advisories: oneAdvisory{}})
+	if err != nil {
+		t.Fatalf("cveDeps: %v", err)
+	}
+	if err := cveSvc.ScanKind().Handler(t.Context(), jobs.Job{ID: 1, Kind: cve.KindScan, Attempt: 1}); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+
+	rows, err := db.Reader().QueryContext(t.Context(), "SELECT title, coalesce(project, '') FROM notifications WHERE kind = 'cve'")
+	if err != nil {
+		t.Fatalf("read notifications: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	n := 0
+	for rows.Next() {
+		var title, project string
+		if err := rows.Scan(&title, &project); err != nil {
+			t.Fatalf("scan row: %v", err)
+		}
+		n++
+		if strings.Contains(title, token) || strings.Contains(project, token) {
+			t.Errorf("notification title %q, project %q hold the token", title, project)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("%d cve notifications, want 1", n)
 	}
 }

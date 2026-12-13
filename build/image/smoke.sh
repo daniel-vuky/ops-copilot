@@ -78,10 +78,14 @@ probe() {
 
 # 1. Start as the image's own user, with no capabilities, on a fresh
 #    anonymous volume, so the image's /data ownership is what gets tested.
+#    Zero Wire is off: the scheduler queues the day's cve.scan at start,
+#    and no test may fetch the feed (ADR 0018 decision 13, ADR 0020
+#    decision 23). With no stack the scan makes no OSV query.
 started=1
 docker run -d --pull=never --name "$name" \
 	--cap-drop ALL --security-opt no-new-privileges \
 	-v /data \
+	-e ZERO_WIRE_ENABLED=false \
 	-e PUBLIC_URL=https://ops.example.test \
 	-e GOOGLE_CLIENT_ID=smoke \
 	-e GOOGLE_CLIENT_SECRET=smoke \

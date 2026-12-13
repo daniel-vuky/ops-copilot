@@ -58,7 +58,12 @@ func Register(h APIMux, v serverconfig.View, zw serverconfig.ZeroWireStatus, dis
 			ctx := r.Context()
 			at, ok, err := zw.LastFetched(ctx)
 			if err != nil {
-				logging.FromContext(ctx).LogAttrs(ctx, slog.LevelError, "server configuration request failed",
+				// A client that went away is not a fault of the server.
+				level := slog.LevelError
+				if ctx.Err() != nil {
+					level = slog.LevelDebug
+				}
+				logging.FromContext(ctx).LogAttrs(ctx, level, "server configuration request failed",
 					slog.String("op", "zero wire last fetched"), slog.String("error", err.Error()))
 				httpserver.WriteJSONError(w, http.StatusInternalServerError, "internal", msgInternal)
 				return

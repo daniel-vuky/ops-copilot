@@ -354,3 +354,24 @@ func TestZeroWirePortError(t *testing.T) {
 		t.Errorf("the log holds the request path: %q", logs)
 	}
 }
+
+// TestZeroWirePortErrorAfterClientLeft: a port error met after the client
+// went away is logged at debug, not error, since it is not a fault of the
+// server; the answer is still 500 internal.
+func TestZeroWirePortErrorAfterClientLeft(t *testing.T) {
+	zw := &fakeStatus{err: context.Canceled}
+	m := apiMux{mux: http.NewServeMux()}
+	httpapi.Register(m, serverconfig.FromConfig(config.Config{ZeroWireEnabled: true}), zw, testTZ)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	ctx, cancel := context.WithCancel(logging.WithLogger(context.Background(), logger))
+	cancel()
+	rec := httptest.NewRecorder()
+	m.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/settings/server", nil).WithContext(ctx))
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status %d, want 500", rec.Code)
+	}
+	if !strings.Contains(logs.String(), `"level":"DEBUG"`) || strings.Contains(logs.String(), `"level":"ERROR"`) {
+		t.Errorf("logs %q, want one debug line and no error line", logs.String())
+	}
+}
