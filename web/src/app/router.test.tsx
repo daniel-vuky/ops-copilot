@@ -42,7 +42,6 @@ describe("routes", () => {
     ["/", "Operate", "Dashboard"],
     ["/investigations", "Operate", "Investigations"],
     ["/investigations/42", "Operate", "Investigation", "42"],
-    ["/cve/findings/7", "Operate", "CVE finding", "7"],
   ];
 
   it.each(table)("%s renders %s / %s in the shell", (path, section, title, id) => {
@@ -94,6 +93,27 @@ describe("routes", () => {
     expect(calls).toEqual([]);
   });
 
+  it("/cve/findings/:findingId renders the finding page in the shell", () => {
+    const calls = mockFetch(() => never());
+    const { container } = renderAt("/cve/findings/7");
+
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("CVE finding");
+    expect(crumb(container)?.textContent).toBe("Operate");
+    expect(document.title).toBe("CVE finding · Ops Copilot");
+    expect(screen.getByText("Loading the finding…")).toBeInTheDocument();
+    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
+    expect(calls.map((c) => c.url)).toEqual(["/api/cve/findings/7"]);
+  });
+
+  it("/cve/findings/abc renders the finding page's not-found message with no request", () => {
+    const calls = mockFetch(() => never());
+    renderAt("/cve/findings/abc");
+
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("CVE finding");
+    expect(screen.getByText("Finding not found")).toBeInTheDocument();
+    expect(calls).toEqual([]);
+  });
+
   it("/knowledge renders the Knowledge screen in the shell", () => {
     const { container } = renderAt("/knowledge");
 
@@ -131,7 +151,7 @@ describe("routes", () => {
     expect(await screen.findByText("Unassigned")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "New project" })).toBeInTheDocument();
     expect(screen.queryByText("This screen is not built yet.")).toBeNull();
-    expect(calls.map((c) => c.url)).toEqual(["/api/projects"]);
+    expect(calls.map((c) => c.url).sort()).toEqual(["/api/cve/projects", "/api/projects"]);
   });
 
   it("/settings renders the Settings screen in the shell", async () => {

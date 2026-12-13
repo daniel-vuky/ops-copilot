@@ -16,6 +16,12 @@ export type ProjectListProps = {
   selectedId: number | null;
   /** onNew opens the new-project form. */
   onNew: () => void;
+  /**
+   * newCves maps a project id to its number of new CVE findings (GET
+   * /api/cve/projects); undefined while it loads or when it failed, and then
+   * no count is shown.
+   */
+  newCves?: ReadonlyMap<number, number>;
 };
 
 /** plural is n followed by word, with an s unless n is 1. */
@@ -31,10 +37,11 @@ function plural(n: number, word: string) {
 /**
  * ProjectList is the Projects card (ADR 0012 §14): "Unassigned" first (the
  * server's order) with its alert count (ADR 0015 §13), then each project
- * with its New Relic app and resource group counts, and the "New project"
- * button. Each row links to ?project=<id>; names are always rendered as text.
+ * with its New Relic app and resource group counts and, when it has any, its
+ * "N new CVE(s)" (ADR 0020 decision 19), and the "New project" button. Each
+ * row links to ?project=<id>; names are always rendered as text.
  */
-export function ProjectList({ projects, loadError, onRetry, selectedId, onNew }: ProjectListProps) {
+export function ProjectList({ projects, loadError, onRetry, selectedId, onNew, newCves }: ProjectListProps) {
   const titleId = useId();
   const count = projects?.filter((p) => !p.builtin).length;
 
@@ -63,6 +70,7 @@ export function ProjectList({ projects, loadError, onRetry, selectedId, onNew }:
       <ul className="list oc-pj-list">
         {projects.map((p) => {
           const selected = p.id === selectedId;
+          const cves = p.builtin ? 0 : (newCves?.get(p.id) ?? 0);
           return (
             <li key={p.id}>
               <Link
@@ -84,6 +92,7 @@ export function ProjectList({ projects, loadError, onRetry, selectedId, onNew }:
                   </span>
                 </span>
                 {p.builtin && <span className="tag">{plural(p.alert_count, "alert")}</span>}
+                {cves > 0 && <span className="tag">{plural(cves, "new CVE")}</span>}
               </Link>
             </li>
           );

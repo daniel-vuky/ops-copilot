@@ -379,6 +379,13 @@ export type ServerConfigResponse = {
   allowed_domains: string[];
   /** admins is ADMIN_EMAILS, sorted; empty when none. */
   admins: string[];
+  /**
+   * zero_wire is ZERO_WIRE_ENABLED and the last successful feed fetch
+   * (RFC 3339 in UTC), null when off or never fetched (ADR 0020 decision 21).
+   */
+  zero_wire: { enabled: boolean; last_fetched_at: string | null };
+  /** display_tz is DISPLAY_TZ, the zone the panel shows times in. */
+  display_tz: string;
 };
 
 // ---------- CVE findings (ADR 0020 decision 16, ADR 0018 decision 10) ----------
