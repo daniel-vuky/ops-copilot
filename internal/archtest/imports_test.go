@@ -35,6 +35,7 @@ const (
 	reasonWebNotStdlib = "web package imports a non-standard-library package"
 	reasonMCPSDK       = "the MCP SDK is imported outside an adapter or a cmd test"
 	reasonNotifyNet    = "notify domain package imports net/smtp, net/http or crypto/tls"
+	reasonInvestigator = "docstools imports the investigator"
 )
 
 // violation is one import that breaks the rule.
@@ -52,6 +53,15 @@ const notifyDomain = "internal/notify"
 // domain code must not import: the transports belong to its adapters.
 var notifyNetImports = []string{"net/smtp", "net/http", "crypto/tls"}
 
+// docstoolsTree is the directory of the document tools with the adapter of
+// public /mcp. Nothing in it, adapters included, may import
+// investigatorTree (a path inside the module) or a package below it, so no
+// tool of the investigator can reach public /mcp (ADR 0021 decision 1).
+const (
+	docstoolsTree    = "internal/docstools"
+	investigatorTree = "internal/investigator"
+)
+
 // walkRoots are the trees checkImports walks. Each must exist.
 var walkRoots = []string{"internal", "cmd", "web"}
 
@@ -67,12 +77,13 @@ var skipPaths = map[string]bool{
 // checkImports walks the internal, cmd and web trees of fsys and returns
 // every import that breaks the rules, in walk (lexical) order. module is
 // the module path from go.mod. Test files are never checked. Under internal
-// and cmd, files in an adapters directory may import anything; every other
-// file there may not import the MCP SDK (ADR 0014 decision 1). Domain
-// packages under internal are held to importViolation too; cmd, which
-// wires adapters, is not. Domain packages under internal/notify are also
-// held to notifyImportViolation. Files under web are held to
-// webImportViolation.
+// and cmd, no file under docstoolsTree may import the investigator (ADR
+// 0021 decision 1); apart from that, files in an adapters directory may
+// import anything, and every other file there may not import the MCP SDK
+// (ADR 0014 decision 1). Domain packages under internal are held to
+// importViolation too; cmd, which wires adapters, is not. Domain packages
+// under internal/notify are also held to notifyImportViolation. Files under
+// web are held to webImportViolation.
 func checkImports(fsys fs.FS, module string) ([]violation, error) {
 	var out []violation
 	fset := token.NewFileSet()
@@ -101,9 +112,8 @@ func checkImports(fsys fs.FS, module string) ([]violation, error) {
 				return fmt.Errorf("parse %s: %w", p, err)
 			}
 			web := root == "web"
-			if !web && hasSegment(path.Dir(p), "adapters") {
-				return nil
-			}
+			dir := path.Dir(p)
+			adapter := !web && hasSegment(dir, "adapters")
 
 			for _, spec := range f.Imports {
 				imp, err := strconv.Unquote(spec.Path.Value)
@@ -114,11 +124,15 @@ func checkImports(fsys fs.FS, module string) ([]violation, error) {
 				switch {
 				case web:
 					reason = webImportViolation(imp, module)
-				case imp == mcpSDK || strings.HasPrefix(imp, mcpSDK+"/"):
+				case inTree(dir, docstoolsTree) && inTree(imp, module+"/"+investigatorTree):
+					reason = reasonInvestigator
+				case adapter:
+					// Adapters may import anything else.
+				case inTree(imp, mcpSDK):
 					reason = reasonMCPSDK
 				case root != "cmd":
 					reason = importViolation(imp, module)
-					if reason == "" && inTree(path.Dir(p), notifyDomain) {
+					if reason == "" && inTree(dir, notifyDomain) {
 						reason = notifyImportViolation(imp)
 					}
 				}
@@ -207,8 +221,9 @@ func hasSegment(p, seg string) bool {
 
 // TestRepositoryFollowsImportRule checks the real repository: no domain
 // package imports an adapter or a third-party package, no notify domain
-// package imports net/smtp, net/http or crypto/tls, and no file outside an
-// adapter or a cmd test imports the MCP SDK.
+// package imports net/smtp, net/http or crypto/tls, no file outside an
+// adapter or a cmd test imports the MCP SDK, and no file under
+// internal/docstools imports the investigator.
 func TestRepositoryFollowsImportRule(t *testing.T) {
 	t.Parallel()
 
@@ -275,6 +290,22 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		"internal/notify/adapters/googlechat/chat.go": goFile("googlechat", "net/http", "net/http/httptrace"),
 		"internal/notifyx/z.go":                       goFile("notifyx", "net/http", "crypto/tls"),
 		"internal/billing/http.go":                    goFile("billing", "net/http", "net/smtp"),
+		// Nothing under internal/docstools imports the investigator (ADR
+		// 0021 decision 1), its adapters included; the investigator may
+		// import docstools, cmd wires both, and look-alike directories and
+		// test files are not the rule's concern.
+		"internal/docstools/tools.go": goFile("docstools", module+"/internal/investigator", module+"/internal/investigatorx"),
+		"internal/docstools/adapters/mcpsdk/server.go": goFile("mcpsdk",
+			"github.com/modelcontextprotocol/go-sdk/mcp",
+			module+"/internal/docstools",
+			module+"/internal/investigator",
+			module+"/internal/investigator/adapters/mcpsdk",
+		),
+		"internal/docstools/adapters/mcpsdk/server_test.go": goFile("mcpsdk", module+"/internal/investigator"),
+		"internal/docstoolsx/x.go":                          goFile("docstoolsx", module+"/internal/investigator"),
+		"internal/investigator/doctools.go":                 goFile("investigator", module+"/internal/docstools"),
+		"internal/investigator/adapters/mcpsdk/server.go":   goFile("mcpsdk", module+"/internal/investigator"),
+		"cmd/app/investigator.go":                           goFile("main", module+"/internal/investigator", module+"/internal/docstools"),
 		"internal/billing/ok.go": goFile("billing",
 			"fmt",
 			module+"/internal/platform/clock",
@@ -318,6 +349,9 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		{"vendor sdk", "internal/billing/domain.go", "github.com/vendor/sdk", reasonThirdParty},
 		{"x/text outside norm", "internal/billing/title.go", "golang.org/x/text/cases", reasonThirdParty},
 		{"MCP SDK in a domain package", "internal/docs/tools.go", "github.com/modelcontextprotocol/go-sdk", reasonMCPSDK},
+		{"investigator in a docstools adapter", "internal/docstools/adapters/mcpsdk/server.go", module + "/internal/investigator", reasonInvestigator},
+		{"investigator adapter in a docstools adapter", "internal/docstools/adapters/mcpsdk/server.go", module + "/internal/investigator/adapters/mcpsdk", reasonInvestigator},
+		{"investigator in docstools", "internal/docstools/tools.go", module + "/internal/investigator", reasonInvestigator},
 		{"net/smtp in notify", "internal/notify/send.go", "net/smtp", reasonNotifyNet},
 		{"net/http in notify", "internal/notify/send.go", "net/http", reasonNotifyNet},
 		{"crypto/tls in notify", "internal/notify/send.go", "crypto/tls", reasonNotifyNet},

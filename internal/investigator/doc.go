@@ -1,0 +1,22 @@
+// Package investigator holds the tools an investigation may use, the runs
+// that use them and the per-run tokens of the internal endpoint (ADR 0003
+// §2, §3 and §5, ADR 0021).
+//
+// Toolset.Call is the only way to run a tool (ADR 0021 decision 1). The
+// internal MCP endpoint and the api investigator both use it, so the
+// argument bound, the limits, the secret filter, the cut, the outcome, the
+// step and the log line are the same on both paths. A tool only reads.
+//
+// Runs.Open opens a run. It ends at Run.Close, at Runs.CloseAll or when its
+// context ends, whichever is first (ADR 0021 decision 6). Only a run that
+// asked for a token with Run.IssueToken can be found by Runs.Lookup, and
+// only while it is open; the process keeps the token's SHA-256 hash, in
+// memory, and never the token.
+//
+// It is a domain package: it imports the standard library and non-adapter
+// packages of this module only (ADR 0001 §1), namely internal/auth for the
+// random token and its hash and internal/secretfilter. The MCP SDK stays in
+// internal/investigator/adapters. Nothing under internal/docstools may
+// import this package, so no tool of it can reach public /mcp (ADR 0021
+// decision 1; internal/archtest checks it).
+package investigator

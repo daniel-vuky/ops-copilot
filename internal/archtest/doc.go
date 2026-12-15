@@ -16,6 +16,11 @@
 // adapters under internal/notify/adapters/ talk to a mail server or to
 // Google Chat.
 //
+// No package under internal/docstools, its adapters included, may import
+// internal/investigator or a package below it (ADR 0021 decision 1): public
+// /mcp serves the document tools only, and never a tool of the
+// investigator.
+//
 // The rule walks internal/, cmd/ and web/, and each must exist. Every
 // package under web/ (the go:embed of the SPA build, ADR 0001 §13) is held to
 // a stricter rule: the standard library only, so no package of this module
