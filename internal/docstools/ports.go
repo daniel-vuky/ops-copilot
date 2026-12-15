@@ -24,5 +24,22 @@ type Docs interface {
 	Text(ctx context.Context, id int64, from knowledge.TextCursor, maxBytes int) ([]knowledge.TextPart, *knowledge.TextCursor, error)
 }
 
-// The document library's service is the production Docs.
-var _ Docs = (*knowledge.Service)(nil)
+// FilteredDocs is the part of the document library the investigator's
+// document tools use: Docs and the read of the text around a range (ADR
+// 0021 decisions 10 to 13). *knowledge.Service satisfies it.
+type FilteredDocs interface {
+	Docs
+	// TextAround reads the text of document id from from up to to, with up
+	// to margin bytes on each side, its pages joined by one line break (ADR
+	// 0021 decision 10). It gives knowledge.ErrNotFound for an unknown id
+	// and for a document that holds no text, and an error wrapping
+	// knowledge.ErrBadRequest for a range that is not in the text; after a
+	// good read of the same range both mean that the document changed.
+	TextAround(ctx context.Context, id int64, from, to knowledge.TextCursor, margin int) (knowledge.TextWindow, error)
+}
+
+// The document library's service is the production Docs and FilteredDocs.
+var (
+	_ Docs         = (*knowledge.Service)(nil)
+	_ FilteredDocs = (*knowledge.Service)(nil)
+)
