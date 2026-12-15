@@ -13,9 +13,13 @@
 // only while it is open; the process keeps the token's SHA-256 hash, in
 // memory, and never the token.
 //
+// DocumentTools are the first tools: search_docs and get_doc over
+// docstools.Filtered (ADR 0021 decision 11).
+//
 // It is a domain package: it imports the standard library and non-adapter
 // packages of this module only (ADR 0001 §1), namely internal/auth for the
-// random token and its hash and internal/secretfilter. The MCP SDK stays in
+// random token and its hash, internal/secretfilter, and internal/docstools
+// for the document tools. The MCP SDK stays in
 // internal/investigator/adapters. Nothing under internal/docstools may
 // import this package, so no tool of it can reach public /mcp (ADR 0021
 // decision 1; internal/archtest checks it).
