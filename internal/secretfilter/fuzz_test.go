@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/daniel-vuky/ops-copilot/internal/secretfilter"
 )
@@ -88,6 +89,33 @@ func FuzzText(f *testing.F) {
 		if strings.Contains(got, plantedTail) {
 			t.Fatalf("the planted secret survived: %q", got)
 		}
+	})
+}
+
+// FuzzView checks that Filter never panics, that the slice of the whole text
+// is what Text gives, and that two slices that meet at any character
+// boundary show each match on it as its whole marker and no piece of one
+// (ADR 0021 §9, see checkCut), and that Slice and Masked agree on every
+// character (checkCharacters).
+func FuzzView(f *testing.F) {
+	for i, s := range fuzzSeeds {
+		f.Add(s, len(s)/2, i%2 == 0)
+	}
+	f.Add("a password=hunter2 b", 14, true)
+	f.Add("Cookie: a=b; auth="+jwtSample+"; sid=x", 30, true)
+	f.Add("mật khẩu password=mưa密碼 x", 25, false)
+	f.Fuzz(func(t *testing.T, s string, c int, tool bool) {
+		if !utf8.ValidString(s) || len(s) > secretfilter.MaxInput {
+			return
+		}
+		o := secretfilter.Options{ToolOutput: tool}
+		v := mustFilter(t, s, o)
+		full := mustTextOpts(t, s, o)
+		if got := mustSlice(t, v, 0, len(s)); got != full {
+			t.Fatalf("Slice of the whole of %q = %q, want %q", s, got, full)
+		}
+		checkCut(t, v, s, full, 0, boundary(s, c), len(s))
+		checkCharacters(t, v, s)
 	})
 }
 

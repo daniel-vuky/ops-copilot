@@ -73,6 +73,15 @@
 // A stage runs its pattern on a piece of text only when one of its
 // literals is present in it.
 //
+// Filter filters as Text does and gives a View, which keeps where each match
+// was: a caller that shows a part of a text filters text wider than the
+// part and takes the part with View.Slice, where a match on its edge shows
+// as a whole marker (ADR 0021 §9). Cut shortens filtered text without
+// splitting a marker, and AppendJSONString writes a string as JSON does, for
+// a caller that must know its length there. Both live here because the
+// marker's grammar and the form of a string in the output are this
+// package's, and a copy elsewhere could drift from them.
+//
 // The filter fails closed (ADR 0012 §12): an input over MaxInput answers
 // ErrInput, and any other failure, a recovered panic included, answers
 // ErrInternal. An error never comes with output, and the error texts are

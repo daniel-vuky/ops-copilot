@@ -345,6 +345,14 @@ func (w *jsonWriter) endValue() {
 	}
 }
 
+// AppendJSONString appends s to dst as a JSON string with its quotes,
+// exactly as JSON writes the strings of a document, so a caller can tell how
+// long a string will be in its output (ADR 0021 §12 and §13). It does not
+// filter s.
+func AppendJSONString(dst []byte, s string) []byte {
+	return appendJSONString(dst, s)
+}
+
 // appendJSONString appends s to dst as a JSON string. It escapes '"', '\'
 // and control characters only (no HTML escaping), and writes a byte that is
 // not valid UTF-8 as U+FFFD, so the output is always valid JSON.
