@@ -193,6 +193,118 @@ func (r *Documents) ReadText(ctx context.Context, hash string, from knowledge.Te
 	return parts, nil, nil
 }
 
+// readAroundQuery selects the bytes around a range of the stored text of a
+// hash (ADR 0021 decision 10). It sees the pages joined by one line break
+// each as one run of bytes:
+//
+//   - sizes holds each page's length. octet_length() reads it from the row's
+//     header, without the text;
+//   - placed adds where each page starts in the run;
+//   - span is the range in the run. It has no row when a position is not in
+//     the text, the range ends before it starts, or it is over ?6 bytes;
+//   - win holds the pages the range and its margins (?7) touch, each with
+//     the bytes to take. One byte past the far margin is taken too, so the
+//     caller can tell whether the margin ends inside a character.
+//
+// Each step is MATERIALIZED, so that only numbers are kept in it and never
+// a page's text. The last SELECT walks document_pages by its key, which
+// gives the order without a sort, and CROSS JOIN keeps it the outer loop;
+// so SQLite holds one page's text at a time. The text is cut as a BLOB,
+// since substr() of TEXT counts characters.
+const readAroundQuery = `WITH sizes AS MATERIALIZED (
+	SELECT page, octet_length(text) AS size FROM document_pages WHERE hash = ?1
+), placed AS MATERIALIZED (
+	SELECT page, size,
+	       coalesce(sum(size + 1) OVER (ORDER BY page ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS base
+	FROM sizes
+), span AS MATERIALIZED (
+	SELECT f.base + ?3 AS from_at, t.base + ?5 AS to_at
+	FROM placed f, placed t
+	WHERE f.page = ?2 AND ?3 BETWEEN 0 AND f.size
+	  AND t.page = ?4 AND ?5 BETWEEN 0 AND t.size
+	  AND t.base + ?5 - (f.base + ?3) BETWEEN 0 AND ?6
+), win AS MATERIALIZED (
+	SELECT page, base, from_at, to_at,
+	       max(from_at - ?7 - base, 0) AS lo, min(to_at + ?7 + 1 - base, size) AS hi
+	FROM placed, span
+	WHERE base + size >= from_at - ?7 AND base <= to_at + ?7
+)
+SELECT w.base + w.lo, w.from_at, w.to_at, substr(CAST(p.text AS BLOB), w.lo + 1, w.hi - w.lo)
+FROM document_pages p CROSS JOIN win w ON w.page = p.page
+WHERE p.hash = ?1 AND p.page BETWEEN (SELECT min(page) FROM win) AND (SELECT max(page) FROM win)
+ORDER BY p.page`
+
+// ReadAround implements knowledge.Repository (ADR 0021 decision 10). One
+// statement finds the range and reads the bytes around it, so the read sees
+// one snapshot and holds one reader connection (ADR 0005 §2). A range it
+// refuses gives no row.
+func (r *Documents) ReadAround(ctx context.Context, hash string, from, to knowledge.TextCursor, margin int,
+) (knowledge.TextWindow, error) {
+	if margin < 0 || margin > knowledge.MaxTextPart {
+		return knowledge.TextWindow{}, fmt.Errorf("documents store: read around: margin %d is not 0 to %d bytes: %w",
+			margin, knowledge.MaxTextPart, knowledge.ErrBadRequest)
+	}
+	rows, err := r.db.Querier(ctx).QueryContext(ctx, readAroundQuery,
+		hash, from.Page, from.Offset, to.Page, to.Offset, knowledge.MaxTextPart, margin)
+	if err != nil {
+		return knowledge.TextWindow{}, fmt.Errorf("documents store: read around: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var (
+		buf        []byte
+		start, end int // the range in buf
+		found      bool
+	)
+	for rows.Next() {
+		var (
+			pieceAt, fromAt, toAt int          // positions in the joined text
+			piece                 sql.RawBytes // valid until the next step only
+		)
+		if err := rows.Scan(&pieceAt, &fromAt, &toAt, &piece); err != nil {
+			return knowledge.TextWindow{}, fmt.Errorf("documents store: read around: %w", err)
+		}
+		if found {
+			buf = append(buf, '\n')
+		} else {
+			found = true
+			start, end = fromAt-pieceAt, toAt-pieceAt
+		}
+		buf = append(buf, piece...)
+	}
+	if err := rows.Err(); err != nil {
+		return knowledge.TextWindow{}, fmt.Errorf("documents store: read around: %w", err)
+	}
+	if !found {
+		return knowledge.TextWindow{}, fmt.Errorf(
+			"documents store: read around: %+v to %+v is not a range of at most %d bytes of the text: %w",
+			from, to, knowledge.MaxTextPart, knowledge.ErrBadRequest)
+	}
+	if !atBoundary(buf, start) || !atBoundary(buf, end) {
+		return knowledge.TextWindow{}, fmt.Errorf("documents store: read around: %+v or %+v is not a character start: %w",
+			from, to, knowledge.ErrBadRequest)
+	}
+
+	// The margins move inwards to a character boundary. They stop at the
+	// range at the latest, whose ends are boundaries.
+	lo, hi := 0, min(end+margin, len(buf))
+	for !atBoundary(buf, lo) {
+		lo++
+	}
+	for !atBoundary(buf, hi) {
+		hi--
+	}
+	return knowledge.TextWindow{Text: string(buf[lo:hi]), Start: start - lo, End: end - lo}, nil
+}
+
+// atBoundary reports whether position i of b lies between two characters.
+// ReadAround's buffer reaches one byte past every position it checks,
+// unless a page ends there, so a position at the end of b is a boundary.
+// Stored text is valid UTF-8 (ADR 0008 §5).
+func atBoundary(b []byte, i int) bool {
+	return i == len(b) || utf8.RuneStart(b[i])
+}
+
 // partHeadings returns the headings of hs, a page's headings in the order
 // of their offsets (ADR 0010 §1), whose offset lies in [start, end), or nil
 // when there are none, and the title of the last heading at or before

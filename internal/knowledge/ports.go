@@ -112,6 +112,19 @@ type Repository interface {
 	// 1, and a maxBytes below utf8.UTFMax, so that a read could return
 	// nothing, give an error wrapping ErrBadRequest.
 	ReadText(ctx context.Context, hash string, from TextCursor, maxBytes int) ([]TextPart, *TextCursor, error)
+	// ReadAround reads the stored text of hash between two positions with
+	// up to margin bytes before and after it (ADR 0021 decision 10). from is
+	// inclusive and to exclusive, each a stored page and an offset at a
+	// character boundary in it, its length included. The pages are joined
+	// by one line break, which counts as a byte of the range or the margin
+	// it lies in. The outer end of a margin moves inwards to a character
+	// boundary. It reads with one statement, so a read sees one snapshot,
+	// and selects only the bytes it needs, never a page's whole text.
+	// A margin below 0 or above MaxTextPart, a range above MaxTextPart, a
+	// from after to, and a position that is not in the text or lies inside a
+	// character give an error wrapping ErrBadRequest. So do a hash with no
+	// pages and, unlike in ReadText, the zero cursor, which names no page.
+	ReadAround(ctx context.Context, hash string, from, to TextCursor, margin int) (TextWindow, error)
 	// NeedsExtractJob returns the live documents in StateExtracting or
 	// StateExtracted, ordered by ID; the caller checks their current jobs
 	// at start (ADR 0010 §5). With none it returns an empty slice.

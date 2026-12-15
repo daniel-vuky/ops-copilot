@@ -1569,3 +1569,74 @@ func TestServiceTextDeleted(t *testing.T) {
 		t.Errorf("live re-upload: %+v, %v; want its two pages", parts, err)
 	}
 }
+
+// TestTextAroundStates checks that TextAround reads only a live document
+// that holds text, and gives ErrNotFound for any other (ADR 0021 decision
+// 10).
+func TestTextAroundStates(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, 1000, 10000)
+	from, to := knowledge.TextCursor{Page: 1, Offset: 1}, knowledge.TextCursor{Page: 2, Offset: 1}
+	notFound := func(what string, id int64) {
+		t.Helper()
+		w, err := e.svc.TextAround(t.Context(), id, from, to, 1)
+		if !errors.Is(err, knowledge.ErrNotFound) || w != (knowledge.TextWindow{}) {
+			t.Errorf("%s: TextAround = %+v, %v; want ErrNotFound", what, w, err)
+		}
+	}
+	mark := func(d knowledge.Document, fn func(ctx context.Context) (bool, error)) {
+		t.Helper()
+		err := e.db.Write(t.Context(), func(ctx context.Context) error {
+			ok, err := fn(ctx)
+			if err == nil && !ok {
+				err = errors.New("not marked")
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatalf("mark doc %d: %v", d.ID, err)
+		}
+	}
+
+	body := []byte("a")
+	d := e.upload(t, ana, "a.md", body)
+	notFound("unknown", d.ID+1)
+	notFound("extracting", d.ID)
+
+	e.addPages(t, d) // pages "one" and "two", extracted
+	want := knowledge.TextWindow{Text: "one\ntw", Start: 1, End: 5}
+	if w, err := e.svc.TextAround(t.Context(), d.ID, from, to, 1); err != nil || w != want {
+		t.Errorf("extracted: TextAround = %+v, %v; want %+v", w, err, want)
+	}
+	_, err := e.svc.TextAround(t.Context(), d.ID, to, from, 1)
+	if !errors.Is(err, knowledge.ErrBadRequest) {
+		t.Errorf("from after to: err %v, want ErrBadRequest", err)
+	}
+	mark(d, func(ctx context.Context) (bool, error) {
+		return e.repo.MarkIndexed(ctx, d.ID, d.JobID, d.Hash, 0)
+	})
+	if w, err := e.svc.TextAround(t.Context(), d.ID, from, to, 1); err != nil || w != want {
+		t.Errorf("indexed: TextAround = %+v, %v; want %+v", w, err, want)
+	}
+
+	// The pages of a deleted document's hash are stored again for a live
+	// re-upload of the same bytes, and only that one is read.
+	if err := e.svc.Delete(t.Context(), ana, d.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	notFound("deleted", d.ID)
+	again := e.upload(t, ana, "again.md", body)
+	e.addPages(t, again)
+	notFound("deleted with a live re-upload", d.ID)
+
+	empty := e.upload(t, ana, "empty.md", []byte("b"))
+	mark(empty, func(ctx context.Context) (bool, error) {
+		return e.repo.MarkExtracted(ctx, empty.ID, empty.JobID, empty.Hash, nil, knowledge.StateNoText, 0)
+	})
+	notFound("no text", empty.ID)
+	failed := e.upload(t, ana, "failed.md", []byte("c"))
+	mark(failed, func(ctx context.Context) (bool, error) {
+		return e.repo.MarkFailed(ctx, failed.ID, failed.JobID, failed.Hash, knowledge.ReasonFailed)
+	})
+	notFound("failed", failed.ID)
+}
