@@ -23,6 +23,7 @@ import (
 
 	"github.com/daniel-vuky/ops-copilot/internal/auth"
 	"github.com/daniel-vuky/ops-copilot/internal/docstools/adapters/mcpsdk"
+	"github.com/daniel-vuky/ops-copilot/internal/investigator"
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
 	knowsqlite "github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/oauth"
@@ -94,8 +95,8 @@ func mcpConfig(dir string) config.Config {
 	}
 }
 
-// mcpE2E is the whole server as run builds it, API keys and /mcp
-// included, with the fake Google provider and the settable clock given to
+// mcpE2E is the whole server as run builds it, API keys, /mcp and the
+// investigator's internal endpoint included, with the fake Google provider and the settable clock given to
 // the handler and to the OAuth and API key services. Every part logs into
 // logs, from the moment the store opens, other handlers built on the same
 // store included, so the buffer holds the whole run's log.
@@ -109,6 +110,8 @@ type mcpE2E struct {
 	idp    *fakeIDP
 	docs   *knowledge.Service
 	oauth  *oauth.Service
+	// inv is the investigator's internal endpoint (ADR 0021).
+	inv    *investigatorEndpoint
 	url    string
 	client *http.Client
 	// others are the handlers built by otherHandler.
@@ -120,8 +123,9 @@ type mcpE2E struct {
 }
 
 // startMCPE2E starts the stack; it stops at the end of the test, before
-// the store closes.
-func startMCPE2E(t *testing.T) *mcpE2E {
+// the store closes. extra are tools the investigator has beside the
+// document tools.
+func startMCPE2E(t *testing.T, extra ...investigator.Tool) *mcpE2E {
 	t.Helper()
 	dir := t.TempDir()
 	cfg := mcpConfig(dir)
@@ -149,6 +153,11 @@ func startMCPE2E(t *testing.T) *mcpE2E {
 	if err != nil {
 		t.Fatalf("knowledgeDeps: %v", err)
 	}
+	inv, err := startInvestigator(ctx, logger, append(investigatorTools(docs), extra...)...)
+	if err != nil {
+		t.Fatalf("startInvestigator: %v", err)
+	}
+	t.Cleanup(func() { _ = inv.Close() })
 	idp := newFakeIDP()
 	ready := &httpserver.Readiness{}
 	stopping := make(chan struct{})
@@ -179,7 +188,7 @@ func startMCPE2E(t *testing.T) *mcpE2E {
 		serve := func(ctx context.Context) error {
 			return serveSignalling(ctx, stopping, func(ctx context.Context) error { return srv.Run(ctx, ln) })
 		}
-		done <- runTogether(runCtx, serve, sched.Run)
+		done <- runTogether(runCtx, serve, inv.Serve, sched.Run)
 	}()
 
 	tr := &http.Transport{}
@@ -193,6 +202,7 @@ func startMCPE2E(t *testing.T) *mcpE2E {
 		idp:    idp,
 		docs:   docs,
 		oauth:  oauthSvc,
+		inv:    inv,
 		url:    "http://" + ln.Addr().String(),
 		client: &http.Client{
 			Transport:     tr,
@@ -509,6 +519,13 @@ func (e *mcpE2E) session(base string, cred http.Header, protocol string) (*mcp.C
 	e.t.Helper()
 	header := cred.Clone()
 	header.Set("Origin", oauthIssuer)
+	return e.connect(base, header, protocol)
+}
+
+// connect connects an SDK client to base's /mcp that sends header with
+// every request, on protocol (the SDK's latest when empty).
+func (e *mcpE2E) connect(base string, header http.Header, protocol string) (*mcp.ClientSession, *mcpTransport) {
+	e.t.Helper()
 	tr := &mcpTransport{t: e.t, base: e.client.Transport, header: header}
 	var opts *mcp.ClientSessionOptions
 	if protocol != "" {

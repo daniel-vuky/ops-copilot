@@ -51,9 +51,10 @@ type Options struct {
 // clientCapabilities. The SDK answers it, no tool runs, and it leaves no step
 // and no log line.
 //
-// A call ends when the client goes away. The SDK is set as for public /mcp (ADR 0014 decision 2: stateless, JSON answers, no stream,
-// no listChanged, no logging) with two differences: its localhost protection
-// stays on, and nothing it lists may be cached.
+// A call ends when the client goes away. The SDK is set as for public /mcp
+// (ADR 0014 decision 2: stateless, JSON answers, no stream, no listChanged,
+// no logging) with two differences: its localhost protection stays on, and
+// nothing it lists may be cached.
 //
 // NewHandler panics when Toolset, Runs or Logger is nil, when Addr is not
 // 127.0.0.1 with a port, and when BodyBase or BodyMinRate is negative.

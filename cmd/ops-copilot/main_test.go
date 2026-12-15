@@ -7,16 +7,22 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -338,6 +344,118 @@ func TestRunListenError(t *testing.T) {
 	}
 }
 
+// TestRunStartsInternalEndpoint checks that run opens the investigator's
+// endpoint on 127.0.0.1 with the two document tools before the public
+// listener and logs its address and the number of tools only, that its answers are the endpoint's own, and that it is closed when
+// run returns, whether run served or could not open the public listener (ADR
+// 0021 decision 7).
+func TestRunStartsInternalEndpoint(t *testing.T) {
+	const internalMsg = "investigator endpoint listening"
+	envFor := func(t *testing.T, addr string) func(string) string {
+		return envOf(map[string]string{
+			"PUBLIC_URL":           "https://ops.example.test",
+			"GOOGLE_CLIENT_ID":     "123-abc.apps.googleusercontent.example",
+			"GOOGLE_CLIENT_SECRET": "example-client-secret-value",
+			"ALLOWED_EMAILS":       "owner@example.com",
+			"LISTEN_ADDR":          addr,
+			"DATA_DIR":             t.TempDir(),
+		})
+	}
+	// internalAddr returns the address of the endpoint's log line, which
+	// must hold nothing else of the endpoint but the number of its tools.
+	internalAddr := func(t *testing.T, lines []map[string]any) string {
+		t.Helper()
+		l, ok := findLine(lines, internalMsg)
+		if !ok {
+			t.Fatalf("no %q line in %v", internalMsg, lines)
+		}
+		if keys := slices.Sorted(maps.Keys(l)); !slices.Equal(keys, []string{"addr", "level", "msg", "time", "tools"}) {
+			t.Errorf("%q line has the keys %v, want the address and the number of tools only", internalMsg, keys)
+		}
+		// JSON numbers decode as float64.
+		if l["tools"] != float64(2) {
+			t.Errorf("%q line has tools = %v, want search_docs and get_doc", internalMsg, l["tools"])
+		}
+		addr, _ := l["addr"].(string)
+		if ap, err := netip.ParseAddrPort(addr); err != nil || ap.Addr().String() != "127.0.0.1" || ap.Port() == 0 {
+			t.Fatalf("internal address %q, want 127.0.0.1 and a port", addr)
+		}
+		return addr
+	}
+
+	t.Run("serves until cancelled", func(t *testing.T) {
+		keepDefaultLogger(t)
+		public := freeAddr(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		logs := &lockedBuffer{}
+		lines := func() []map[string]any { return jsonLines(t, bytes.NewBufferString(logs.String())) }
+		done := make(chan int, 1)
+		go func() { done <- run(ctx, nil, envFor(t, public), nil, logs, io.Discard) }()
+		waitFor(t, "the public listener", func() bool { return lineIndex(lines(), "listening") >= 0 })
+
+		internal := internalAddr(t, lines())
+		if lineIndex(lines(), internalMsg) > lineIndex(lines(), "listening") {
+			t.Error("the internal listener opened after the public one")
+		}
+		// /healthz is the public port's, and the endpoint takes no request
+		// without a run's token.
+		if a := rawRequest(t, internal, http.MethodGet, "/healthz"); a.status != http.StatusNotFound {
+			t.Errorf("GET /healthz on the internal endpoint: status %d, want 404", a.status)
+		}
+		res, err := (&http.Client{Timeout: waitTimeout}).Post("http://"+internal+"/mcp", "application/json",
+			strings.NewReader(toolsListBody))
+		if err != nil {
+			t.Fatalf("POST /mcp on the internal endpoint: %v", err)
+		}
+		_ = res.Body.Close()
+		if got := res.Header.Get("WWW-Authenticate"); res.StatusCode != http.StatusUnauthorized || got != "Bearer" {
+			t.Errorf("POST /mcp without a token: status %d, WWW-Authenticate %q; want 401 and Bearer", res.StatusCode, got)
+		}
+
+		cancel()
+		select {
+		case code := <-done:
+			if code != exitOK {
+				t.Errorf("run() = %d, want 0; log %s", code, logs)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("run did not return after cancel")
+		}
+		wantRefused(t, "public", public)
+		wantRefused(t, "internal", internal)
+	})
+
+	t.Run("public listen error", func(t *testing.T) {
+		keepDefaultLogger(t)
+		held, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		t.Cleanup(func() { _ = held.Close() })
+		// The deadline only bounds a run that wrongly starts serving.
+		ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+		defer cancel()
+		var stdout bytes.Buffer
+		if code := run(ctx, nil, envFor(t, held.Addr().String()), nil, &stdout, io.Discard); code != exitError {
+			t.Fatalf("run() = %d, want 1 (stdout %q)", code, stdout.String())
+		}
+		wantRefused(t, "internal", internalAddr(t, jsonLines(t, &stdout)))
+	})
+}
+
+// wantRefused fails unless a connection to addr is refused.
+func wantRefused(t *testing.T, what, addr string) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, waitTimeout)
+	if err == nil {
+		_ = conn.Close()
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Errorf("dial the %s listener: %v, want connection refused", what, err)
+	}
+}
+
 func TestRunCreatesDatabase(t *testing.T) {
 	keepDefaultLogger(t)
 	dataDir := t.TempDir()
@@ -577,10 +695,10 @@ func blockUntilDone(ctx context.Context) error {
 
 // runTogetherWithin calls runTogether with a background context and fails
 // the test if it does not return within waitTimeout.
-func runTogetherWithin(t *testing.T, server, scheduler func(context.Context) error) error {
+func runTogetherWithin(t *testing.T, server func(context.Context) error, others ...func(context.Context) error) error {
 	t.Helper()
 	done := make(chan error, 1)
-	go func() { done <- runTogether(context.Background(), server, scheduler) }()
+	go func() { done <- runTogether(context.Background(), server, others...) }()
 	select {
 	case err := <-done:
 		return err
@@ -654,6 +772,30 @@ func TestRunTogetherJoinsBothErrors(t *testing.T) {
 	}
 	if got, want := err.Error(), "serve\nsched"; got != want {
 		t.Errorf("runTogether() text = %q, want %q (server first)", got, want)
+	}
+}
+
+// TestRunTogetherThree checks that each of three stops the other two, and
+// that their errors are joined in the order given.
+func TestRunTogetherThree(t *testing.T) {
+	t.Parallel()
+	for i, name := range []string{"server", "endpoint", "scheduler"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var fns [3]func(context.Context) error
+			for k := range fns {
+				fns[k] = func(ctx context.Context) error {
+					if k != i {
+						<-ctx.Done()
+					}
+					return fmt.Errorf("error %d", k)
+				}
+			}
+			err := runTogetherWithin(t, fns[0], fns[1:]...)
+			if want := "error 0\nerror 1\nerror 2"; err == nil || err.Error() != want {
+				t.Errorf("runTogether() = %v, want %q", err, want)
+			}
+		})
 	}
 }
 

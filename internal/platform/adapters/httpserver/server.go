@@ -19,8 +19,9 @@ const (
 	defaultShutdownTimeout = 8 * time.Second
 )
 
-// Server runs the public HTTP server and drains it on shutdown. Readiness is
-// true while it serves and turns false when shutdown starts; from then on new
+// Server runs one HTTP server, the public one or the investigator's internal
+// one (ADR 0021 decision 7), and drains it on shutdown. Readiness is true
+// while it serves and turns false when shutdown starts; from then on new
 // connections are refused while in-flight requests finish.
 type Server struct {
 	// ShutdownTimeout bounds the graceful shutdown. When in-flight requests
@@ -57,7 +58,8 @@ func NewServer(h http.Handler, ready *Readiness, logger *slog.Logger) *Server {
 	}
 }
 
-// HTTP returns the underlying *http.Server, for tests.
+// HTTP returns the underlying *http.Server, for tests and for a caller that
+// needs a setting NewServer leaves at its default. Change it only before Run.
 func (s *Server) HTTP() *http.Server {
 	return s.srv
 }

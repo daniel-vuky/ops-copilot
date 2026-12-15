@@ -5,7 +5,8 @@
 // the public HTTP port, with the embedded OAuth server, the project,
 // declared stack and webhook routes, the hook routes that ingest alerts into investigations,
 // the API key routes, the document tools on /mcp and the embedded SPA for
-// every UI path, beside the job scheduler until SIGINT or SIGTERM.
+// every UI path, beside the investigator's internal MCP endpoint on
+// 127.0.0.1 and the job scheduler until SIGINT or SIGTERM.
 // "ops-copilot version" prints its version. "ops-copilot extract <type>
 // <max text bytes>" is the document extraction child of ADR 0008 §5.
 package main
@@ -22,6 +23,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -127,19 +129,20 @@ func main() {
 // that fails to open (including a schema newer than this binary), a
 // notification channel or service setup failure, a job kind registration
 // or recovery failure, an upload folder that cannot be set up or swept,
-// webhook tokens that cannot be loaded, an HTTP handler setup failure, a
-// listen error, a server or shutdown error, a scheduler error or a store
-// close error, 2 for a usage error.
+// webhook tokens that cannot be loaded, an investigator endpoint that
+// cannot be set up or listen, an HTTP handler setup failure, a listen
+// error, a server or shutdown error of either listener, a scheduler error
+// or a store close error, 2 for a usage error.
 //
 // "extract" is dispatched before the configuration is read: it raises the
 // process's oom_score_adj and returns extractor.Run's status for the file
 // on stdin.
 //
-// The server and the scheduler run side by side; when either stops, the
-// other is stopped too. The store is closed on every path after it opens,
-// once both have returned. The server serves the SPA embedded by package
-// web; a binary built without a frontend build logs a warning and serves
-// the placeholder page instead.
+// The server, the investigator's endpoint and the scheduler run side by
+// side; when one stops, the others are stopped too. The store is closed on
+// every path after it opens, once all have returned. The server serves the
+// SPA embedded by package web; a binary built without a frontend build logs
+// a warning and serves the placeholder page instead.
 func run(ctx context.Context, args []string, getenv func(string) string,
 	stdin io.Reader, stdout, stderr io.Writer,
 ) (code int) {
@@ -225,6 +228,14 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		logStartError(ctx, logger, err)
 		return exitError
 	}
+	// The investigator's endpoint listens before the public port does (ADR
+	// 0021 decision 7).
+	inv, err := startInvestigator(ctx, logger, investigatorTools(docs)...)
+	if err != nil {
+		logStartError(ctx, logger, err)
+		return exitError
+	}
+	defer func() { _ = inv.Close() }()
 
 	ui := web.App()
 	if ui == nil {
@@ -278,7 +289,7 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 	serve := func(ctx context.Context) error {
 		return serveSignalling(ctx, stopping, func(ctx context.Context) error { return srv.Run(ctx, ln) })
 	}
-	if err := runTogether(ctx, serve, sched.Run); err != nil {
+	if err := runTogether(ctx, serve, inv.Serve, sched.Run); err != nil {
 		logger.LogAttrs(ctx, slog.LevelError, "stopped", slog.Any("error", err))
 		return exitError
 	}
@@ -768,20 +779,24 @@ func serveSignalling(ctx context.Context, stopping chan<- struct{}, serve func(c
 	return serve(ctx)
 }
 
-// runTogether runs server and scheduler until ctx ends or either returns.
-// When one returns, the other's context is cancelled; it waits for both and
-// returns their errors joined (server first).
-func runTogether(ctx context.Context, server, scheduler func(context.Context) error) error {
+// runTogether runs server and others until ctx ends or one of them returns.
+// When one returns, the context of the rest is cancelled; it waits for all
+// and returns their errors joined, in the order given (server first).
+func runTogether(ctx context.Context, server func(context.Context) error, others ...func(context.Context) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	schedDone := make(chan error, 1)
-	go func() {
-		defer cancel()
-		schedDone <- scheduler(ctx)
-	}()
+	errs := make([]error, 1+len(others))
+	var wg sync.WaitGroup
+	for i, other := range others {
+		wg.Go(func() {
+			defer cancel()
+			errs[1+i] = other(ctx)
+		})
+	}
 
-	serverErr := server(ctx)
+	errs[0] = server(ctx)
 	cancel()
-	return errors.Join(serverErr, <-schedDone)
+	wg.Wait()
+	return errors.Join(errs...)
 }
