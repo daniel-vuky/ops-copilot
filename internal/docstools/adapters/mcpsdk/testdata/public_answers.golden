@@ -1,0 +1,137 @@
+=== initialize
+HTTP/1.1 200 OK
+Cache-Control: no-store
+Content-Type: application/json
+(length -1, transfer encoding [chunked], close false)
+{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}},"protocolVersion":"2025-06-18","serverInfo":{"name":"ops-copilot","version":"test"}}}
+--- log
+=== initialized notification
+HTTP/1.1 202 Accepted
+Cache-Control: no-store
+(length -1, transfer encoding [chunked], close false)
+
+--- log
+=== tools/list
+HTTP/1.1 200 OK
+Cache-Control: no-store
+Content-Type: application/json
+(length -1, transfer encoding [chunked], close false)
+{"jsonrpc":"2.0","id":2,"result":{"ttlMs":0,"cacheScope":"public","tools":[{"annotations":{"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Read a document"},"description":"Read one part of a document's text, at most 24,000 bytes, from its start or from a page and offset. The answer names the pages and sections it covers and, when more text follows, the page and offset to pass to read the next part.","inputSchema":{"type":"object","properties":{"doc":{"type":"integer","description":"the document's number, the N of doc N"},"page":{"type":["null","integer"],"description":"the page to start at, from a search hit or the previous part; the first page when left out"},"offset":{"type":["null","integer"],"description":"the byte offset in that page to start at, from a search hit or the previous part; 0 when left out"}},"required":["doc"],"additionalProperties":false},"name":"get_doc","outputSchema":{"type":"object","properties":{"doc":{"type":"integer"},"name":{"type":"string"},"first_page":{"type":"integer"},"last_page":{"type":"integer"},"sections":{"type":["null","array"],"items":{"type":"string"}},"more_sections":{"type":"integer"},"text":{"type":"string"},"next":{"type":["null","object"],"properties":{"page":{"type":"integer"},"offset":{"type":"integer"}},"required":["page","offset"],"additionalProperties":false}},"required":["doc","name","sections","text"],"additionalProperties":false},"title":"Read a document"},{"annotations":{"idempotentHint":true,"openWorldHint":false,"readOnlyHint":true,"title":"Search documents"},"description":"Search the documents of the Ops Copilot knowledge library. Each hit names the document (doc N), its page and section, a snippet, and the page and offset to pass to get_doc to read from where it matched.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"the words to search for; only the first 500 bytes are used"},"limit":{"type":["null","integer"],"description":"the most hits to return, 1 to 20; 10 when left out"}},"required":["query"],"additionalProperties":false},"name":"search_docs","outputSchema":{"type":"object","properties":{"hits":{"type":["null","array"],"items":{"type":"object","properties":{"doc":{"type":"integer"},"name":{"type":"string"},"page":{"type":"integer"},"section":{"type":"string"},"snippet":{"type":"string"},"offset":{"type":"integer"}},"required":["doc","name","page","snippet","offset"],"additionalProperties":false}}},"required":["hits"],"additionalProperties":false},"title":"Search documents"}]}}
+--- log
+=== search_docs
+HTTP/1.1 200 OK
+Cache-Control: no-store
+Content-Type: application/json
+(length -1, transfer encoding [chunked], close false)
+{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"1 hit:\n\n1. doc 1: runbook.md, page 1, section \"Restart\"\n   Restart the worker\n   Read it: get_doc with doc 1, page 1, offset 0\n"}],"structuredContent":{"hits":[{"doc":1,"name":"runbook.md","offset":0,"page":1,"section":"Restart","snippet":"Restart the worker"}]}}}
+--- log
+=== search_docs refused
+HTTP/1.1 200 OK
+Cache-Control: no-store
+Content-Type: application/json
+(length -1, transfer encoding [chunked], close false)
+{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"The limit must be between 1 and 20"}],"isError":true}}
+--- log
+=== search_docs wrong type
+HTTP/1.1 200 OK
+Cache-Control: no-store
+Content-Type: application/json
+(length -1, transfer encoding [chunked], close false)
+{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"validating \"arguments\": validating root: validating /properties/limit: type: 5 has type \"string\", want one of \"null, integer\""}],"isError":true}}
+--- log
+=== get_doc
+HTTP/1.1 200 OK
+Cache-Control: no-store
+Content-Type: application/json
+(length -1, transfer encoding [chunked], close false)
+{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"Document 1: runbook.md\nPage 1\nSections:\n- Restart\nEnd of document.\n\n# Restart\nRestart the worker with PART-MARKER-5c1e.\n"}],"structuredContent":{"doc":1,"first_page":1,"last_page":1,"name":"runbook.md","sections":["Restart"],"text":"# Restart\nRestart the worker with PART-MARKER-5c1e.\n"}}}
+--- log
+=== get_doc refused
+HTTP/1.1 200 OK
+Cache-Control: no-store
+Content-Type: application/json
+(length -1, transfer encoding [chunked], close false)
+{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"No document 99"}],"isError":true}}
+--- log
+=== get_doc missing doc
+HTTP/1.1 200 OK
+Cache-Control: no-store
+Content-Type: application/json
+(length -1, transfer encoding [chunked], close false)
+{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"validating \"arguments\": validating root: required: missing properties: [\"doc\"]"}],"isError":true}}
+--- log
+=== panic in a tool
+HTTP/1.1 200 OK
+Cache-Control: no-store
+Content-Type: application/json
+(length -1, transfer encoding [chunked], close false)
+{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"internal error"}],"isError":true}}
+--- log
+{"level":"ERROR","msg":"mcp: handler panicked","method":"tools/call","panic":"*errors.errorString","stack":"STACK"}
+=== panic in another method
+HTTP/1.1 200 OK
+Cache-Control: no-store
+Content-Type: application/json
+(length -1, transfer encoding [chunked], close false)
+{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"internal error"}}
+--- log
+{"level":"ERROR","msg":"mcp: handler panicked","method":"tools/list","panic":"string","stack":"STACK"}
+=== batch
+HTTP/1.1 400 Bad Request
+Cache-Control: no-store
+Content-Length: 78
+Content-Type: application/json; charset=utf-8
+(length 78, transfer encoding [], close false)
+{"error":{"code":"bad_request","message":"JSON-RPC batches are not accepted"}}
+--- log
+=== blanks over 64 KiB
+HTTP/1.1 413 Request Entity Too Large
+Cache-Control: no-store
+Content-Length: 74
+Content-Type: application/json; charset=utf-8
+(length 74, transfer encoding [], close false)
+{"error":{"code":"too_large","message":"the request body is over 64 KiB"}}
+--- log
+=== object over 64 KiB
+HTTP/1.1 413 Request Entity Too Large
+Cache-Control: no-store
+Content-Type: text/plain; charset=utf-8
+X-Content-Type-Options: nosniff
+(length -1, transfer encoding [chunked], close false)
+request body exceeds 65536 bytes
+
+--- log
+=== stalled before the first byte
+HTTP/1.1 400 Bad Request
+Cache-Control: no-store
+Content-Length: 78
+Content-Type: application/json; charset=utf-8
+(length 78, transfer encoding [], close true)
+{"error":{"code":"bad_request","message":"the request body stopped arriving"}}
+--- log
+=== stalled after the first byte
+HTTP/1.1 400 Bad Request
+Cache-Control: no-store
+Content-Type: text/plain; charset=utf-8
+X-Content-Type-Options: nosniff
+(length -1, transfer encoding [chunked], close true)
+failed to read body: body stopped arriving
+
+--- log
+=== no credential
+HTTP/1.1 401 Unauthorized
+Cache-Control: no-store
+Content-Length: 92
+Content-Type: application/json; charset=utf-8
+Www-Authenticate: Bearer resource_metadata="https://ops.example.test/.well-known/oauth-protected-resource/mcp"
+(length 92, transfer encoding [], close false)
+{"error":{"code":"unauthenticated","message":"a valid access token or API key is required"}}
+--- log
+=== other origin
+HTTP/1.1 403 Forbidden
+Cache-Control: no-store
+Content-Length: 61
+Content-Type: application/json; charset=utf-8
+(length 61, transfer encoding [], close false)
+{"error":{"code":"forbidden","message":"origin not allowed"}}
+--- log

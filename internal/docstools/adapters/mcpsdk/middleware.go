@@ -1,24 +1,18 @@
 package mcpsdk
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"time"
 
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/mcphttp"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/logging"
 )
-
-// maxBody is the bound of a /mcp request body, in bytes (ADR 0014 decision
-// 2): the read deadline accounts for it, the batch peek reads through it,
-// and the SDK's MaxRequestBodyBytes is set to it.
-const maxBody int64 = 64 << 10
 
 // resourceMetadataPath is the protected resource metadata of /mcp (RFC
 // 9728), named in WWW-Authenticate on every 401 (ADR 0014 decision 4).
@@ -28,9 +22,6 @@ const resourceMetadataPath = "/.well-known/oauth-protected-resource/mcp"
 // (ADR 0014 decision 4).
 const retryAfter = "60"
 
-// peekChunk is how many bytes the batch peek reads at a time.
-const peekChunk = 512
-
 // The fixed answers of the middleware. None names the check that failed or
 // echoes the request (ADR 0014 decisions 3 and 4).
 const (
@@ -38,15 +29,7 @@ const (
 	msgUnauthorized = "a valid access token or API key is required"
 	msgTooMany      = "too many requests, try again later"
 	msgInternal     = "internal error"
-	msgBatch        = "JSON-RPC batches are not accepted"
-	msgStalled      = "the request body stopped arriving"
-	msgTooLarge     = "the request body is over 64 KiB"
 )
-
-// errBodyStopped replaces any read error of a /mcp body other than io.EOF
-// and *http.MaxBytesError, so the SDK's 400 text never holds a net error or
-// an address (ADR 0009 §2).
-var errBodyStopped = errors.New("body stopped arriving")
 
 // MiddlewareOptions configures Middleware.
 type MiddlewareOptions struct {
@@ -86,7 +69,7 @@ type middleware struct {
 // Middleware returns next behind the checks of a request on /mcp (ADR 0014
 // decisions 2–5), in this order:
 //
-//  1. The read deadline of ADR 0009 §2 with n = maxBody, from
+//  1. The read deadline of ADR 0009 §2 with n = mcphttp.MaxBody, from
 //     httpserver.BodyLimits with no drain (0009 §3 does not apply).
 //  2. Origin: absent passes; exactly one value equal to PublicURL passes;
 //     anything else (empty, "null", unparsable, another origin, repeated)
@@ -102,12 +85,12 @@ type middleware struct {
 //     WWW-Authenticate and body, whatever failed.
 //  4. next gets a clone of the request without Authorization, X-Api-Key and
 //     Cookie, with the Caller in its context (CallerFrom).
-//  5. The batch peek reads up to the first non-blank byte through the
-//     maxBody bound: "[" answers 400 bad_request; more than maxBody blank
-//     bytes answer 413 too_large; a body that stops arriving first answers
-//     400 bad_request. next reads the peeked bytes, then the rest of the
-//     body through the same bound; a read error other than io.EOF and
-//     *http.MaxBytesError reaches it as "body stopped arriving".
+//  5. The batch peek (mcphttp.PeekBody) reads up to the first non-blank
+//     byte through the MaxBody bound: "[" answers 400 bad_request; more than
+//     MaxBody blank bytes answer 413 too_large; a body that stops arriving
+//     first answers 400 bad_request. next reads the peeked bytes, then the
+//     rest of the body through the same bound; a read error other than
+//     io.EOF and *http.MaxBytesError reaches it as "body stopped arriving".
 //
 // Every answer carries Cache-Control: no-store and no Access-Control-*
 // header (ADR 0014 decision 2), next's included.
@@ -147,7 +130,7 @@ func Middleware(next http.Handler, o MiddlewareOptions) http.Handler {
 		ipHeader:  o.TrustedIPHeader,
 		log:       o.Logger,
 	}
-	limits := httpserver.BodyLimits{DrainLimit: maxBody, Base: base, MinRate: rate, MaxDrains: 0}
+	limits := httpserver.BodyLimits{DrainLimit: mcphttp.MaxBody, Base: base, MinRate: rate, MaxDrains: 0}
 	return limits.Wrap(m)
 }
 
@@ -165,7 +148,7 @@ func isOrigin(s string) bool {
 // ServeHTTP runs the checks after the read deadline, then next, then the
 // flush and the stamp.
 func (m *middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	nw := &noStoreWriter{ResponseWriter: w}
+	nw := mcphttp.NoStore(w)
 	if !m.originAllowed(r) {
 		httpserver.WriteJSONError(nw, http.StatusForbidden, "forbidden", msgOrigin)
 		return
@@ -180,7 +163,7 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	inner.Header.Del("Authorization")
 	inner.Header.Del("X-Api-Key")
 	inner.Header.Del("Cookie")
-	body, ok := peekBody(nw, r.Body)
+	body, ok := mcphttp.PeekBody(nw, r.Body)
 	if !ok {
 		return
 	}
@@ -254,81 +237,4 @@ func (m *middleware) authenticate(w http.ResponseWriter, r *http.Request) (Calle
 func (m *middleware) unauthorized(w http.ResponseWriter) {
 	w.Header().Set("WWW-Authenticate", m.challenge)
 	httpserver.WriteJSONError(w, http.StatusUnauthorized, "unauthenticated", msgUnauthorized)
-}
-
-// peekBody reads body through the maxBody bound up to its first non-blank
-// byte (ADR 0014 decision 2). It returns the body next reads (the peeked
-// bytes, then the rest through the same bound), or answers the refusal and
-// returns false: 400 for a batch or a body that stopped arriving, 413 for
-// more than maxBody blank bytes. An empty or all-blank body passes.
-func peekBody(w http.ResponseWriter, body io.ReadCloser) (io.ReadCloser, bool) {
-	if body == nil {
-		body = http.NoBody
-	}
-	limited := http.MaxBytesReader(w, body, maxBody)
-	var peeked []byte
-	chunk := make([]byte, peekChunk)
-	for {
-		n, err := limited.Read(chunk)
-		if i := firstNonBlank(chunk[:n]); i >= 0 {
-			if chunk[i] == '[' {
-				httpserver.WriteJSONError(w, http.StatusBadRequest, "bad_request", msgBatch)
-				return nil, false
-			}
-			peeked = append(peeked, chunk[:n]...)
-			break
-		}
-		peeked = append(peeked, chunk[:n]...)
-		if err == nil {
-			continue
-		}
-		var tooLarge *http.MaxBytesError
-		switch {
-		case errors.Is(err, io.EOF):
-		case errors.As(err, &tooLarge):
-			httpserver.WriteJSONError(w, http.StatusRequestEntityTooLarge, "too_large", msgTooLarge)
-			return nil, false
-		default:
-			httpserver.WriteJSONError(w, http.StatusBadRequest, "bad_request", msgStalled)
-			return nil, false
-		}
-		break
-	}
-	return &peekedBody{r: io.MultiReader(bytes.NewReader(peeked), limited), c: limited}, true
-}
-
-// firstNonBlank returns the index of the first byte of b that is not JSON
-// whitespace, or -1.
-func firstNonBlank(b []byte) int {
-	for i, c := range b {
-		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
-			return i
-		}
-	}
-	return -1
-}
-
-// peekedBody is the body next reads after the peek. A read error other than
-// io.EOF and *http.MaxBytesError becomes errBodyStopped.
-type peekedBody struct {
-	r io.Reader
-	c io.Closer
-}
-
-// Read reads the peeked bytes, then the rest of the body.
-func (b *peekedBody) Read(p []byte) (int, error) {
-	n, err := b.r.Read(p)
-	if err == nil || errors.Is(err, io.EOF) {
-		return n, err
-	}
-	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) {
-		return n, err
-	}
-	return n, errBodyStopped
-}
-
-// Close closes the request body.
-func (b *peekedBody) Close() error {
-	return b.c.Close()
 }

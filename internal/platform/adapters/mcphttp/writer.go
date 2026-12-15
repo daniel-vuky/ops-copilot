@@ -1,17 +1,25 @@
-package mcpsdk
+package mcphttp
 
 import (
 	"net/http"
 	"strings"
 )
 
-// cacheNoStore is the Cache-Control of every /mcp answer (ADR 0014 decision
-// 2).
+// cacheNoStore is the Cache-Control of every answer of an MCP endpoint (ADR
+// 0014 decision 2, ADR 0021 decision 8).
 const cacheNoStore = "no-store"
 
-// corsPrefix starts every CORS response header; /mcp sends none (ADR 0014
-// decision 2).
+// corsPrefix starts every CORS response header; an MCP endpoint sends none
+// (ADR 0014 decision 2).
 const corsPrefix = "Access-Control-"
+
+// NoStore returns w with Cache-Control: no-store set, and every
+// Access-Control-* header removed, on whatever answer is written through it
+// (ADR 0014 decision 2). The result keeps Flush and Unwrap, so
+// http.ResponseController works on it.
+func NoStore(w http.ResponseWriter) http.ResponseWriter {
+	return &noStoreWriter{ResponseWriter: w}
+}
 
 // noStoreWriter sets Cache-Control: no-store, and removes any
 // Access-Control-* header, at each WriteHeader and at the first Write or

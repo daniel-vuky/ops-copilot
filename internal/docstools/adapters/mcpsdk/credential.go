@@ -1,8 +1,10 @@
 // Package mcpsdk serves the document tools on the public /mcp endpoint (ADR
 // 0014 decisions 2–4 and 10). It holds the /mcp HTTP middleware (read
 // deadline, Origin, credential through a Checker port, batch refusal,
-// no-store) and the MCP SDK server; it is the only package besides cmd/
-// tests that imports the SDK (ADR 0014 decision 1).
+// no-store) and the MCP SDK server. What it shares with the investigator's
+// internal endpoint is in internal/platform/adapters/mcphttp (ADR 0021
+// decision 8). Only adapters and cmd/ tests import the SDK (ADR 0014
+// decision 1).
 package mcpsdk
 
 import (
