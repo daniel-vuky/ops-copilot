@@ -31,6 +31,22 @@ function zeroWireText(config: ServerConfigResponse): string {
 }
 
 /**
+ * CompanyMcpValue is the Company MCP row (ADR 0023 decision 10): whether the
+ * token is set and, when it is, how many read tools are allowed.
+ */
+function CompanyMcpValue({ row }: { row: ServerConfigResponse["company_mcp"] }) {
+  if (!row.token_set) {
+    return <>Token not set</>;
+  }
+  return (
+    <>
+      Token set · <span className="mono">{row.allowed_tools}</span> read {row.allowed_tools === 1 ? "tool" : "tools"}{" "}
+      allowed
+    </>
+  );
+}
+
+/**
  * Rows are the rows of the panel, in the order of the design (ADR 0019
  * decision 1), then the Zero Wire row last (ADR 0020 decision 21).
  */
@@ -45,6 +61,10 @@ function Rows({ config }: { config: ServerConfigResponse }) {
       <dd>{listText(config.allowed_domains)}</dd>
       <dt>Admins</dt>
       <dd>{listText(config.admins)}</dd>
+      <dt>Company MCP</dt>
+      <dd>
+        <CompanyMcpValue row={config.company_mcp} />
+      </dd>
       <dt>Zero Wire</dt>
       <dd>{zeroWireText(config)}</dd>
     </dl>

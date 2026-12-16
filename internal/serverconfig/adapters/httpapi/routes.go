@@ -32,12 +32,15 @@ type APIMux interface {
 // display_tz:
 //
 //	{"allowed_people": 18, "allowed_domains": [], "admins": ["admin@example.com"],
+//	 "company_mcp": {"token_set": true, "allowed_tools": 4},
 //	 "zero_wire": {"enabled": true, "last_fetched_at": "2026-12-10T23:00:07Z"},
 //	 "display_tz": "Asia/Ho_Chi_Minh"}
 //
 // allowed_people is the number of ALLOWED_EMAILS entries; the entries are
 // never returned. allowed_domains and admins are sorted, and [] when empty,
-// never null. zero_wire.last_fetched_at is RFC 3339 in UTC, or null when
+// never null. company_mcp says whether COMPANY_MCP_TOKEN is set and counts
+// the names in COMPANY_MCP_TOOLS; neither value is returned (ADR 0023
+// decision 10). zero_wire.last_fetched_at is RFC 3339 in UTC, or null when
 // Zero Wire is off (zw is then not called), never fetched, or zw is nil
 // (ADR 0020 decision 21). When zw fails the answer is 500 internal, with
 // no partial answer, and zw's error is logged at error (ADR 0019 decision
@@ -49,6 +52,7 @@ func Register(h APIMux, v serverconfig.View, zw serverconfig.ZeroWireStatus, dis
 		AllowedPeople:  v.AllowedPeople,
 		AllowedDomains: nonNil(v.AllowedDomains),
 		Admins:         nonNil(v.Admins),
+		CompanyMCP:     companyMCPRow{TokenSet: v.CompanyMCPTokenSet, AllowedTools: v.CompanyMCPAllowedTools},
 		ZeroWire:       zeroWireRow{Enabled: v.ZeroWireEnabled},
 		DisplayTZ:      displayTZ,
 	}

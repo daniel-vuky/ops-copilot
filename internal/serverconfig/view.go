@@ -17,8 +17,8 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/platform/config"
 )
 
-// View is the server configuration shown in Settings, one field per row,
-// in the order of design/ui/Settings.dc.html (ADR 0019 decision 1). A
+// View is the server configuration shown in Settings, one or more fields per
+// row, in the order of design/ui/Settings.dc.html (ADR 0019 decision 1). A
 // ticket that adds a row adds its field here, to the answer, to the panel
 // and to the adapter test's row list (decision 3).
 type View struct {
@@ -29,6 +29,13 @@ type View struct {
 	AllowedDomains []string
 	// Admins is ADMIN_EMAILS, normalised and sorted; never nil.
 	Admins []string
+	// CompanyMCPTokenSet reports whether COMPANY_MCP_TOKEN is set, the
+	// first part of the Company MCP row (ADR 0023 decision 10). The token
+	// itself is never read here (ADR 0019 decision 3).
+	CompanyMCPTokenSet bool
+	// CompanyMCPAllowedTools is the number of names in COMPANY_MCP_TOOLS. The
+	// names are never shown.
+	CompanyMCPAllowedTools int
 	// ZeroWireEnabled is ZERO_WIRE_ENABLED, the first part of the Zero
 	// Wire row, last in the panel (ADR 0020 decision 21). The row's last
 	// fetch changes at run time and is read through ZeroWireStatus.
@@ -49,9 +56,11 @@ type ZeroWireStatus interface {
 // than nil when the list is empty, so the answer has [] and never null.
 func FromConfig(cfg config.Config) View {
 	return View{
-		AllowedPeople:  len(cfg.AllowedEmails),
-		AllowedDomains: copyList(cfg.AllowedDomains),
-		Admins:         copyList(cfg.AdminEmails),
+		AllowedPeople:          len(cfg.AllowedEmails),
+		AllowedDomains:         copyList(cfg.AllowedDomains),
+		Admins:                 copyList(cfg.AdminEmails),
+		CompanyMCPTokenSet:     cfg.CompanyMCPTokenSet(),
+		CompanyMCPAllowedTools: len(cfg.CompanyMCPTools),
 		// A bool carries no credential (ADR 0020 decision 22).
 		ZeroWireEnabled: cfg.ZeroWireEnabled,
 	}

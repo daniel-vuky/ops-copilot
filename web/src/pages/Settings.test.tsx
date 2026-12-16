@@ -92,6 +92,7 @@ const serverConfig: ServerConfigResponse = {
   allowed_people: 18,
   allowed_domains: [],
   admins: ["ada.lovelace@example.com"],
+  company_mcp: { token_set: true, allowed_tools: 4 },
   zero_wire: { enabled: true, last_fetched_at: null },
   display_tz: "Asia/Ho_Chi_Minh",
 };

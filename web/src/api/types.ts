@@ -380,6 +380,11 @@ export type ServerConfigResponse = {
   /** admins is ADMIN_EMAILS, sorted; empty when none. */
   admins: string[];
   /**
+   * company_mcp says whether COMPANY_MCP_TOKEN is set and how many tools
+   * COMPANY_MCP_TOOLS allows; neither value is sent (ADR 0023 decision 10).
+   */
+  company_mcp: { token_set: boolean; allowed_tools: number };
+  /**
    * zero_wire is ZERO_WIRE_ENABLED and the last successful feed fetch
    * (RFC 3339 in UTC), null when off or never fetched (ADR 0020 decision 21).
    */
