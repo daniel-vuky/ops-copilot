@@ -166,6 +166,7 @@ func watchedClient(t *testing.T, origin string) (*Client, *watcher) {
 		t.Fatalf("parse the URL of the server: %v", err)
 	}
 	w := &watcher{t: t, base: c.base, want: want}
+	w.transport().Proxy = nil // or HTTPS_PROXY would take the tests to a real proxy
 	c.base = w
 	t.Cleanup(w.transport().CloseIdleConnections)
 	t.Cleanup(func() {

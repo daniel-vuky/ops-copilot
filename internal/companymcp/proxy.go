@@ -59,6 +59,9 @@ type Proxy struct {
 	// noted holds the reason or the warning of each tool in the last good
 	// list. Only Run uses it.
 	noted map[string]string
+	// failed is why the last try failed, the zero failure after a good one. Only
+	// Run uses it.
+	failed failure
 
 	mu sync.Mutex // guards what follows
 	// fit is the last good list. The map is replaced and never changed, so it
@@ -107,7 +110,7 @@ func (p *Proxy) ToolNames() []string { return slices.Clone(p.tools) }
 //
 // While no try of Run has ended it waits for the first, at most 10 seconds and
 // within ctx. A wait that runs out gives no definition and no error. An error
-// is that of the repositories.
+// is that of the repositories or of writing a definition.
 func (p *Proxy) Definitions(ctx context.Context, projectID int64) (map[string]Definition, error) {
 	if len(p.tools) == 0 {
 		return nil, nil

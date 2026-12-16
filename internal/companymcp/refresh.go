@@ -2,6 +2,7 @@ package companymcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -64,36 +65,45 @@ func (p *Proxy) Run(ctx context.Context) error {
 	return nil
 }
 
+// failure says why a try failed, in what may be logged of it (ADR 0023 decisions
+// 4, 8 and 9). The zero failure is a good try.
+type failure struct {
+	cause  string // the type of the error or of the panic value
+	status int    // the Code of a *StatusError, else 0
+}
+
 // refresh makes one try and reports whether it got a list. A try that ends
 // after ctx changes nothing, since it says nothing of the company MCP.
 func (p *Proxy) refresh(ctx context.Context) (good bool) {
-	l, cause := p.look(ctx)
+	l, failed := p.look(ctx)
+	good = failed == failure{}
 	if ctx.Err() != nil {
 		return false
 	}
 	now := Status{State: StateReachable, CheckedAt: p.clock.Now()}
-	if cause != "" {
+	if !good {
 		now.State = StateUnreachable
 	}
 
 	p.mu.Lock()
 	before := p.status.State
 	p.status = now
-	if cause == "" {
+	if good {
 		p.fit = l.tools
 	}
 	p.mu.Unlock()
 
-	if now.State != before {
-		p.logState(ctx, now.State, cause)
+	if now.State != before || failed != p.failed {
+		p.logState(ctx, now.State, failed)
 	}
-	if cause == "" {
+	p.failed = failed
+	if good {
 		p.logTools(ctx, l)
 	}
 	if before == StateChecking {
 		close(p.tried)
 	}
-	return cause == ""
+	return good
 }
 
 // listing is what fit says of one list.
@@ -103,33 +113,42 @@ type listing struct {
 }
 
 // look asks for the list and judges it, within CallTimeout. When that fails or
-// panics, cause is the type of the error or of the panic value, which is all
-// that may be logged of either (ADR 0023 decisions 4 and 8).
-func (p *Proxy) look(ctx context.Context) (l listing, cause string) {
+// panics, failed says why.
+func (p *Proxy) look(ctx context.Context) (l listing, failed failure) {
 	ctx, cancel := context.WithTimeout(ctx, CallTimeout)
 	defer cancel()
 	defer func() {
 		if v := recover(); v != nil {
-			l, cause = listing{}, fmt.Sprintf("%T", v)
+			l, failed = listing{}, failure{cause: fmt.Sprintf("%T", v)}
 			// A fault of the binary, which "unreachable" would hide.
-			p.log.LogAttrs(ctx, slog.LevelError, "company mcp: the refresh panicked", slog.String("cause", cause))
+			p.log.LogAttrs(ctx, slog.LevelError, "company mcp: the refresh panicked", slog.String("cause", failed.cause))
 		}
 	}()
 	list, err := p.server.ListTools(ctx)
 	if err != nil {
-		return listing{}, fmt.Sprintf("%T", err)
+		failed.cause = fmt.Sprintf("%T", err)
+		var unexpected *StatusError
+		if errors.As(err, &unexpected) {
+			failed.status = unexpected.Code
+		}
+		return listing{}, failed
 	}
 	l.tools, l.reasons, l.warnings = fit(list, p.tools, p.repoArg)
-	return l, ""
+	return l, failure{}
 }
 
-// logState logs a change of state (ADR 0023 decision 9).
-func (p *Proxy) logState(ctx context.Context, state State, cause string) {
+// logState logs a change of state, or of the failure while the state stays
+// unreachable (ADR 0023 decision 9).
+func (p *Proxy) logState(ctx context.Context, state State, failed failure) {
 	if state == StateReachable {
 		p.log.LogAttrs(ctx, slog.LevelInfo, "company mcp: reachable")
 		return
 	}
-	p.log.LogAttrs(ctx, slog.LevelWarn, "company mcp: unreachable", slog.String("cause", cause))
+	attrs := []slog.Attr{slog.String("cause", failed.cause)}
+	if failed.status != 0 {
+		attrs = append(attrs, slog.Int("status", failed.status))
+	}
+	p.log.LogAttrs(ctx, slog.LevelWarn, "company mcp: unreachable", attrs...)
 }
 
 // logTools logs each tool whose reason or warning is not that of the last good

@@ -39,7 +39,7 @@ type RateLimitError struct{}
 func (e *RateLimitError) Error() string { return "company mcp: rate limited" }
 
 // StatusError reports a status that is not 2xx and that no other error covers.
-// The status is in Code, and Error leaves that out.
+// The status is in Code, which the log may name, and Error leaves that out.
 type StatusError struct{ Code int }
 
 // Error returns a fixed text without Code.

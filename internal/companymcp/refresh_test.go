@@ -101,7 +101,7 @@ func TestRunStatus(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		good := try{tools: []ServerTool{readFile(checkSchema)}, takes: time.Second}
 		e := newEnv(t)
-		e.server.list, _ = script(good, try{err: &TokenError{}}, try{err: &StatusError{Code: 503}}, good, try{tools: []ServerTool{}})
+		e.server.list, _ = script(good, try{err: &TokenError{}}, try{err: &TokenError{}}, good, try{tools: []ServerTool{}})
 		if got := e.proxy.Status(); got != (Status{State: StateChecking}) {
 			t.Errorf("Status() before Run = %v", got)
 		}
@@ -201,6 +201,41 @@ func TestRunLogsTools(t *testing.T) {
 	})
 }
 
+// TestRunLogsCause checks that the unreachable line comes again when the cause
+// changes, the status of a *StatusError included, and only then.
+func TestRunLogsCause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		good := try{tools: []ServerTool{readFile(checkSchema)}}
+		e := newEnv(t)
+		e.server.list, _ = script(
+			try{err: &UnreachableError{}}, try{err: &UnreachableError{}}, try{err: &TokenError{}},
+			try{err: &StatusError{Code: 502}}, try{err: &StatusError{Code: 502}}, try{err: &StatusError{Code: 503}},
+			good, try{err: &StatusError{Code: 503}},
+		)
+		e.start(t)
+		time.Sleep(11*time.Minute + time.Second) // into the wait after the last failed try
+		synctest.Wait()
+
+		const unreachable = `"level":"WARN","msg":"company mcp: unreachable","cause":"*companymcp.`
+		want := []string{
+			unreachable + `UnreachableError"}`,
+			unreachable + `TokenError"}`,
+			unreachable + `StatusError","status":502}`,
+			unreachable + `StatusError","status":503}`,
+			`"level":"INFO","msg":"company mcp: reachable"}`,
+			unreachable + `StatusError","status":503}`,
+		}
+		var got []string
+		for line := range strings.Lines(e.log.String()) {
+			_, line, _ = strings.Cut(strings.TrimSpace(line), ",") // the time
+			got = append(got, line)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("log = %q, want %q", got, want)
+		}
+	})
+}
+
 // TestRunPanic checks that a panic counts as a failed try and that only its
 // type is logged (ADR 0023 decision 4).
 func TestRunPanic(t *testing.T) {
@@ -219,7 +254,8 @@ func TestRunPanic(t *testing.T) {
 		}
 		time.Sleep(time.Minute)
 		synctest.Wait()
-		wantLog(t, e.log, "ERROR company mcp: the refresh panicked|cause=*errors.errorString")
+		wantLog(t, e.log,
+			"ERROR company mcp: the refresh panicked|cause=*errors.errorString", "WARN company mcp: unreachable|cause=*errors.errorString")
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		wantStatus(t, e.proxy, StateReachable)
@@ -346,8 +382,8 @@ func TestDefinitionsWait(t *testing.T) {
 	})
 }
 
-// TestConcurrentUse checks, with the race detector, that every listing shows
-// one whole list and never parts of two.
+// TestConcurrentUse checks that every listing shows one whole list and never
+// parts of two. Run it with -race to find a data race as well.
 func TestConcurrentUse(t *testing.T) {
 	version := func(description string) []ServerTool {
 		a, b := readFile(checkSchema), readFile(checkSchema)
