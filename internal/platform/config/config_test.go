@@ -381,7 +381,7 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 			prefixes: []string{"PUBLIC_URL: ", "DISPLAY_TZ: ", "LOG_LEVEL: "},
 		},
 		{
-			name: "all twenty-four bad",
+			name: "all twenty-eight bad",
 			env: map[string]string{
 				"PUBLIC_URL":            "http://ops.example.test",
 				"DISPLAY_TZ":            "Nope/Zone",
@@ -409,6 +409,10 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 				"NEW_RELIC_USER_API_KEY":  "NRAK-short",
 				"NEW_RELIC_ACCOUNT_ID":    "2147483648",
 				"NEW_RELIC_REGION":        "mars",
+				"COMPANY_MCP_URL":         "http://mcp.example.com/code",
+				"COMPANY_MCP_TOKEN":       "short-token",
+				"COMPANY_MCP_TOOLS":       "read.file",
+				"COMPANY_MCP_REPO_ARG":    "repo.name",
 			},
 			prefixes: []string{
 				"PUBLIC_URL: ", "DISPLAY_TZ: ", "LISTEN_ADDR: ", "LOG_LEVEL: ", "DATA_DIR: ",
@@ -417,7 +421,8 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 				"DOCUMENT_MAX_TOTAL_MB: ", "STACK_MAX_FILE_MB: ", "SMTP_HOST: ", "SMTP_TLS: ",
 				"SMTP_PORT: ", "SMTP_PASSWORD: ", "SMTP_FROM: ", "GOOGLE_CHAT_WEBHOOK_URL: ",
 				"ZERO_WIRE_ENABLED: ", "NEW_RELIC_USER_API_KEY: ", "NEW_RELIC_ACCOUNT_ID: ",
-				"NEW_RELIC_REGION: ",
+				"NEW_RELIC_REGION: ", "COMPANY_MCP_URL: ", "COMPANY_MCP_TOKEN: ", "COMPANY_MCP_TOOLS: ",
+				"COMPANY_MCP_REPO_ARG: ",
 			},
 		},
 	}
@@ -484,6 +489,7 @@ func TestLogAttrs(t *testing.T) {
 		"allowed_emails", "allowed_domains", "admin_emails", "trusted_ip_header",
 		"document_max_file_bytes", "document_max_total_bytes", "stack_max_file_bytes",
 		"email_configured", "chat_configured", "zero_wire_enabled", "new_relic_configured",
+		"company_mcp_configured", "company_mcp_tools",
 	}
 	if strings.Join(keys, ",") != strings.Join(want, ",") {
 		t.Errorf("keys = %v, want %v", keys, want)
@@ -505,6 +511,8 @@ func TestLogAttrs(t *testing.T) {
 		"chat_configured":          "false",
 		"zero_wire_enabled":        "false",
 		"new_relic_configured":     "false",
+		"company_mcp_configured":   "false",
+		"company_mcp_tools":        "0",
 	}
 	for k, v := range wantValues {
 		if got[k] != v {

@@ -171,6 +171,20 @@ type Config struct {
 	// NewRelicRegion is NEW_RELIC_REGION: "us" (the default), "eu" or "jp";
 	// "" when New Relic is not configured.
 	NewRelicRegion string
+	// CompanyMCPURL is COMPANY_MCP_URL with its scheme and host lower-cased
+	// and its port and path as written, or "" when the company MCP proxy is
+	// off (ADR 0023 decision 2). It is never logged.
+	CompanyMCPURL string
+	// CompanyMCPToken is COMPANY_MCP_TOKEN, the static token of the company
+	// MCP, set exactly when CompanyMCPURL is. It is never logged.
+	CompanyMCPToken Secret
+	// CompanyMCPTools lists the tool names of COMPANY_MCP_TOOLS as written,
+	// sorted; nil when no tool is allowed.
+	CompanyMCPTools []string
+	// CompanyMCPRepoArg is COMPANY_MCP_REPO_ARG, the argument of every
+	// company tool that names the repository. It is never "" when
+	// CompanyMCPTools has a name.
+	CompanyMCPRepoArg string
 }
 
 // VarError reports one environment variable with a bad value.
@@ -194,7 +208,9 @@ func (e *VarError) Error() string {
 // TRUSTED_IP_HEADER, DOCUMENT_MAX_FILE_MB, DOCUMENT_MAX_TOTAL_MB,
 // STACK_MAX_FILE_MB, SMTP_HOST, SMTP_TLS, SMTP_PORT, SMTP_USERNAME,
 // SMTP_PASSWORD, SMTP_FROM, GOOGLE_CHAT_WEBHOOK_URL, ZERO_WIRE_ENABLED,
-// NEW_RELIC_USER_API_KEY, NEW_RELIC_ACCOUNT_ID, NEW_RELIC_REGION.
+// NEW_RELIC_USER_API_KEY, NEW_RELIC_ACCOUNT_ID, NEW_RELIC_REGION,
+// COMPANY_MCP_URL, COMPANY_MCP_TOKEN, COMPANY_MCP_TOOLS,
+// COMPANY_MCP_REPO_ARG.
 func Load(getenv func(string) string) (Config, error) {
 	var (
 		cfg  Config
@@ -251,6 +267,7 @@ func Load(getenv func(string) string) (Config, error) {
 		errs = append(errs, err)
 	}
 	errs = append(errs, parseNewRelic(getenv, &cfg)...)
+	errs = append(errs, parseCompanyMCP(getenv, &cfg)...)
 
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
@@ -262,7 +279,9 @@ func Load(getenv func(string) string) (Config, error) {
 // appear as counts, so no email is logged, and the client secret is left out.
 // The notification channels appear only as whether each is configured, so no
 // SMTP or Chat value is logged, and New Relic the same way, without its key,
-// account or region. A future secret field must be a Secret.
+// account or region. The company MCP appears as whether it is configured and
+// how many tools are allowed, without its URL, token, tool names or argument.
+// A future secret field must be a Secret.
 func (c Config) LogAttrs() []slog.Attr {
 	return []slog.Attr{
 		slog.String("public_url", c.PublicURL),
@@ -281,6 +300,8 @@ func (c Config) LogAttrs() []slog.Attr {
 		slog.Bool("chat_configured", c.ChatConfigured()),
 		slog.Bool("zero_wire_enabled", c.ZeroWireEnabled),
 		slog.Bool("new_relic_configured", c.NewRelicConfigured()),
+		slog.Bool("company_mcp_configured", c.CompanyMCPConfigured()),
+		slog.Int("company_mcp_tools", len(c.CompanyMCPTools)),
 	}
 }
 
