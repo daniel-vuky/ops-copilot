@@ -1,15 +1,27 @@
-// Package docstools holds the logic of the two document tools of the
-// public /mcp endpoint, search_docs and get_doc (ADR 0002 §12, ADR 0014
-// decision 7): their inputs and range checks, the part rule that decides
-// where a get_doc answer ends, the plain-text answers and their size bound,
-// and the fixed texts a person can act on. It works against the document
-// library through the small Docs port, which *knowledge.Service satisfies.
+// Package docstools holds the logic of the two document tools, search_docs
+// and get_doc, in two forms: Tools for the public /mcp endpoint and Filtered
+// for the investigator.
 //
-// Results are not passed through the secret filter (ADR 0014 decision 7,
+// Tools is the public form (ADR 0002 §12, ADR 0014 decision 7): the inputs
+// and their range checks, the part rule that decides where a get_doc answer
+// ends, the plain-text answers and their size bound, and the fixed texts a
+// person can act on. It works against the document library through the small
+// Docs port, which *knowledge.Service satisfies.
+//
+// Its results are not passed through the secret filter (ADR 0014 decision 7,
 // clarifying ADR 0003 §5, which covers the investigator's runs): a person
 // reads through Claude what they can already read on the Knowledge screen.
-// The investigator's own document tools (UC-18) filter as ADR 0012 §10
-// says.
+//
+// Filtered is the investigator's form (ADR 0021 decisions 11 to 13). It
+// takes the same inputs and gives the same fixed texts, and answers one JSON
+// document whose text, names and titles passed the secret filter. Document
+// text is filtered together with up to 64 KiB on each side and then cut, so
+// the edge of a part or of an excerpt does not split a secret the filter
+// sees there. Names and titles are filtered on their own. Known limit: the
+// title of the section open at a part's start and the section title of a hit
+// are shown even when their heading lies in a match of the text
+// (TestFilteredOpenSection). Filtered is a type of its own, not a mode of
+// Tools, so an unfiltered tool cannot be given to the investigator.
 //
 // It is a domain package: it imports the standard library and non-adapter
 // packages of this module only (ADR 0001 §1), and no MCP SDK (ADR 0014

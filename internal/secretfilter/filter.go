@@ -13,8 +13,8 @@ const MaxInput = 4 << 20
 // never quote input, and neither ever comes with output.
 var (
 	// ErrInput reports input the filter refuses for good: over MaxInput,
-	// or invalid JSON. The same input fails again, so the caller refuses it
-	// (UC-13 answers 400).
+	// or invalid JSON, or a range View.Slice refuses. The same input fails
+	// again, so the caller refuses it (UC-13 answers 400).
 	ErrInput = errors.New("secretfilter: input refused")
 	// ErrInternal reports any other failure, a recovered panic included.
 	// The caller drops the tool result or stores and sends nothing.
@@ -93,11 +93,18 @@ func applyStages(s string, o Options, stages []stage) string {
 	if quiet(s, stages) {
 		return s
 	}
+	return join(runStages(s, o, stages))
+}
+
+// runStages applies the stages to s in order and returns its pieces, which
+// cover s in order and without a gap (see rawLen). A stage that fails
+// panics; the caller recovers.
+func runStages(s string, o Options, stages []stage) []piece {
 	ps := []piece{{text: s}}
 	for i := range stages {
 		ps = stages[i].apply(ps, o)
 	}
-	return join(ps)
+	return ps
 }
 
 // quiet reports whether no stage can match s: s is shorter than the
@@ -143,6 +150,9 @@ type stage struct {
 type piece struct {
 	text string
 	kind string
+	// raw is the length of the text a replaced match stood for, 0 for free
+	// text (see rawLen).
+	raw int
 }
 
 // present reports whether the stage's prefilter lets find run on s.
@@ -189,7 +199,7 @@ func (st *stage) apply(ps []piece, o Options) []piece {
 			if sp.start > last {
 				out = append(out, piece{text: p.text[last:sp.start]})
 			}
-			out = append(out, piece{kind: st.kind})
+			out = append(out, piece{kind: st.kind, raw: sp.end - sp.start})
 			last = sp.end
 		}
 		if last < len(p.text) {
@@ -252,7 +262,7 @@ func (st *stage) applyJoined(ps []piece, o Options) []piece {
 			if a > done {
 				out = append(out, piece{text: p.text[done:a]})
 			}
-			out = append(out, piece{kind: st.kind})
+			out = append(out, piece{kind: st.kind, raw: b - a})
 			done = b
 			if spans[k].end > pos+n {
 				break // the span goes on after this piece
@@ -271,6 +281,14 @@ func (st *stage) applyJoined(ps []piece, o Options) []piece {
 func pieceLen(p piece) int {
 	if p.kind != "" {
 		return len("[REDACTED:]") + len(p.kind)
+	}
+	return len(p.text)
+}
+
+// rawLen returns the length of the filter's input that p stands for.
+func rawLen(p piece) int {
+	if p.kind != "" {
+		return p.raw
 	}
 	return len(p.text)
 }

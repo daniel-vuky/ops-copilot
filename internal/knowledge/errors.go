@@ -21,7 +21,8 @@ var (
 	// DOCUMENT_MAX_TOTAL_MB (413 quota_exceeded).
 	ErrQuotaExceeded = errors.New("knowledge: library full")
 	// ErrNotFound reports an unknown document, or a deleted one where a
-	// live one is needed (404 not_found).
+	// live one is needed (404 not_found). TextAround also returns it for a
+	// live document that holds no text (ADR 0021 decision 10).
 	ErrNotFound = errors.New("knowledge: document not found")
 )
 

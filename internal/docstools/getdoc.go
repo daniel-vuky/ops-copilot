@@ -55,15 +55,45 @@ type DocPart struct {
 // (ADR 0010 §7 has no page 0) and a start the library refuses give a
 // *UserError with the fixed text; a library fault is an internal error.
 func (t *Tools) GetDoc(ctx context.Context, in GetDocInput) (DocPart, error) {
-	d, err := t.readable(ctx, in.Doc)
+	r, err := t.readPart(ctx, in)
+	if errors.Is(err, errStart) {
+		return DocPart{}, errBadPosition(in.Doc)
+	}
 	if err != nil {
 		return DocPart{}, err
+	}
+	return newDocPart(r.doc, r.parts, r.next), nil
+}
+
+// errStart reports a start that is not in the document's text. The callers
+// of readPart turn it into the fixed text of errBadPosition, the
+// investigator's get_doc only after it looked for a character that holds
+// the start (ADR 0021 decision 12).
+var errStart = errors.New("docstools: start is not in the text")
+
+// docRead is one part of a document before it is formatted: the document,
+// the text parts kept by the part rule, and the start of the next part or
+// nil. parts is empty for a start at the end of the text.
+type docRead struct {
+	doc   knowledge.Document
+	parts []knowledge.TextPart
+	next  *knowledge.TextCursor
+}
+
+// readPart checks the document's state, reads from in's start and applies
+// the part rule (ADR 0014 decision 7). It is the step the public get_doc
+// and the investigator's share (ADR 0021 decision 12). Its errors are those
+// of GetDoc, but for errStart in place of the position text.
+func (t *Tools) readPart(ctx context.Context, in GetDocInput) (docRead, error) {
+	d, err := t.readable(ctx, in.Doc)
+	if err != nil {
+		return docRead{}, err
 	}
 	var from knowledge.TextCursor
 	if in.Page != nil {
 		if *in.Page < 1 {
 			// Left as 0, the cursor would mean the first stored page.
-			return DocPart{}, errBadPosition(in.Doc)
+			return docRead{}, errStart
 		}
 		from.Page = *in.Page
 	}
@@ -72,14 +102,14 @@ func (t *Tools) GetDoc(ctx context.Context, in GetDocInput) (DocPart, error) {
 	}
 	parts, next, err := t.read(ctx, in.Doc, from)
 	if err != nil {
-		return DocPart{}, err
+		return docRead{}, err
 	}
 	if len(parts) == 0 {
 		// The document changed after the first read (deleted, replaced or
 		// failed), or the start is the end of its text: its state now
 		// answers (ADR 0014 decision 7).
 		if d, err = t.readable(ctx, in.Doc); err != nil {
-			return DocPart{}, err
+			return docRead{}, err
 		}
 		if from == (knowledge.TextCursor{}) {
 			// An indexed document has text from its start, so it was
@@ -87,26 +117,26 @@ func (t *Tools) GetDoc(ctx context.Context, in GetDocInput) (DocPart, error) {
 			// more, and call it still being processed if that is empty
 			// too.
 			if parts, next, err = t.read(ctx, in.Doc, from); err != nil {
-				return DocPart{}, err
+				return docRead{}, err
 			}
 			if len(parts) == 0 {
-				return DocPart{}, errProcessing(in.Doc)
+				return docRead{}, errProcessing(in.Doc)
 			}
 		}
 	}
 	parts, next = cutPart(parts, next)
-	return newDocPart(d, parts, next), nil
+	return docRead{doc: d, parts: parts, next: next}, nil
 }
 
 // read reads at most PartMax bytes of document id's text from from, and
-// maps a refused start and an unknown id to their fixed texts (ADR 0014
-// decision 7).
+// maps a refused start to errStart and an unknown id to its fixed text (ADR
+// 0014 decision 7).
 func (t *Tools) read(ctx context.Context, id int64, from knowledge.TextCursor,
 ) ([]knowledge.TextPart, *knowledge.TextCursor, error) {
 	parts, next, err := t.docs.Text(ctx, id, from, PartMax)
 	switch {
 	case errors.Is(err, knowledge.ErrBadRequest):
-		return nil, nil, errBadPosition(id)
+		return nil, nil, errStart
 	case errors.Is(err, knowledge.ErrNotFound):
 		return nil, nil, errNoDocument(id)
 	case err != nil:

@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
@@ -627,4 +632,267 @@ func TestReadTextBadHeadings(t *testing.T) {
 	if err == nil || errors.Is(err, knowledge.ErrBadRequest) || parts != nil || next != nil {
 		t.Errorf("ReadText = %v, %s, %v; want an error that is not ErrBadRequest", parts, cursorString(next), err)
 	}
+}
+
+// windowString renders w.
+func windowString(w knowledge.TextWindow) string {
+	return fmt.Sprintf("%q [%d:%d]", w.Text, w.Start, w.End)
+}
+
+// wantWindow computes in Go what ReadAround must return for valid
+// positions: the pages joined by "\n", cut margin bytes around the range,
+// with the two ends moved inwards to a character start.
+func wantWindow(pages []knowledge.Page, from, to knowledge.TextCursor, margin int) knowledge.TextWindow {
+	var all strings.Builder
+	start, end := 0, 0
+	for i, p := range pages {
+		if i > 0 {
+			all.WriteByte('\n')
+		}
+		if p.Number == from.Page {
+			start = all.Len() + from.Offset
+		}
+		if p.Number == to.Page {
+			end = all.Len() + to.Offset
+		}
+		all.WriteString(p.Text)
+	}
+	text := all.String()
+	lo, hi := max(start-margin, 0), min(end+margin, len(text))
+	for lo < start && !utf8.RuneStart(text[lo]) {
+		lo++
+	}
+	for hi > end && hi < len(text) && !utf8.RuneStart(text[hi]) {
+		hi--
+	}
+	return knowledge.TextWindow{Text: text[lo:hi], Start: start - lo, End: end - lo}
+}
+
+func TestReadAround(t *testing.T) {
+	t.Parallel()
+	// Joined: "abcde\nfgh\nijklm".
+	r := pagesDoc(t, knowledge.Page{Number: 1, Text: "abcde"}, knowledge.Page{Number: 3, Title: "Three", Text: "fgh"},
+		knowledge.Page{Number: 4, Text: "ijklm"})
+	at := func(page, offset int) knowledge.TextCursor { return knowledge.TextCursor{Page: page, Offset: offset} }
+	cases := []struct {
+		name     string
+		from, to knowledge.TextCursor
+		margin   int
+		want     knowledge.TextWindow
+	}{
+		{"inside one page", at(1, 2), at(1, 3), 1, knowledge.TextWindow{Text: "bcd", Start: 1, End: 2}},
+		{"margins clipped at both ends", at(1, 1), at(4, 4), 100,
+			knowledge.TextWindow{Text: "abcde\nfgh\nijklm", Start: 1, End: 14}},
+		{"largest margin", at(3, 0), at(3, 3), knowledge.MaxTextPart,
+			knowledge.TextWindow{Text: "abcde\nfgh\nijklm", Start: 6, End: 9}},
+		{"margins over three pages and a gap", at(3, 1), at(3, 2), 4,
+			knowledge.TextWindow{Text: "de\nfgh\nij", Start: 4, End: 5}},
+		{"margins of one joint", at(3, 0), at(3, 3), 1, knowledge.TextWindow{Text: "\nfgh\n", Start: 1, End: 4}},
+		{"range over two pages", at(1, 3), at(3, 2), 1, knowledge.TextWindow{Text: "cde\nfgh", Start: 1, End: 6}},
+		{"range over three pages", at(1, 4), at(4, 1), 0, knowledge.TextWindow{Text: "e\nfgh\ni", Start: 0, End: 7}},
+		{"empty range", at(3, 1), at(3, 1), 2, knowledge.TextWindow{Text: "\nfgh", Start: 2, End: 2}},
+		{"empty range without a margin", at(3, 1), at(3, 1), 0, knowledge.TextWindow{}},
+		{"empty range at the start", at(1, 0), at(1, 0), 2, knowledge.TextWindow{Text: "ab", Start: 0, End: 0}},
+		{"empty range at a page's end", at(1, 5), at(1, 5), 2, knowledge.TextWindow{Text: "de\nf", Start: 2, End: 2}},
+		{"from a page's end to the next page", at(1, 5), at(3, 0), 0, knowledge.TextWindow{Text: "\n", Start: 0, End: 1}},
+		{"to a page's end", at(3, 1), at(3, 3), 1, knowledge.TextWindow{Text: "fgh\n", Start: 1, End: 3}},
+		{"empty range at the end of the text", at(4, 5), at(4, 5), 2, knowledge.TextWindow{Text: "lm", Start: 2, End: 2}},
+		{"margin 0", at(1, 1), at(1, 4), 0, knowledge.TextWindow{Text: "bcd", Start: 0, End: 3}},
+		{"the whole text", at(1, 0), at(4, 5), 0, knowledge.TextWindow{Text: "abcde\nfgh\nijklm", Start: 0, End: 15}},
+	}
+	for _, tt := range cases {
+		got, err := r.ReadAround(t.Context(), hashOf(1), tt.from, tt.to, tt.margin)
+		if err != nil || got != tt.want {
+			t.Errorf("%s: ReadAround(%+v, %+v, %d) = %s, %v; want %s", tt.name, tt.from, tt.to, tt.margin,
+				windowString(got), err, windowString(tt.want))
+		}
+	}
+}
+
+// TestReadAroundUTF8 checks that a margin which ends inside a character
+// moves inwards to its boundary.
+func TestReadAroundUTF8(t *testing.T) {
+	t.Parallel()
+	for _, word := range []string{"đường", "漢字"} {
+		pages := []knowledge.Page{
+			{Number: 1, Text: strings.Repeat(word, 2)},
+			{Number: 2, Text: strings.Repeat(word, 3)},
+			{Number: 3, Text: strings.Repeat(word, 2)},
+		}
+		r := pagesDoc(t, pages...)
+		from := knowledge.TextCursor{Page: 2, Offset: len(word)}
+		to := knowledge.TextCursor{Page: 2, Offset: 2 * len(word)}
+		for margin := range 2*len(word) + 9 {
+			got, err := r.ReadAround(t.Context(), hashOf(1), from, to, margin)
+			if err != nil {
+				t.Fatalf("%s, margin %d: %v", word, margin, err)
+			}
+			if !utf8.ValidString(got.Text) || got.Text[got.Start:got.End] != word {
+				t.Errorf("%s, margin %d: %s, want valid UTF-8 around the word", word, margin, windowString(got))
+			}
+			if want := wantWindow(pages, from, to, margin); got != want {
+				t.Errorf("%s, margin %d: %s, want %s", word, margin, windowString(got), windowString(want))
+			}
+		}
+	}
+}
+
+func TestReadAroundRefuses(t *testing.T) {
+	t.Parallel()
+	r := pagesDoc(t, knowledge.Page{Number: 1, Text: "aé"}, knowledge.Page{Number: 3, Text: "z"})
+	at := func(page, offset int) knowledge.TextCursor { return knowledge.TextCursor{Page: page, Offset: offset} }
+	refused := func(name string, r *Documents, h string, from, to knowledge.TextCursor, margin int) {
+		t.Helper()
+		got, err := r.ReadAround(t.Context(), h, from, to, margin)
+		if !errors.Is(err, knowledge.ErrBadRequest) || got != (knowledge.TextWindow{}) {
+			t.Errorf("%s: ReadAround(%+v, %+v, %d) = %d bytes, %v; want ErrBadRequest", name, from, to, margin,
+				len(got.Text), err)
+		}
+	}
+	cases := []struct {
+		name     string
+		from, to knowledge.TextCursor
+	}{
+		{"from inside a character", at(1, 2), at(1, 3)},
+		{"to inside a character", at(1, 0), at(1, 2)},
+		{"empty range inside a character", at(1, 2), at(1, 2)},
+		{"from past its page's end", at(1, 4), at(3, 0)},
+		{"to past its page's end", at(1, 0), at(1, 4)},
+		{"to far past its page's end", at(1, 0), at(3, math.MaxInt)},
+		{"negative from offset", at(1, -1), at(1, 1)},
+		{"negative to offset", at(1, 0), at(3, -1)},
+		{"zero cursors", at(0, 0), at(0, 0)},
+		{"from page 0", at(0, 0), at(1, 1)},
+		{"negative page", at(-1, 0), at(1, 1)},
+		{"from page without a row", at(2, 0), at(3, 0)},
+		{"to page without a row", at(1, 0), at(2, 0)},
+		{"to page past the last", at(1, 0), at(4, 0)},
+		{"from after to in a page", at(1, 1), at(1, 0)},
+		{"from after to across pages", at(3, 0), at(1, 3)},
+	}
+	for _, tt := range cases {
+		for _, margin := range []int{0, 8} {
+			refused(tt.name, r, hashOf(1), tt.from, tt.to, margin)
+		}
+	}
+	refused("negative margin", r, hashOf(1), at(1, 0), at(1, 1), -1)
+	refused("margin too large", r, hashOf(1), at(1, 0), at(1, 1), knowledge.MaxTextPart+1)
+	refused("no pages", r, hashOf(9), at(1, 0), at(1, 0), 8)
+
+	// A range may hold MaxTextPart bytes, joints included, and no more.
+	half := strings.Repeat("x", knowledge.MaxTextPart/2)
+	r = pagesDoc(t, knowledge.Page{Number: 1, Text: half}, knowledge.Page{Number: 2, Text: half})
+	got, err := r.ReadAround(t.Context(), hashOf(1), at(1, 1), at(2, len(half)), 1)
+	if err != nil || got.End-got.Start != knowledge.MaxTextPart || got.Text != half+"\n"+half {
+		t.Errorf("range of MaxTextPart = %d bytes [%d:%d], %v", len(got.Text), got.Start, got.End, err)
+	}
+	refused("range too large", r, hashOf(1), at(1, 0), at(2, len(half)), 0)
+}
+
+// TestReadAroundEqualsReadText checks, for random ranges and margins over
+// pages of mixed characters, that the range is the text ReadText gives and
+// that the window is the one computed in Go.
+func TestReadAroundEqualsReadText(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(18, 21)) //nolint:gosec // a fixed seed, so a failure can be repeated
+	runes := []rune("ab \nđườ漢字😀")
+	var pages []knowledge.Page
+	var positions []knowledge.TextCursor // every valid one, in order
+	for number := 1; number <= 12; number += 1 + rng.IntN(2) {
+		var text strings.Builder
+		for range 1 + rng.IntN(12) {
+			positions = append(positions, knowledge.TextCursor{Page: number, Offset: text.Len()})
+			text.WriteRune(runes[rng.IntN(len(runes))])
+		}
+		positions = append(positions, knowledge.TextCursor{Page: number, Offset: text.Len()})
+		pages = append(pages, knowledge.Page{Number: number, Text: text.String()})
+	}
+	r := pagesDoc(t, pages...)
+
+	for range 500 {
+		i, j := rng.IntN(len(positions)), rng.IntN(len(positions))
+		from, to, margin := positions[min(i, j)], positions[max(i, j)], rng.IntN(60)
+		got, err := r.ReadAround(t.Context(), hashOf(1), from, to, margin)
+		if err != nil {
+			t.Fatalf("ReadAround(%+v, %+v, %d): %v", from, to, margin, err)
+		}
+		parts, _ := readText(t, r, hashOf(1), from, knowledge.MaxTextPart)
+		var joined strings.Builder
+		page := from.Page
+		for _, p := range parts {
+			if p.Page > to.Page {
+				break
+			}
+			if p.Page != page {
+				joined.WriteByte('\n')
+				page = p.Page
+			}
+			if p.Page == to.Page {
+				p.Text = p.Text[:to.Offset-p.Offset]
+			}
+			joined.WriteString(p.Text)
+		}
+		if text := got.Text[got.Start:got.End]; text != joined.String() {
+			t.Errorf("range %+v to %+v = %q, want ReadText's %q", from, to, text, joined.String())
+		}
+		if want := wantWindow(pages, from, to, margin); got != want {
+			t.Errorf("ReadAround(%+v, %+v, %d) = %s, want %s", from, to, margin, windowString(got), windowString(want))
+		}
+	}
+}
+
+// TestReadAroundAllocatesThePartOnly checks that a page's whole text never
+// reaches the Go heap (ADR 0021 decision 10). It is not parallel, since
+// TotalAlloc counts the whole process.
+func TestReadAroundAllocatesThePartOnly(t *testing.T) {
+	const (
+		pageSize = 16 << 20
+		margin   = 64 << 10
+		size     = 4000
+		limit    = 2 << 20
+	)
+	r := pagesDoc(t, knowledge.Page{Number: 1, Text: strings.Repeat("0123456789abcdef", pageSize/16)})
+	from := knowledge.TextCursor{Page: 1, Offset: pageSize / 2}
+	to := knowledge.TextCursor{Page: 1, Offset: pageSize/2 + size}
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, err := r.ReadAround(t.Context(), hashOf(1), from, to, margin)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatalf("ReadAround: %v", err)
+	}
+	if len(got.Text) != size+2*margin || got.Start != margin || got.End != margin+size {
+		t.Errorf("window = %d bytes [%d:%d], want %d [%d:%d]", len(got.Text), got.Start, got.End,
+			size+2*margin, margin, margin+size)
+	}
+	if n := after.TotalAlloc - before.TotalAlloc; n > limit {
+		t.Errorf("ReadAround allocated %d bytes, want at most %d", n, limit)
+	}
+}
+
+// TestReadAroundParallel runs more reads at once than there are reader
+// connections (ADR 0005 §2): each holds one at a time, so all finish.
+func TestReadAroundParallel(t *testing.T) {
+	t.Parallel()
+	pages := []knowledge.Page{
+		{Number: 1, Text: strings.Repeat("đường ", 20000)},
+		{Number: 2, Text: strings.Repeat("漢字", 20000)},
+	}
+	r := pagesDoc(t, pages...)
+	from, to := knowledge.TextCursor{Page: 1, Offset: 9}, knowledge.TextCursor{Page: 2, Offset: 3000}
+	want := wantWindow(pages, from, to, 64<<10)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			got, err := r.ReadAround(ctx, hashOf(1), from, to, 64<<10)
+			if err != nil || got != want {
+				t.Errorf("ReadAround = %d bytes [%d:%d], %v; want %d [%d:%d]", len(got.Text), got.Start, got.End, err,
+					len(want.Text), want.Start, want.End)
+			}
+		})
+	}
+	wg.Wait()
 }

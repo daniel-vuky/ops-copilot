@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -36,6 +37,13 @@ type fakeDocs struct {
 	docCalls map[int64]int
 	textFrom []knowledge.TextCursor
 	textMax  []int
+
+	// errAround fails TextAround, and around, when set, changes what it
+	// gives, as a document replaced between the two reads would.
+	errAround error
+	around    func(knowledge.TextWindow) knowledge.TextWindow
+	// aroundMax are the margins TextAround was asked for.
+	aroundMax []int
 }
 
 func newFake() *fakeDocs {
@@ -90,6 +98,67 @@ func (f *fakeDocs) Text(_ context.Context, id int64, from knowledge.TextCursor, 
 	}
 	return readText(f.pages[id], from, maxBytes)
 }
+
+func (f *fakeDocs) TextAround(_ context.Context, id int64, from, to knowledge.TextCursor, margin int,
+) (knowledge.TextWindow, error) {
+	f.aroundMax = append(f.aroundMax, margin)
+	if f.errAround != nil {
+		return knowledge.TextWindow{}, f.errAround
+	}
+	if _, ok := f.docs[id]; !ok {
+		return knowledge.TextWindow{}, knowledge.ErrNotFound
+	}
+	w, err := readAround(f.pages[id], from, to, margin)
+	if err == nil && f.around != nil {
+		w = f.around(w)
+	}
+	return w, err
+}
+
+// readAround is the SQLite ReadAround of ADR 0021 decision 10 over pages in
+// memory.
+func readAround(pages []knowledge.Page, from, to knowledge.TextCursor, margin int) (knowledge.TextWindow, error) {
+	text := joinPages(pages)
+	start, okFrom := absolute(pages, from)
+	end, okTo := absolute(pages, to)
+	if margin < 0 || !okFrom || !okTo || start > end || !startsRune(text, start) || !startsRune(text, end) {
+		return knowledge.TextWindow{}, fmt.Errorf("fake: read around: %w", knowledge.ErrBadRequest)
+	}
+	lo, hi := max(start-margin, 0), min(end+margin, len(text))
+	for !startsRune(text, lo) {
+		lo++
+	}
+	for !startsRune(text, hi) {
+		hi--
+	}
+	return knowledge.TextWindow{Text: text[lo:hi], Start: start - lo, End: end - lo}, nil
+}
+
+// joinPages returns the texts of pages joined by one line break each.
+func joinPages(pages []knowledge.Page) string {
+	texts := make([]string, 0, len(pages))
+	for _, p := range pages {
+		texts = append(texts, p.Text)
+	}
+	return strings.Join(texts, "\n")
+}
+
+// absolute returns where c lies in joinPages(pages), and whether it names a
+// position of them.
+func absolute(pages []knowledge.Page, c knowledge.TextCursor) (int, bool) {
+	base := 0
+	for _, p := range pages {
+		if p.Number == c.Page {
+			return base + c.Offset, 0 <= c.Offset && c.Offset <= len(p.Text)
+		}
+		base += len(p.Text) + 1
+	}
+	return 0, false
+}
+
+// startsRune reports whether position i of s, from 0 to len(s), is between
+// two characters.
+func startsRune(s string, i int) bool { return i == len(s) || utf8.RuneStart(s[i]) }
 
 // readText is the SQLite ReadText of ADR 0010 §7 over pages in memory.
 func readText(pages []knowledge.Page, from knowledge.TextCursor, maxBytes int,

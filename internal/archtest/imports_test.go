@@ -37,6 +37,7 @@ const (
 	reasonNotifyNet    = "notify domain package imports net/smtp, net/http or crypto/tls"
 	reasonCVSS         = "go-cvss is imported outside internal/cve/adapters/cvss"
 	reasonCVENet       = "cve domain package imports net/http or encoding/xml"
+	reasonInvestigator = "docstools imports the investigator"
 )
 
 // violation is one import that breaks the rule.
@@ -70,6 +71,15 @@ const cveDomain = "internal/cve"
 // code must not import: HTTP and XML belong to its adapters.
 var cveNetImports = []string{"net/http", "encoding/xml"}
 
+// docstoolsTree is the directory of the document tools with the adapter of
+// public /mcp. Nothing in it, adapters included, may import
+// investigatorTree (a path inside the module) or a package below it, so no
+// tool of the investigator can reach public /mcp (ADR 0021 decision 1).
+const (
+	docstoolsTree    = "internal/docstools"
+	investigatorTree = "internal/investigator"
+)
+
 // walkRoots are the trees checkImports walks. Each must exist.
 var walkRoots = []string{"internal", "cmd", "web"}
 
@@ -86,9 +96,10 @@ var skipPaths = map[string]bool{
 // every import that breaks the rules, in walk (lexical) order. module is
 // the module path from go.mod. Test files are never checked. Under internal
 // and cmd, no file outside cvssAdapter may import go-cvss (ADR 0020
-// decision 1); apart from that, files in an adapters directory may import
-// anything, and every other file there may not import the MCP SDK (ADR
-// 0014 decision 1). Domain packages under internal are held to
+// decision 1) and no file under docstoolsTree may import the investigator
+// (ADR 0021 decision 1); apart from that, files in an adapters directory
+// may import anything, and every other file there may not import the MCP
+// SDK (ADR 0014 decision 1). Domain packages under internal are held to
 // importViolation too; cmd, which wires adapters, is not. Domain packages
 // under internal/notify are also held to notifyImportViolation, and those
 // under internal/cve to cveImportViolation. Files under web are held to
@@ -135,6 +146,8 @@ func checkImports(fsys fs.FS, module string) ([]violation, error) {
 					reason = webImportViolation(imp, module)
 				case inTree(imp, cvssModule) && !inTree(dir, cvssAdapter):
 					reason = reasonCVSS
+				case inTree(dir, docstoolsTree) && inTree(imp, module+"/"+investigatorTree):
+					reason = reasonInvestigator
 				case adapter:
 					// Adapters may import anything else.
 				case inTree(imp, mcpSDK):
@@ -246,8 +259,8 @@ func hasSegment(p, seg string) bool {
 // package imports an adapter or a third-party package, no notify domain
 // package imports net/smtp, net/http or crypto/tls, no CVE domain package
 // imports net/http or encoding/xml, no file outside an adapter or a cmd
-// test imports the MCP SDK, and no file outside the CVSS adapter imports
-// go-cvss.
+// test imports the MCP SDK, no file outside the CVSS adapter imports
+// go-cvss, and no file under internal/docstools imports the investigator.
 func TestRepositoryFollowsImportRule(t *testing.T) {
 	t.Parallel()
 
@@ -337,6 +350,22 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		"internal/cvex/z.go":                      goFile("cvex", "net/http", "encoding/xml"),
 		"internal/billing/xml.go":                 goFile("billing", "encoding/xml"),
 		"internal/billing/http.go":                goFile("billing", "net/http", "net/smtp"),
+		// Nothing under internal/docstools imports the investigator (ADR
+		// 0021 decision 1), its adapters included; the investigator may
+		// import docstools, cmd wires both, and look-alike directories and
+		// test files are not the rule's concern.
+		"internal/docstools/tools.go": goFile("docstools", module+"/internal/investigator", module+"/internal/investigatorx"),
+		"internal/docstools/adapters/mcpsdk/server.go": goFile("mcpsdk",
+			"github.com/modelcontextprotocol/go-sdk/mcp",
+			module+"/internal/docstools",
+			module+"/internal/investigator",
+			module+"/internal/investigator/adapters/mcpsdk",
+		),
+		"internal/docstools/adapters/mcpsdk/server_test.go": goFile("mcpsdk", module+"/internal/investigator"),
+		"internal/docstoolsx/x.go":                          goFile("docstoolsx", module+"/internal/investigator"),
+		"internal/investigator/doctools.go":                 goFile("investigator", module+"/internal/docstools"),
+		"internal/investigator/adapters/mcpsdk/server.go":   goFile("mcpsdk", module+"/internal/investigator"),
+		"cmd/app/investigator.go":                           goFile("main", module+"/internal/investigator", module+"/internal/docstools"),
 		"internal/billing/ok.go": goFile("billing",
 			"fmt",
 			module+"/internal/platform/clock",
@@ -385,6 +414,9 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		{"encoding/xml in cve", "internal/cve/scan.go", "encoding/xml", reasonCVENet},
 		{"net/http sub-package in a cve sub-package", "internal/cve/sub/y.go", "net/http/httptest", reasonCVENet},
 		{"MCP SDK in a domain package", "internal/docs/tools.go", "github.com/modelcontextprotocol/go-sdk", reasonMCPSDK},
+		{"investigator in a docstools adapter", "internal/docstools/adapters/mcpsdk/server.go", module + "/internal/investigator", reasonInvestigator},
+		{"investigator adapter in a docstools adapter", "internal/docstools/adapters/mcpsdk/server.go", module + "/internal/investigator/adapters/mcpsdk", reasonInvestigator},
+		{"investigator in docstools", "internal/docstools/tools.go", module + "/internal/investigator", reasonInvestigator},
 		{"net/smtp in notify", "internal/notify/send.go", "net/smtp", reasonNotifyNet},
 		{"net/http in notify", "internal/notify/send.go", "net/http", reasonNotifyNet},
 		{"crypto/tls in notify", "internal/notify/send.go", "crypto/tls", reasonNotifyNet},

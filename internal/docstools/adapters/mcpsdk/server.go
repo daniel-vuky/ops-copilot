@@ -6,13 +6,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"runtime"
-	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/daniel-vuky/ops-copilot/internal/docstools"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/mcphttp"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/logging"
 )
 
@@ -39,13 +38,6 @@ const (
 	textInternal = "internal error"
 )
 
-// methodCallTool is the MCP method of a tool call.
-const methodCallTool = "tools/call"
-
-// errInternal answers a method other than a tool call that panicked. The
-// SDK sends its text to the client.
-var errInternal = errors.New(textInternal)
-
 // HandlerOptions configures NewHandler.
 type HandlerOptions struct {
 	// Middleware configures the /mcp middleware in front of the SDK.
@@ -71,12 +63,12 @@ type HandlerOptions struct {
 // One mcp.Server serves every request. It advertises the tools capability
 // without listChanged and no logging, and sends no keep-alive, so no
 // request opens a stream (decision 2). The handler is stateless, answers
-// JSON, reads at most maxBody bytes, has the SDK's localhost protection off
-// (the Middleware's Origin check does that job) and ties each call to its
-// HTTP request on the protocols that allow it. Neither the server nor the
-// handler logs through the SDK.
+// JSON, reads at most mcphttp.MaxBody bytes, has the SDK's localhost
+// protection off (the Middleware's Origin check does that job) and ties each
+// call to its HTTP request on the protocols that allow it. Neither the
+// server nor the handler logs through the SDK.
 //
-// A receiving middleware recovers panics for every method: a tool call
+// mcphttp.RecoverPanics recovers panics for every method: a tool call
 // answers the "internal error" result, any other method the JSON-RPC error
 // "internal error", and the process lives.
 //
@@ -129,12 +121,12 @@ func newHandler(t *docstools.Tools, o HandlerOptions, extra ...mcp.Middleware) h
 		Annotations: readOnly("Read a document"),
 	}, h.getDoc)
 	srv.AddReceivingMiddleware(extra...)
-	srv.AddReceivingMiddleware(h.recoverPanics)
+	srv.AddReceivingMiddleware(mcphttp.RecoverPanics(o.Logger))
 
 	sdk := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{
 		Stateless:                    true,
 		JSONResponse:                 true,
-		MaxRequestBodyBytes:          maxBody,
+		MaxRequestBodyBytes:          mcphttp.MaxBody,
 		DisableLocalhostProtection:   true,
 		PropagateRequestCancellation: true,
 		Logger:                       nil,
@@ -279,53 +271,4 @@ func faultAttrs(ctx context.Context, tool string, err error) []any {
 // textResult returns a result whose one content block is text.
 func textResult(text string, isError bool) *mcp.CallToolResult {
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}, IsError: isError}
-}
-
-// recoverPanics is the receiving middleware that recovers a panic in any
-// method, schema check included (ADR 0014 decision 7). A tool call answers
-// the "internal error" result, any other method the error "internal error".
-// The log line names the method, the panic's type and the stack as
-// functions, files and lines only (panicStack). It holds neither the panic
-// value nor argument words: even a runtime error's text can hold an
-// argument ("index out of range [N]").
-func (h *toolHandlers) recoverPanics(next mcp.MethodHandler) mcp.MethodHandler {
-	return func(ctx context.Context, method string, req mcp.Request) (res mcp.Result, err error) {
-		defer func() {
-			v := recover()
-			if v == nil {
-				return
-			}
-			attrs := []any{slog.String("method", method), slog.String("panic", fmt.Sprintf("%T", v))}
-			attrs = append(attrs, slog.String("stack", panicStack()))
-			h.log.ErrorContext(ctx, "mcp: handler panicked", attrs...)
-			if method == methodCallTool {
-				res, err = textResult(textInternal, true), nil
-				return
-			}
-			res, err = nil, errInternal
-		}()
-		return next(ctx, method, req)
-	}
-}
-
-// stackDepth is the most frames panicStack reports.
-const stackDepth = 64
-
-// panicStack returns the calling goroutine's stack as one "function
-// file:line" line per frame. Unlike debug.Stack it prints no argument
-// words, which can hold a tool argument such as a document number (ADR 0014
-// decision 7).
-func panicStack() string {
-	pcs := make([]uintptr, stackDepth)
-	n := runtime.Callers(2, pcs)
-	frames := runtime.CallersFrames(pcs[:n])
-	var b strings.Builder
-	for {
-		f, more := frames.Next()
-		fmt.Fprintf(&b, "%s\n\t%s:%d\n", f.Function, f.File, f.Line)
-		if !more {
-			break
-		}
-	}
-	return b.String()
 }

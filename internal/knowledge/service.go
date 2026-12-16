@@ -546,7 +546,7 @@ func (s *Service) Text(ctx context.Context, id int64, from TextCursor, maxBytes 
 	if err != nil {
 		return nil, nil, err
 	}
-	if d.DeletedAt != nil || d.State != StateExtracted && d.State != StateIndexed {
+	if !holdsText(d) {
 		return []TextPart{}, nil, nil
 	}
 	parts, next, err := s.repo.ReadText(ctx, d.Hash, from, min(maxBytes, MaxTextPart))
@@ -554,6 +554,37 @@ func (s *Service) Text(ctx context.Context, id int64, from TextCursor, maxBytes 
 		return nil, nil, fmt.Errorf("knowledge: read text of doc %d: %w", id, err)
 	}
 	return parts, next, nil
+}
+
+// TextAround reads the text of document id from from up to to, with up to
+// margin bytes of text on each side, across pages joined by one line break
+// (ADR 0021 decision 10). The investigator's tools filter a range together
+// with what surrounds it; the UI and public /mcp read with Text.
+//
+// It returns ErrNotFound for an unknown id and, unlike Text, for a document
+// that holds no text: a deleted one, or one not in StateExtracted or
+// StateIndexed. It returns an error wrapping ErrBadRequest for a range that
+// is not in the text or is over MaxTextPart bytes, and for a margin below 0
+// or over MaxTextPart.
+func (s *Service) TextAround(ctx context.Context, id int64, from, to TextCursor, margin int) (TextWindow, error) {
+	d, err := s.Document(ctx, id)
+	if err != nil {
+		return TextWindow{}, err
+	}
+	if !holdsText(d) {
+		return TextWindow{}, ErrNotFound
+	}
+	w, err := s.repo.ReadAround(ctx, d.Hash, from, to, margin)
+	if err != nil {
+		return TextWindow{}, fmt.Errorf("knowledge: read text around a range of doc %d: %w", id, err)
+	}
+	return w, nil
+}
+
+// holdsText reports whether d has text to read: only a live document in
+// StateExtracted or StateIndexed does (ADR 0010 §7).
+func holdsText(d Document) bool {
+	return d.DeletedAt == nil && (d.State == StateExtracted || d.State == StateIndexed)
 }
 
 // Sweep is the start sweep of ADR 0008 §1: it empties the upload folder's

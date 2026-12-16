@@ -157,8 +157,9 @@ type Hit struct {
 	Score float64
 }
 
-// MaxTextPart is the most bytes of text one read returns, whatever the
-// caller asks (ADR 0010 §7).
+// MaxTextPart is the most bytes of text one Text read returns, whatever the
+// caller asks (ADR 0010 §7). For TextAround it bounds the range and each
+// margin on its own, so a TextWindow can be larger (ADR 0021 decision 10).
 const MaxTextPart = 1 << 20
 
 // TextCursor is where a read of a document's text starts: a page number
@@ -191,6 +192,15 @@ type TextPart struct {
 	// there is none. A heading at Offset is both in Headings and the open
 	// section.
 	OpenSection string
+}
+
+// TextWindow is the stored text around a range of a document (ADR 0021
+// decision 10), its pages joined by one line break each.
+type TextWindow struct {
+	// Text is the range with its margins.
+	Text string
+	// Start and End are where the range lies: it is Text[Start:End].
+	Start, End int
 }
 
 // Usage is the library's size against its limits, in bytes.
