@@ -8,8 +8,9 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/docstools"
 )
 
-// maskedNote ends the description of both document tools, so Claude takes a
-// marker for what it is and not for the text of the document.
+// maskedNote ends the description of every tool whose answer is filtered, the
+// document tools and the New Relic tools, so Claude takes a marker for what
+// it is and not for text of the source.
 const maskedNote = " Secrets in the answer are masked: a [REDACTED:…] marker stands where one was."
 
 // The input schemas of the document tools, with the inputs of ADR 0014

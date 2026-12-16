@@ -161,6 +161,16 @@ type Config struct {
 	// the Zero Wire feed and the CVE screen shows its matches (ADR 0018
 	// decision 3, ADR 0020 decision 20). Default true.
 	ZeroWireEnabled bool
+	// NewRelicUserAPIKey is NEW_RELIC_USER_API_KEY, the key of the New Relic
+	// tools (ADR 0022 decision 8), or the zero Secret when New Relic is not
+	// configured. It is never logged.
+	NewRelicUserAPIKey Secret
+	// NewRelicAccountID is NEW_RELIC_ACCOUNT_ID, the one account the tools
+	// read, or 0 when New Relic is not configured.
+	NewRelicAccountID int64
+	// NewRelicRegion is NEW_RELIC_REGION: "us" (the default), "eu" or "jp";
+	// "" when New Relic is not configured.
+	NewRelicRegion string
 }
 
 // VarError reports one environment variable with a bad value.
@@ -183,7 +193,8 @@ func (e *VarError) Error() string {
 // GOOGLE_CLIENT_SECRET, ALLOWED_EMAILS, ALLOWED_DOMAINS, ADMIN_EMAILS,
 // TRUSTED_IP_HEADER, DOCUMENT_MAX_FILE_MB, DOCUMENT_MAX_TOTAL_MB,
 // STACK_MAX_FILE_MB, SMTP_HOST, SMTP_TLS, SMTP_PORT, SMTP_USERNAME,
-// SMTP_PASSWORD, SMTP_FROM, GOOGLE_CHAT_WEBHOOK_URL, ZERO_WIRE_ENABLED.
+// SMTP_PASSWORD, SMTP_FROM, GOOGLE_CHAT_WEBHOOK_URL, ZERO_WIRE_ENABLED,
+// NEW_RELIC_USER_API_KEY, NEW_RELIC_ACCOUNT_ID, NEW_RELIC_REGION.
 func Load(getenv func(string) string) (Config, error) {
 	var (
 		cfg  Config
@@ -239,6 +250,7 @@ func Load(getenv func(string) string) (Config, error) {
 	if cfg.ZeroWireEnabled, err = parseBool(getenv("ZERO_WIRE_ENABLED"), "ZERO_WIRE_ENABLED", true); err != nil {
 		errs = append(errs, err)
 	}
+	errs = append(errs, parseNewRelic(getenv, &cfg)...)
 
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
@@ -249,7 +261,8 @@ func Load(getenv func(string) string) (Config, error) {
 // LogAttrs returns the configuration as log attributes. The allow lists
 // appear as counts, so no email is logged, and the client secret is left out.
 // The notification channels appear only as whether each is configured, so no
-// SMTP or Chat value is logged. A future secret field must be a Secret.
+// SMTP or Chat value is logged, and New Relic the same way, without its key,
+// account or region. A future secret field must be a Secret.
 func (c Config) LogAttrs() []slog.Attr {
 	return []slog.Attr{
 		slog.String("public_url", c.PublicURL),
@@ -267,6 +280,7 @@ func (c Config) LogAttrs() []slog.Attr {
 		slog.Bool("email_configured", c.EmailConfigured()),
 		slog.Bool("chat_configured", c.ChatConfigured()),
 		slog.Bool("zero_wire_enabled", c.ZeroWireEnabled),
+		slog.Bool("new_relic_configured", c.NewRelicConfigured()),
 	}
 }
 

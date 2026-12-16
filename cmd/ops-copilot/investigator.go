@@ -11,13 +11,54 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/investigator"
 	invmcp "github.com/daniel-vuky/ops-copilot/internal/investigator/adapters/mcpsdk"
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
+	"github.com/daniel-vuky/ops-copilot/internal/nrtools"
+	"github.com/daniel-vuky/ops-copilot/internal/nrtools/adapters/nerdgraph"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/clock"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/config"
 )
 
 // investigatorTools returns the tools of the investigator: the filtered
 // document tools over docs (ADR 0021 decision 11).
 func investigatorTools(docs *knowledge.Service) []investigator.Tool {
 	return investigator.DocumentTools(docstools.NewFiltered(docs))
+}
+
+// newNewRelicAPI returns the binary's client for New Relic: the NerdGraph
+// client of cfg's key, account and region, sending ops-copilot/<version> as
+// its User-Agent (ADR 0022 decisions 2 and 8). Building it makes no call, and
+// its errors quote no value. TestMain replaces it with a fake, so no test
+// reaches New Relic.
+var newNewRelicAPI = func(cfg config.Config) (nrtools.API, error) {
+	client, err := nerdgraph.New(nerdgraph.Options{
+		Key:       cfg.NewRelicUserAPIKey,
+		AccountID: cfg.NewRelicAccountID,
+		Region:    cfg.NewRelicRegion,
+		UserAgent: userAgent(),
+	})
+	if err != nil {
+		return nil, err // not client, which is a typed nil
+	}
+	return client, nil
+}
+
+// newRelicTools returns the investigator's four New Relic tools, or nil when
+// cfg does not set New Relic up, and logs which of the two it is and nothing
+// else of the configuration (ADR 0022 decision 8). The client has no goroutine
+// and needs no shutdown step: the end of a run cancels its calls. A failure is
+// a *startError.
+func newRelicTools(ctx context.Context, cfg config.Config, logger *slog.Logger) ([]investigator.Tool, error) {
+	const msg = "new relic tools"
+	if !cfg.NewRelicConfigured() {
+		logger.LogAttrs(ctx, slog.LevelInfo, msg, slog.Bool("enabled", false))
+		return nil, nil
+	}
+	api, err := newNewRelicAPI(cfg)
+	if err != nil {
+		return nil, &startError{msg: "new relic client setup failed", err: err}
+	}
+	logger.LogAttrs(ctx, slog.LevelInfo, msg, slog.Bool("enabled", true))
+	return investigator.NewRelicTools(nrtools.New(api, cfg.NewRelicAccountID, clock.System{})), nil
 }
 
 // investigatorEndpoint is the investigator's tool set, its runs and the

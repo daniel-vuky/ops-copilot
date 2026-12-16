@@ -38,6 +38,8 @@ const (
 	reasonCVSS         = "go-cvss is imported outside internal/cve/adapters/cvss"
 	reasonCVENet       = "cve domain package imports net/http or encoding/xml"
 	reasonInvestigator = "docstools imports the investigator"
+	reasonNewRelic     = "docstools imports the New Relic tools"
+	reasonNewRelicNet  = "nrtools domain package imports net/http"
 )
 
 // violation is one import that breaks the rule.
@@ -80,6 +82,16 @@ const (
 	investigatorTree = "internal/investigator"
 )
 
+// nrtoolsTree is the directory of the New Relic questions with the adapter
+// that calls New Relic. Nothing under docstoolsTree, adapters included, may
+// import it (a path inside the module) or a package below it, and its
+// non-adapter packages must not import nrtoolsNetImport or a sub-package (ADR
+// 0022 decision 1).
+const (
+	nrtoolsTree      = "internal/nrtools"
+	nrtoolsNetImport = "net/http"
+)
+
 // walkRoots are the trees checkImports walks. Each must exist.
 var walkRoots = []string{"internal", "cmd", "web"}
 
@@ -97,13 +109,14 @@ var skipPaths = map[string]bool{
 // the module path from go.mod. Test files are never checked. Under internal
 // and cmd, no file outside cvssAdapter may import go-cvss (ADR 0020
 // decision 1) and no file under docstoolsTree may import the investigator
-// (ADR 0021 decision 1); apart from that, files in an adapters directory
-// may import anything, and every other file there may not import the MCP
-// SDK (ADR 0014 decision 1). Domain packages under internal are held to
-// importViolation too; cmd, which wires adapters, is not. Domain packages
-// under internal/notify are also held to notifyImportViolation, and those
-// under internal/cve to cveImportViolation. Files under web are held to
-// webImportViolation.
+// (ADR 0021 decision 1) or the New Relic tools (ADR 0022 decision 1); apart
+// from that, files in an adapters directory may import anything, and every
+// other file there may not import the MCP SDK (ADR 0014 decision 1). Domain
+// packages under internal are held to importViolation too; cmd, which wires
+// adapters, is not. Domain packages under internal/notify are also held to
+// notifyImportViolation, those under internal/cve to cveImportViolation and
+// those under internal/nrtools to nrtoolsImportViolation. Files under web are
+// held to webImportViolation.
 func checkImports(fsys fs.FS, module string) ([]violation, error) {
 	var out []violation
 	fset := token.NewFileSet()
@@ -148,6 +161,8 @@ func checkImports(fsys fs.FS, module string) ([]violation, error) {
 					reason = reasonCVSS
 				case inTree(dir, docstoolsTree) && inTree(imp, module+"/"+investigatorTree):
 					reason = reasonInvestigator
+				case inTree(dir, docstoolsTree) && inTree(imp, module+"/"+nrtoolsTree):
+					reason = reasonNewRelic
 				case adapter:
 					// Adapters may import anything else.
 				case inTree(imp, mcpSDK):
@@ -159,6 +174,9 @@ func checkImports(fsys fs.FS, module string) ([]violation, error) {
 					}
 					if reason == "" && inTree(dir, cveDomain) {
 						reason = cveImportViolation(imp)
+					}
+					if reason == "" && inTree(dir, nrtoolsTree) {
+						reason = nrtoolsImportViolation(imp)
 					}
 				}
 				if reason != "" {
@@ -229,6 +247,15 @@ func cveImportViolation(imp string) string {
 	return ""
 }
 
+// nrtoolsImportViolation returns why an nrtools domain package may not import
+// imp, or "" when the import is allowed.
+func nrtoolsImportViolation(imp string) string {
+	if inTree(imp, nrtoolsNetImport) {
+		return reasonNewRelicNet
+	}
+	return ""
+}
+
 // inTree reports whether the slash-separated path p is root or lies below it.
 func inTree(p, root string) bool {
 	return p == root || strings.HasPrefix(p, root+"/")
@@ -258,9 +285,10 @@ func hasSegment(p, seg string) bool {
 // TestRepositoryFollowsImportRule checks the real repository: no domain
 // package imports an adapter or a third-party package, no notify domain
 // package imports net/smtp, net/http or crypto/tls, no CVE domain package
-// imports net/http or encoding/xml, no file outside an adapter or a cmd
-// test imports the MCP SDK, no file outside the CVSS adapter imports
-// go-cvss, and no file under internal/docstools imports the investigator.
+// imports net/http or encoding/xml, no nrtools domain package imports
+// net/http, no file outside an adapter or a cmd test imports the MCP SDK, no
+// file outside the CVSS adapter imports go-cvss, and no file under
+// internal/docstools imports the investigator or the New Relic tools.
 func TestRepositoryFollowsImportRule(t *testing.T) {
 	t.Parallel()
 
@@ -366,6 +394,24 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		"internal/investigator/doctools.go":                 goFile("investigator", module+"/internal/docstools"),
 		"internal/investigator/adapters/mcpsdk/server.go":   goFile("mcpsdk", module+"/internal/investigator"),
 		"cmd/app/investigator.go":                           goFile("main", module+"/internal/investigator", module+"/internal/docstools"),
+		// Nothing under internal/docstools imports internal/nrtools either,
+		// its adapters included, and no file of internal/nrtools outside its
+		// adapters imports net/http or a sub-package (ADR 0022 decision 1).
+		// The investigator and cmd may import it; a look-alike directory and
+		// test files are not the rule's concern.
+		"internal/docstools/newrelic.go": goFile("docstools", module+"/internal/nrtools", module+"/internal/nrtoolsx"),
+		"internal/docstools/adapters/mcpsdk/newrelic.go": goFile("mcpsdk",
+			module+"/internal/nrtools",
+			module+"/internal/nrtools/adapters/nerdgraph",
+		),
+		"internal/docstools/newrelic_test.go":         goFile("docstools", module+"/internal/nrtools"),
+		"internal/investigator/newrelictools.go":      goFile("investigator", module+"/internal/nrtools"),
+		"internal/nrtools/tools.go":                   goFile("nrtools", "net/http", "net/url", module+"/internal/secretfilter"),
+		"internal/nrtools/sub/y.go":                   goFile("sub", "net/http/httptrace"),
+		"internal/nrtools/tools_test.go":              goFile("nrtools", "net/http"),
+		"internal/nrtools/adapters/nerdgraph/call.go": goFile("nerdgraph", "net/http", module+"/internal/nrtools"),
+		"internal/nrtoolsx/z.go":                      goFile("nrtoolsx", "net/http"),
+		"cmd/app/newrelic.go":                         goFile("main", module+"/internal/nrtools", module+"/internal/nrtools/adapters/nerdgraph"),
 		"internal/billing/ok.go": goFile("billing",
 			"fmt",
 			module+"/internal/platform/clock",
@@ -414,14 +460,19 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		{"encoding/xml in cve", "internal/cve/scan.go", "encoding/xml", reasonCVENet},
 		{"net/http sub-package in a cve sub-package", "internal/cve/sub/y.go", "net/http/httptest", reasonCVENet},
 		{"MCP SDK in a domain package", "internal/docs/tools.go", "github.com/modelcontextprotocol/go-sdk", reasonMCPSDK},
+		{"nrtools in a docstools adapter", "internal/docstools/adapters/mcpsdk/newrelic.go", module + "/internal/nrtools", reasonNewRelic},
+		{"nrtools adapter in a docstools adapter", "internal/docstools/adapters/mcpsdk/newrelic.go", module + "/internal/nrtools/adapters/nerdgraph", reasonNewRelic},
 		{"investigator in a docstools adapter", "internal/docstools/adapters/mcpsdk/server.go", module + "/internal/investigator", reasonInvestigator},
 		{"investigator adapter in a docstools adapter", "internal/docstools/adapters/mcpsdk/server.go", module + "/internal/investigator/adapters/mcpsdk", reasonInvestigator},
+		{"nrtools in docstools", "internal/docstools/newrelic.go", module + "/internal/nrtools", reasonNewRelic},
 		{"investigator in docstools", "internal/docstools/tools.go", module + "/internal/investigator", reasonInvestigator},
 		{"net/smtp in notify", "internal/notify/send.go", "net/smtp", reasonNotifyNet},
 		{"net/http in notify", "internal/notify/send.go", "net/http", reasonNotifyNet},
 		{"crypto/tls in notify", "internal/notify/send.go", "crypto/tls", reasonNotifyNet},
 		{"crypto/tls in a notify sub-package", "internal/notify/sub/y.go", "crypto/tls", reasonNotifyNet},
 		{"net/http sub-package in notify", "internal/notify/x.go", "net/http/httputil", reasonNotifyNet},
+		{"net/http sub-package in an nrtools sub-package", "internal/nrtools/sub/y.go", "net/http/httptrace", reasonNewRelicNet},
+		{"net/http in nrtools", "internal/nrtools/tools.go", "net/http", reasonNewRelicNet},
 		{"look-alike of go-cvss in a domain", "internal/stacks/cvsslike.go", "github.com/pandatix/go-cvss-extra", reasonThirdParty},
 		{"go-cvss in another domain", "internal/stacks/score.go", "github.com/pandatix/go-cvss/31", reasonCVSS},
 		{"go-cvss in a cmd file", "cmd/app/cvss.go", "github.com/pandatix/go-cvss/31", reasonCVSS},

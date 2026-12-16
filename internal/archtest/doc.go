@@ -26,7 +26,11 @@
 // No package under internal/docstools, its adapters included, may import
 // internal/investigator or a package below it (ADR 0021 decision 1): public
 // /mcp serves the document tools only, and never a tool of the
-// investigator.
+// investigator. For the same reason none may import internal/nrtools or a
+// package below it (ADR 0022 decision 1).
+//
+// A domain package under internal/nrtools must not import net/http, nor a
+// sub-package of it (ADR 0022 decision 1): only its adapters call New Relic.
 //
 // The rule walks internal/, cmd/ and web/, and each must exist. Every
 // package under web/ (the go:embed of the SPA build, ADR 0001 §13) is held to

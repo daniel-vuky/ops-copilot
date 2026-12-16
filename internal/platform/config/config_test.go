@@ -381,7 +381,7 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 			prefixes: []string{"PUBLIC_URL: ", "DISPLAY_TZ: ", "LOG_LEVEL: "},
 		},
 		{
-			name: "all twenty-one bad",
+			name: "all twenty-four bad",
 			env: map[string]string{
 				"PUBLIC_URL":            "http://ops.example.test",
 				"DISPLAY_TZ":            "Nope/Zone",
@@ -406,6 +406,9 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 				"SMTP_FROM":               "ops-mailer",
 				"GOOGLE_CHAT_WEBHOOK_URL": "http://chat.googleapis.com/v1/spaces/AAAA/messages?key=k&token=t",
 				"ZERO_WIRE_ENABLED":       "maybe",
+				"NEW_RELIC_USER_API_KEY":  "NRAK-short",
+				"NEW_RELIC_ACCOUNT_ID":    "2147483648",
+				"NEW_RELIC_REGION":        "mars",
 			},
 			prefixes: []string{
 				"PUBLIC_URL: ", "DISPLAY_TZ: ", "LISTEN_ADDR: ", "LOG_LEVEL: ", "DATA_DIR: ",
@@ -413,7 +416,8 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 				"ADMIN_EMAILS: ", "TRUSTED_IP_HEADER: ", "DOCUMENT_MAX_FILE_MB: ",
 				"DOCUMENT_MAX_TOTAL_MB: ", "STACK_MAX_FILE_MB: ", "SMTP_HOST: ", "SMTP_TLS: ",
 				"SMTP_PORT: ", "SMTP_PASSWORD: ", "SMTP_FROM: ", "GOOGLE_CHAT_WEBHOOK_URL: ",
-				"ZERO_WIRE_ENABLED: ",
+				"ZERO_WIRE_ENABLED: ", "NEW_RELIC_USER_API_KEY: ", "NEW_RELIC_ACCOUNT_ID: ",
+				"NEW_RELIC_REGION: ",
 			},
 		},
 	}
@@ -479,7 +483,7 @@ func TestLogAttrs(t *testing.T) {
 		"public_url", "display_tz", "listen_addr", "log_level", "data_dir",
 		"allowed_emails", "allowed_domains", "admin_emails", "trusted_ip_header",
 		"document_max_file_bytes", "document_max_total_bytes", "stack_max_file_bytes",
-		"email_configured", "chat_configured", "zero_wire_enabled",
+		"email_configured", "chat_configured", "zero_wire_enabled", "new_relic_configured",
 	}
 	if strings.Join(keys, ",") != strings.Join(want, ",") {
 		t.Errorf("keys = %v, want %v", keys, want)
@@ -500,6 +504,7 @@ func TestLogAttrs(t *testing.T) {
 		"email_configured":         "false",
 		"chat_configured":          "false",
 		"zero_wire_enabled":        "false",
+		"new_relic_configured":     "false",
 	}
 	for k, v := range wantValues {
 		if got[k] != v {
