@@ -121,6 +121,10 @@ func versionString() string {
 	return "ops-copilot " + version
 }
 
+// userAgent returns the User-Agent of the binary's requests to OSV, the Zero
+// Wire feed and New Relic.
+func userAgent() string { return "ops-copilot/" + version }
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	// After the first signal, restore the default handling so a second one
@@ -137,10 +141,11 @@ func main() {
 // that fails to open (including a schema newer than this binary), a
 // notification channel or service setup failure, a job kind registration
 // or recovery failure, an upload folder that cannot be set up or swept,
-// webhook tokens that cannot be loaded, an investigator endpoint that
-// cannot be set up or listen, an HTTP handler setup failure, a listen
-// error, a server or shutdown error of either listener, a scheduler error
-// or a store close error, 2 for a usage error.
+// webhook tokens that cannot be loaded, a New Relic client that cannot be
+// set up, an investigator endpoint that cannot be set up or listen, an HTTP
+// handler setup failure, a listen error, a server or shutdown error of
+// either listener, a scheduler error or a store close error, 2 for a usage
+// error.
 //
 // "extract" is dispatched before the configuration is read: it raises the
 // process's oom_score_adj and returns extractor.Run's status for the file
@@ -243,9 +248,16 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		logStartError(ctx, logger, err)
 		return exitError
 	}
+	// The New Relic tools are for the investigator only, and only when New
+	// Relic is configured (ADR 0022 decisions 1 and 8).
+	nrTools, err := newRelicTools(ctx, cfg, logger)
+	if err != nil {
+		logStartError(ctx, logger, err)
+		return exitError
+	}
 	// The investigator's endpoint listens before the public port does (ADR
 	// 0021 decision 7).
-	inv, err := startInvestigator(ctx, logger, investigatorTools(docs)...)
+	inv, err := startInvestigator(ctx, logger, append(investigatorTools(docs), nrTools...)...)
 	if err != nil {
 		logStartError(ctx, logger, err)
 		return exitError
@@ -649,7 +661,7 @@ type cveSources struct {
 // ops-copilot/<version> as its User-Agent. Building them makes no call.
 // TestMain replaces it with fakes, so no test reaches either host.
 var newCVESources = func(cfg config.Config) cveSources {
-	ua := "ops-copilot/" + version
+	ua := userAgent()
 	src := cveSources{Advisories: osv.New(ua)}
 	if cfg.ZeroWireEnabled {
 		src.Briefings = zerowire.New(ua)

@@ -14,13 +14,15 @@
 // memory, and never the token.
 //
 // DocumentTools are the first tools: search_docs and get_doc over
-// docstools.Filtered (ADR 0021 decision 11).
+// docstools.Filtered (ADR 0021 decision 11). NewRelicTools are the four
+// newrelic_* tools over nrtools.Tools (ADR 0022 decision 1).
 //
 // It is a domain package: it imports the standard library and non-adapter
 // packages of this module only (ADR 0001 §1), namely internal/auth for the
-// random token and its hash, internal/secretfilter, and internal/docstools
-// for the document tools. The MCP SDK stays in
-// internal/investigator/adapters. Nothing under internal/docstools may
-// import this package, so no tool of it can reach public /mcp (ADR 0021
-// decision 1; internal/archtest checks it).
+// random token and its hash, internal/secretfilter, internal/docstools for
+// the document tools, and internal/nrtools for the New Relic tools. The MCP
+// SDK stays in internal/investigator/adapters. Nothing under
+// internal/docstools may import this package or internal/nrtools, so no tool
+// of them can reach public /mcp (ADR 0021 decision 1, ADR 0022 decision 1;
+// internal/archtest checks it).
 package investigator
