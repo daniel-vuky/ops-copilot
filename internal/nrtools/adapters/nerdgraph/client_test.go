@@ -184,6 +184,130 @@ func TestRequestKeepsAValueInItsVariable(t *testing.T) {
 	}
 }
 
+// fixedClock is a clock that stands still.
+type fixedClock time.Time
+
+func (c fixedClock) Now() time.Time { return time.Time(c) }
+
+// Each question of nrtools.Tools goes through the real Client to a fake New
+// Relic server: what the server gets is spelled out here, and the row it
+// answers comes back.
+func TestToolsOverClient(t *testing.T) {
+	const guid = "TUFERVVQfEFQTXxBUFBMSUNBVElPTnwxMjM0NTY3"
+	id, name, incident := guid, "made-up-app", "made-up-incident-1"
+	since, until := "2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z"
+	now := fixedClock(time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC))
+
+	nrqlVars := func(nrql string) map[string]any {
+		return map[string]any{"account": json.Number("1234567"), "nrql": nrql, "timeout": json.Number("25")}
+	}
+	nrqlAnswer := func(row string) string {
+		return `{"data":{"actor":{"account":{"nrql":{"results":[` + row + `],"metadata":null}}}}}`
+	}
+	const (
+		deployment = `{"timestamp":1796083200000,"entity.guid":"` + guid + `","version":"1.2.3"}`
+		event      = `{"event":"open","incidentId":"made-up-incident-1","entity.guid":"` + guid + `"}`
+		count      = `{"count":42}`
+	)
+	tests := []struct {
+		name      string
+		call      func(context.Context, *nrtools.Tools) (json.RawMessage, error)
+		document  string
+		variables map[string]any
+		answer    string
+		row       string
+	}{
+		{
+			name: "Entities",
+			call: func(ctx context.Context, tools *nrtools.Tools) (json.RawMessage, error) {
+				return tools.Entities(ctx, nrtools.EntitiesInput{Name: &name})
+			},
+			document:  entityDocument,
+			variables: map[string]any{"search": "accountId = 1234567 AND name LIKE 'made-up-app'"},
+			// The second is of another account, which is left out.
+			answer: `{"data":{"actor":{"entitySearch":{"count":2,"results":{"entities":[
+				{"guid":"` + guid + `","name":"made-up-app","entityType":"APM_APPLICATION_ENTITY","domain":"APM","type":"APPLICATION","accountId":1234567,"reporting":true,"alertSeverity":"CRITICAL"},
+				{"guid":"TUFERVVQMg","name":"made-up-app","accountId":7654321}]}}}}}`,
+			row: `{"guid":"` + guid + `","name":"made-up-app","entity_type":"APM_APPLICATION_ENTITY","domain":"APM","type":"APPLICATION","reporting":true,"alert_severity":"CRITICAL"}`,
+		},
+		{
+			name: "Deployments",
+			call: func(ctx context.Context, tools *nrtools.Tools) (json.RawMessage, error) {
+				return tools.Deployments(ctx, nrtools.DeploymentsInput{EntityGUID: &id, Since: &since, Until: &until})
+			},
+			document: nrqlDocument,
+			variables: nrqlVars("SELECT timestamp, eventType() AS 'event_type', entity.guid, entity.name, version, commit, " +
+				"description, shortDescription, changelog, deepLink, deploymentType FROM ChangeTrackingEvent, Deployment " +
+				"WHERE (eventType() = 'Deployment' OR (eventType() = 'ChangeTrackingEvent' AND category = 'Deployment')) " +
+				"AND entity.guid = '" + guid + "' SINCE 1796083200000 UNTIL 1796169600000 LIMIT 100"),
+			answer: nrqlAnswer(deployment),
+			row:    deployment,
+		},
+		{
+			// Without times it reads the 24 hours before the clock's now.
+			name: "Incidents",
+			call: func(ctx context.Context, tools *nrtools.Tools) (json.RawMessage, error) {
+				return tools.Incidents(ctx, nrtools.IncidentsInput{EntityGUID: &id, IncidentID: &incident})
+			},
+			document: nrqlDocument,
+			variables: nrqlVars("SELECT timestamp, event, incidentId, title, priority, conditionName, conditionId, policyName, " +
+				"policyId, entity.guid, entity.name, entity.type, targetName, nrqlQuery, operator, threshold, thresholdDuration, " +
+				"thresholdOccurrences, evaluationType, openTime, closeTime, closeCause, muted, description FROM NrAiIncident " +
+				"WHERE entity.guid = '" + guid + "' AND incidentId = 'made-up-incident-1' " +
+				"SINCE 1797325200000 UNTIL 1797411600000 LIMIT 100"),
+			answer: nrqlAnswer(event),
+			row:    event,
+		},
+		{
+			name: "NRQL without a LIMIT",
+			call: func(ctx context.Context, tools *nrtools.Tools) (json.RawMessage, error) {
+				return tools.NRQL(ctx, nrtools.NRQLInput{Query: "SELECT count(*) FROM MadeUpEvent"})
+			},
+			document:  nrqlDocument,
+			variables: nrqlVars("SELECT count(*) FROM MadeUpEvent\nLIMIT 100"),
+			answer:    nrqlAnswer(count),
+			row:       count,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			c, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				dec := json.NewDecoder(r.Body)
+				dec.UseNumber()
+				var body map[string]any
+				if err := dec.Decode(&body); err != nil {
+					t.Errorf("decode request: %v", err)
+				}
+				if body["query"] != tt.document {
+					t.Errorf("document = %v, want %s", body["query"], tt.document)
+				}
+				if !reflect.DeepEqual(body["variables"], any(tt.variables)) {
+					t.Errorf("variables = %v\nwant %v", body["variables"], tt.variables)
+				}
+				answer(http.StatusOK, tt.answer)(w, r)
+			})
+			out, err := tt.call(context.Background(), nrtools.New(c, testAccount, now))
+			if err != nil {
+				t.Fatalf("err = %v", err)
+			}
+			if calls.Load() != 1 {
+				t.Errorf("calls = %d, want 1", calls.Load())
+			}
+			var got struct {
+				Rows []json.RawMessage `json:"rows"`
+			}
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatalf("decode %s: %v", out, err)
+			}
+			if len(got.Rows) != 1 || string(got.Rows[0]) != tt.row {
+				t.Errorf("rows = %s, want one %s", got.Rows, tt.row)
+			}
+		})
+	}
+}
+
 func TestNewRegions(t *testing.T) {
 	for region, want := range map[string]string{
 		"us": "https://api.newrelic.com/graphql",
