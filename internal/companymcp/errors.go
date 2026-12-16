@@ -1,10 +1,11 @@
 package companymcp
 
-// UserError is an error Claude can act on; its text is not filtered yet (ADR
-// 0023 decisions 6 to 8).
+// UserError is an error Claude can act on (ADR 0023 decisions 6 to 8). In one
+// from Proxy.Call, what the company MCP said is filtered already.
 type UserError struct{ Text string }
 
-// Error returns the text. It is not filtered, so it is not for a log.
+// Error returns the text. It can hold what the company MCP said, so it is not
+// for a log.
 func (e *UserError) Error() string { return e.Text }
 
 // The adapter's errors (ADR 0023 decision 8). All are pointer types, so that

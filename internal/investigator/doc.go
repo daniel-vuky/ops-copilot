@@ -20,14 +20,18 @@
 //
 // DocumentTools are the first tools: search_docs and get_doc over
 // docstools.Filtered (ADR 0021 decision 11). NewRelicTools are the four
-// newrelic_* tools over nrtools.Tools (ADR 0022 decision 1).
+// newrelic_* tools over nrtools.Tools (ADR 0022 decision 1). CompanyTools are
+// the company_* tools over companymcp.Proxy, whose definitions their one Source
+// gives for each run, and which checks each call against the repositories of
+// the run's project (ADR 0023 decisions 3, 5 and 6).
 //
 // It is a domain package: it imports the standard library and non-adapter
 // packages of this module only (ADR 0001 §1), namely internal/auth for the
 // random token and its hash, internal/secretfilter, internal/docstools for
-// the document tools, and internal/nrtools for the New Relic tools. The MCP
-// SDK stays in internal/investigator/adapters. Nothing under
-// internal/docstools may import this package or internal/nrtools, so no tool
-// of them can reach public /mcp (ADR 0021 decision 1, ADR 0022 decision 1;
-// internal/archtest checks it).
+// the document tools, internal/nrtools for the New Relic tools, and
+// internal/companymcp for those of the company MCP. The MCP SDK stays in
+// internal/investigator/adapters. Nothing under internal/docstools may import
+// this package, internal/nrtools or internal/companymcp, so no tool of them can
+// reach public /mcp (ADR 0021 decision 1, ADR 0022 decision 1, ADR 0023
+// decision 1; internal/archtest checks it).
 package investigator
