@@ -110,6 +110,23 @@ type Stack struct {
 	Packages     []HandEntry
 }
 
+// SourceByHand is the Source of a ScanPackage entered by hand; a file's
+// package has the file's name (ADR 0020 decision 1).
+const SourceByHand = "by_hand"
+
+// ScanPackage is one stack_packages row as a CVE scan reads it (ADR 0020
+// decision 1). Source is the FileName of the package's file, as a string,
+// or SourceByHand. Version "" means unknown, and Ecosystem may be Other:
+// the scan decides what it queries.
+type ScanPackage struct {
+	ProjectID int64
+	Ecosystem Ecosystem
+	Name      string
+	Version   string
+	Guessed   bool
+	Source    string
+}
+
 // emptyStack returns a Stack with no files and no hand entries.
 func emptyStack() Stack {
 	return Stack{Files: []File{}, Packages: []HandEntry{}}

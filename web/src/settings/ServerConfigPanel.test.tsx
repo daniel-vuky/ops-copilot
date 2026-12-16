@@ -13,6 +13,8 @@ function config(over: Partial<ServerConfigResponse> = {}): ServerConfigResponse 
     allowed_people: 18,
     allowed_domains: [],
     admins: ["owner@example.com"],
+    zero_wire: { enabled: true, last_fetched_at: "2026-12-10T23:00:07Z" },
+    display_tz: "Asia/Ho_Chi_Minh",
     ...over,
   };
 }
@@ -73,6 +75,29 @@ describe("ServerConfigPanel", () => {
     expect(await value("Allowed people")).toBe("1 email");
     expect(await value("Allowed domains")).toBe("None");
     expect(await value("Admins")).toBe("None");
+  });
+
+  it.each<[string, ServerConfigResponse["zero_wire"], string]>([
+    // 23:00 UTC is 06:00 the next day in Asia/Ho_Chi_Minh.
+    ["on and fetched", { enabled: true, last_fetched_at: "2026-12-10T23:00:07Z" }, "On · last fetched 11 Dec 2026 06:00"],
+    ["on and never fetched", { enabled: true, last_fetched_at: null }, "On · not fetched yet"],
+    ["off", { enabled: false, last_fetched_at: null }, "Off"],
+  ])("shows the Zero Wire row %s, last", async (_name, zeroWire, text) => {
+    serve(() => json(200, config({ zero_wire: zeroWire })));
+    renderPanel();
+
+    expect(await value("Zero Wire")).toBe(text);
+    const terms = Array.from(panel().querySelectorAll("dt")).map((dt) => dt.textContent);
+    expect(terms).toEqual(["Allowed people", "Allowed domains", "Admins", "Zero Wire"]);
+  });
+
+  it("shows the last fetch in display_tz", async () => {
+    serve(() =>
+      json(200, config({ display_tz: "UTC", zero_wire: { enabled: true, last_fetched_at: "2026-12-10T23:00:07Z" } })),
+    );
+    renderPanel();
+
+    expect(await value("Zero Wire")).toBe("On · last fetched 10 Dec 2026 23:00");
   });
 
   it("renders values as text, never as markup", async () => {

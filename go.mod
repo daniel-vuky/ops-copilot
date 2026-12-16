@@ -6,6 +6,7 @@ require (
 	github.com/coreos/go-oidc/v3 v3.21.0
 	github.com/ledongthuc/pdf v0.0.0-20261125152515-e8918f005efa
 	github.com/modelcontextprotocol/go-sdk v1.9.0
+	github.com/pandatix/go-cvss v0.6.4
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/text v0.44.0
 	modernc.org/sqlite v1.62.0

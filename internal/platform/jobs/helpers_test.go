@@ -216,6 +216,8 @@ type flakyStore struct {
 	// counts its calls.
 	failRunningIDs atomic.Bool
 	runningIDCalls atomic.Int64
+	// failActive makes ActiveKey fail while set.
+	failActive atomic.Bool
 }
 
 // newFlakyStore returns a flakyStore on st that fails nothing yet.
@@ -253,6 +255,14 @@ func (f *flakyStore) RunningIDs(ctx context.Context) ([]int64, error) {
 		return nil, errInjected
 	}
 	return f.JobStore.RunningIDs(ctx)
+}
+
+// ActiveKey fails while failActive is set.
+func (f *flakyStore) ActiveKey(ctx context.Context, kind, key string) (bool, error) {
+	if f.failActive.Load() {
+		return false, errInjected
+	}
+	return f.JobStore.ActiveKey(ctx, kind, key)
 }
 
 // MarkSucceeded signals the call and fails for the job failSucceed names.

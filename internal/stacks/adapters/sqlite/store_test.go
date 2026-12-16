@@ -718,3 +718,107 @@ func TestQueriesUseTheIndexes(t *testing.T) {
 		}
 	}
 }
+
+// scanAll collects every row ScanPackages yields, as "project ecosystem
+// name@version source", with "~" after the version when guessed.
+func scanAll(ctx context.Context, t *testing.T, st *Store) []string {
+	t.Helper()
+	var out []string
+	err := st.ScanPackages(ctx, func(p stacks.ScanPackage) error {
+		g := ""
+		if p.Guessed {
+			g = "~"
+		}
+		out = append(out, fmt.Sprintf("%d %s %s@%s%s %s", p.ProjectID, p.Ecosystem, p.Name, p.Version, g, p.Source))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ScanPackages: %v", err)
+	}
+	return out
+}
+
+// TestScanPackages checks ADR 0020 decision 1: every package of every
+// project, file and hand rows alike, with its source, ordered by project
+// id, ecosystem, name, version and source.
+func TestScanPackages(t *testing.T) {
+	t.Parallel()
+	db, st := openStore(t)
+	if got := scanAll(t.Context(), t, st); len(got) != 0 {
+		t.Errorf("ScanPackages with no stack = %q, want nothing", got)
+	}
+
+	a := addProject(t, db, "alpha")
+	b := addProject(t, db, "beta")
+	replace(t, db, st, b, stacks.PackageLock, []stacks.Package{npm("ms", "2.1.3"), npm("left-pad", "1.3.0")}, testNow)
+	replace(t, db, st, b, stacks.PackageJSON, []stacks.Package{
+		{Ecosystem: stacks.Npm, Name: "ms", Version: "2.1.3", Guessed: true},
+		{Ecosystem: stacks.Npm, Name: "zod", Version: "", Guessed: true},
+	}, testNow)
+	addHand(t, db, st, b, npm("ms", "2.1.3"))
+	replace(t, db, st, a, stacks.Requirements, []stacks.Package{{Ecosystem: stacks.PyPI, Name: "django", Version: "5.0"}}, testNow)
+	addHand(t, db, st, a, stacks.Package{Ecosystem: stacks.Other, Name: "nginx", Version: "1.25"})
+	addHand(t, db, st, a, npm("alpha", "10.0.0"))
+	addHand(t, db, st, a, npm("alpha", "2.0.0"))
+
+	got := scanAll(t.Context(), t, st)
+	want := []string{
+		fmt.Sprintf("%d Other nginx@1.25 by_hand", a),
+		fmt.Sprintf("%d PyPI django@5.0 requirements.txt", a),
+		fmt.Sprintf("%d npm alpha@10.0.0 by_hand", a),
+		fmt.Sprintf("%d npm alpha@2.0.0 by_hand", a),
+		fmt.Sprintf("%d npm left-pad@1.3.0 package-lock.json", b),
+		fmt.Sprintf("%d npm ms@2.1.3 by_hand", b),
+		fmt.Sprintf("%d npm ms@2.1.3 package-lock.json", b),
+		fmt.Sprintf("%d npm ms@2.1.3~ package.json", b),
+		fmt.Sprintf("%d npm zod@~ package.json", b),
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("ScanPackages =\n%q\nwant\n%q", got, want)
+	}
+	if stacks.SourceByHand != "by_hand" {
+		t.Errorf("SourceByHand = %q, want by_hand", stacks.SourceByHand)
+	}
+}
+
+// TestScanPackagesStopsAtFnError checks the first error of fn stops the
+// scan and is returned.
+func TestScanPackagesStopsAtFnError(t *testing.T) {
+	t.Parallel()
+	db, st := openStore(t)
+	p := addProject(t, db, "alpha")
+	replace(t, db, st, p, stacks.PackageLock, []stacks.Package{npm("a", "1.0.0"), npm("b", "1.0.0"), npm("c", "1.0.0")}, testNow)
+
+	stop := errors.New("stop here")
+	calls := 0
+	err := st.ScanPackages(t.Context(), func(stacks.ScanPackage) error {
+		calls++
+		if calls == 2 {
+			return stop
+		}
+		return nil
+	})
+	if !errors.Is(err, stop) {
+		t.Errorf("ScanPackages = %v, want the error of fn", err)
+	}
+	if calls != 2 {
+		t.Errorf("fn called %d times, want 2", calls)
+	}
+}
+
+// TestScanPackagesInsideWrite checks a Write's ctx reads its uncommitted
+// rows, like Read.
+func TestScanPackagesInsideWrite(t *testing.T) {
+	t.Parallel()
+	db, st := openStore(t)
+	p := addProject(t, db, "alpha")
+	mustWrite(t, db, func(ctx context.Context) error {
+		if err := st.AddHandEntry(ctx, p, npm("react", "18.2.0"), testNow); err != nil {
+			return err
+		}
+		if got := scanAll(ctx, t, st); len(got) != 1 {
+			t.Errorf("ScanPackages inside the Write = %q, want the uncommitted entry", got)
+		}
+		return nil
+	})
+}

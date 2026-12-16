@@ -379,4 +379,132 @@ export type ServerConfigResponse = {
   allowed_domains: string[];
   /** admins is ADMIN_EMAILS, sorted; empty when none. */
   admins: string[];
+  /**
+   * zero_wire is ZERO_WIRE_ENABLED and the last successful feed fetch
+   * (RFC 3339 in UTC), null when off or never fetched (ADR 0020 decision 21).
+   */
+  zero_wire: { enabled: boolean; last_fetched_at: string | null };
+  /** display_tz is DISPLAY_TZ, the zone the panel shows times in. */
+  display_tz: string;
 };
+
+// ---------- CVE findings (ADR 0020 decision 16, ADR 0018 decision 10) ----------
+
+/** CveSeverity is a finding's band (ADR 0001 §8). */
+export type CveSeverity = "critical" | "high" | "medium" | "low";
+
+/** CveState is a finding's stored state (ADR 0020 decision 12). */
+export type CveState = "open" | "resolved" | "ignored";
+
+/** CveListState is the state filter of the list: New is open and in the latest scan. */
+export type CveListState = "open" | "new" | "ignored";
+
+/** CveCounts are the open, new and ignored counts within the project filter. */
+export type CveCounts = { open: number; new: number; ignored: number };
+
+/** CveScan is the scan state of the list's header; times are RFC 3339 in UTC. */
+export type CveScan = {
+  /** last_at is the latest ok scan's finish, or null when none completed. */
+  last_at: string | null;
+  /** failed_at is the newest scan row's finish when it failed, else null. */
+  failed_at: string | null;
+  /** next_at is the start of the next daily period, or null when unknown. */
+  next_at: string | null;
+  /** active is true while a scan is queued or running. */
+  active: boolean;
+};
+
+/** CveNotScanned is one stack entry no scan queries: an Other entry or one with no version. */
+export type CveNotScanned = {
+  project_id: number;
+  project: string;
+  ecosystem: HandEcosystem;
+  name: string;
+  reason: "other" | "unknown_version";
+};
+
+/** CveStack is the server-wide summary of the declared stacks. */
+export type CveStack = {
+  /** projects is the number of projects with at least one queried package. */
+  projects: number;
+  /** packages is the number of distinct queried packages. */
+  packages: number;
+  /** not_scanned_total is the number of entries not scanned; not_scanned lists at most 50. */
+  not_scanned_total: number;
+  not_scanned: CveNotScanned[];
+};
+
+/** CveTiles are the counts of each band within the project filter. */
+export type CveTiles = Record<CveSeverity, CveCounts>;
+
+/** CveZeroWireMark is the Zero Wire briefing that names one of a finding's CVE ids. */
+export type CveZeroWireMark = {
+  slug: string;
+  title: string;
+  /** reviewed_on is the UTC date of the review, YYYY-MM-DD. */
+  reviewed_on: string;
+};
+
+/** CveIgnored says who ignored a finding, when (RFC 3339 in UTC) and why. */
+export type CveIgnored = { by: string; at: string; reason: string };
+
+/** CveFinding is one finding of the list or of its own page. Every string is shown as text. */
+export type CveFinding = {
+  id: number;
+  project_id: number;
+  project: string;
+  severity: CveSeverity;
+  advisory_id: string;
+  aliases: string[];
+  summary: string;
+  ecosystem: StackEcosystem;
+  package: string;
+  installed: string;
+  /** guessed is true when installed was read from a range. */
+  guessed: boolean;
+  fixed: string | null;
+  /** source is the stack file name, or "by_hand" for a hand entry. */
+  source: string;
+  first_seen_at: string;
+  state: CveState;
+  /** new is true for an open finding first seen, or found again, in the latest scan. */
+  new: boolean;
+  resolved_at: string | null;
+  ignored: CveIgnored | null;
+  zero_wire: CveZeroWireMark | null;
+};
+
+/** CveZeroWireState is whether Zero Wire is on and its last successful fetch. */
+export type CveZeroWireState = { enabled: boolean; fetched_at: string | null };
+
+/**
+ * CveFindingsResponse is the answer of GET /api/cve/findings. stack and
+ * tiles are absent on pages after the first (offset > 0).
+ */
+export type CveFindingsResponse = {
+  display_tz: string;
+  scan: CveScan;
+  stack?: CveStack;
+  tiles?: CveTiles;
+  counts: CveCounts;
+  /** zero_wire.match_count counts the findings in Zero Wire within the state and project filters. */
+  zero_wire: CveZeroWireState & { match_count: number };
+  findings: CveFinding[];
+  total: number;
+};
+
+/** CveFindingResponse is the answer of GET /api/cve/findings/{id}. */
+export type CveFindingResponse = {
+  display_tz: string;
+  finding: CveFinding;
+  zero_wire: CveZeroWireState;
+};
+
+/** CveFindingChange is the answer of an ignore or a reopen. */
+export type CveFindingChange = { display_tz: string; finding: CveFinding };
+
+/** CveProjectCount is one project with at least one open finding. */
+export type CveProjectCount = { project_id: number; open: number; new: number };
+
+/** CveProjectsResponse is the answer of GET /api/cve/projects, ordered by project id. */
+export type CveProjectsResponse = { projects: CveProjectCount[] };

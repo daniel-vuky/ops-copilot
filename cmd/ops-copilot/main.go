@@ -4,9 +4,10 @@
 // folder of files no document uses, loads the webhook tokens, and serves
 // the public HTTP port, with the embedded OAuth server, the project,
 // declared stack and webhook routes, the hook routes that ingest alerts into investigations,
-// the API key routes, the document tools on /mcp and the embedded SPA for
-// every UI path, beside the investigator's internal MCP endpoint on
-// 127.0.0.1 and the job scheduler until SIGINT or SIGTERM.
+// the API key routes, the CVE findings routes, the document tools on /mcp
+// and the embedded SPA for every UI path, beside the investigator's
+// internal MCP endpoint on 127.0.0.1 and the job scheduler, which also runs
+// the daily CVE scan, until SIGINT or SIGTERM.
 // "ops-copilot version" prints its version. "ops-copilot extract <type>
 // <max text bytes>" is the document extraction child of ADR 0008 §5.
 package main
@@ -23,6 +24,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -34,6 +36,12 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/auth/adapters/google"
 	"github.com/daniel-vuky/ops-copilot/internal/auth/adapters/httpapi"
 	authsqlite "github.com/daniel-vuky/ops-copilot/internal/auth/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/cve"
+	"github.com/daniel-vuky/ops-copilot/internal/cve/adapters/cvss"
+	cvehttp "github.com/daniel-vuky/ops-copilot/internal/cve/adapters/httpapi"
+	"github.com/daniel-vuky/ops-copilot/internal/cve/adapters/osv"
+	cvesqlite "github.com/daniel-vuky/ops-copilot/internal/cve/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/cve/adapters/zerowire"
 	"github.com/daniel-vuky/ops-copilot/internal/docstools"
 	"github.com/daniel-vuky/ops-copilot/internal/docstools/adapters/mcpsdk"
 	invsqlite "github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/sqlite"
@@ -210,17 +218,24 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		logStartError(ctx, logger, err)
 		return exitError
 	}
+	// One projects service serves /api/projects, matches alerts to
+	// projects (ADR 0015 §10) and names the projects of CVE findings.
+	projSvc := newProjectsService(cfg, db, clock.System{})
+	// The declared stacks of those projects (ADR 0016), judged through the
+	// same projects service, and the inputs of the CVE scan.
+	stackSvc := newStacksService(cfg, db, clock.System{}, logger, projSvc)
+	// The CVE service registers its cve.scan kind here, before Recover, so
+	// a scan a previous run left is run (ADR 0020 decision 2).
+	cveSvc, err := cveDeps(cfg, db, clock.System{}, sched, logger, stackSvc, projSvc, notifySvc, newCVESources(cfg))
+	if err != nil {
+		logStartError(ctx, logger, err)
+		return exitError
+	}
 	docs, err := knowledgeDeps(ctx, cfg, db, sched, logger)
 	if err != nil {
 		logStartError(ctx, logger, err)
 		return exitError
 	}
-	// One projects service serves /api/projects and matches alerts to
-	// projects (ADR 0015 §10).
-	projSvc := newProjectsService(cfg, db, clock.System{})
-	// The declared stacks of those projects (ADR 0016), judged through the
-	// same projects service.
-	stackSvc := newStacksService(cfg, db, clock.System{}, logger, projSvc)
 	// Loaded before the listener opens, so the hook routes never refuse a
 	// stored token (ADR 0012 §7).
 	hooks, err := monitoringDeps(ctx, cfg, db, clock.System{}, logger, projSvc)
@@ -269,6 +284,7 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		Stacks:     stackSvc,
 		Monitoring: hooks,
 		Notify:     notifySvc,
+		CVE:        cveSvc,
 		Stopping:   stopping,
 	})
 	if err != nil {
@@ -344,6 +360,11 @@ type httpDeps struct {
 	// it serves /api/notifications (decision 18). nil mounts no
 	// notifications route.
 	Notify *notify.Service
+	// CVE is the CVE service (ADR 0020), built by cveDeps: it serves
+	// /api/cve (decision 16) and the Zero Wire row's last fetch in the
+	// server configuration view (decision 21). nil mounts no /api/cve
+	// route and answers that last fetch as null.
+	CVE *cve.Service
 	// Stopping is closed when the server starts to shut down, so drains
 	// of refused /api bodies stop at once (ADR 0009 §3); nil means never.
 	Stopping <-chan struct{}
@@ -362,15 +383,16 @@ type httpDeps struct {
 // set (newMCPHandler, ADR 0014 decisions 2–4), and all of /api behind the
 // single guard (ADR 0007 §6), itself behind the body policy of ADR 0009:
 // documents, projects, declared stacks, the webhooks admin API, the
-// notifications API, API keys and MCP connections, each when its service
-// is set, and the read-only server configuration view built from d.Config
-// (ADR 0019), always. The policy's drain limit is the largest /api body
+// notifications API, the CVE findings, API keys and MCP connections, each
+// when its service is set, and the read-only server configuration view
+// built from d.Config (ADR 0019), always, with the Zero Wire row's last
+// fetch from d.CVE. The policy's drain limit is the largest /api body
 // bound (ADR 0009 §3, ADR 0016 decision 7): the larger of d.Knowledge's
 // MaxBodyBytes (knowledge.BodySlack without a library) and d.Stacks'
 // MaxBodyBytes, the upload bounds, which are above the 64 KiB of the
-// project, webhook and notification test routes, the 4 KiB of a hand entry
-// and of a key create, so a later /api route with a larger bound must raise
-// it here.
+// project, webhook and notification test routes, the 4 KiB of a hand entry,
+// of a key create and of a CVE ignore (ADR 0020 decision 16), so a later
+// /api route with a larger bound must raise it here.
 // Sessions live in d.DB; the login cookie is sealed with a key made here,
 // so one handler is built per process (ADR 0007 §3). It fails only when
 // that key cannot be made.
@@ -414,7 +436,14 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 	if d.APIKeys != nil {
 		apikeyshttp.Register(signIn, d.APIKeys, d.Config.DisplayTZ)
 	}
-	serverconfighttp.Register(signIn, serverconfig.FromConfig(d.Config))
+	// A nil *cve.Service must not become a non-nil interface: the view
+	// answers a nil port as last_fetched_at null (ADR 0020 decision 21).
+	var zwStatus serverconfig.ZeroWireStatus
+	if d.CVE != nil {
+		cvehttp.Register(signIn, d.CVE, d.Config.DisplayTZ)
+		zwStatus = d.CVE
+	}
+	serverconfighttp.Register(signIn, serverconfig.FromConfig(d.Config), zwStatus, d.Config.DisplayTZ)
 	api := httpserver.BodyLimits{
 		DrainLimit: drainLimit,
 		Base:       httpserver.DefaultBodyBase,
@@ -607,6 +636,102 @@ func notifyDeps(cfg config.Config, db *sqlite.DB, clk clock.Clock, sched *jobs.S
 	}
 	return svc, nil
 }
+
+// cveSources are the outside sources of the CVE scan: OSV and, when Zero
+// Wire is on, its feed (nil when off, ADR 0018 decision 3).
+type cveSources struct {
+	Advisories cve.Advisories
+	Briefings  cve.Briefings
+}
+
+// newCVESources returns the binary's CVE sources for cfg: the OSV client
+// and, only when ZERO_WIRE_ENABLED, the Zero Wire feed, each sending
+// ops-copilot/<version> as its User-Agent. Building them makes no call.
+// TestMain replaces it with fakes, so no test reaches either host.
+var newCVESources = func(cfg config.Config) cveSources {
+	ua := "ops-copilot/" + version
+	src := cveSources{Advisories: osv.New(ua)}
+	if cfg.ZeroWireEnabled {
+		src.Briefings = zerowire.New(ua)
+	}
+	return src
+}
+
+// cveDeps returns the CVE service of ADR 0020 on db, with sched as its
+// queue, stackSvc as the scan's inputs, projSvc for the projects' names
+// and recipients, notifySvc for the new-findings notification and src as
+// OSV and the Zero Wire feed, and registers its cve.scan kind on sched
+// (decision 2), whose daily start is 06:00 in cfg.DisplayLocation. Call it
+// before knowledgeDeps, which runs sched.Recover (ADR 0006 §5), so a scan
+// a previous run left queued or running is run. The project name of a
+// notification passes secretfilter.Text with no exemption (decision 13).
+// The service needs no shutdown step: a scan ends on its job's context
+// (ADR 0006 §8). A failure is a *startError.
+func cveDeps(cfg config.Config, db *sqlite.DB, clk clock.Clock, sched *jobs.Scheduler, logger *slog.Logger,
+	stackSvc *stacks.Service, projSvc *projects.Service, notifySvc *notify.Service, src cveSources,
+) (*cve.Service, error) {
+	svc, err := cve.NewService(cve.ServiceDeps{
+		Repo:       cvesqlite.NewStore(db),
+		Tx:         db,
+		Clock:      clk,
+		Jobs:       sched,
+		Advisories: src.Advisories,
+		Scorer:     cvss.Scorer{},
+		Briefings:  src.Briefings,
+		ZeroWire:   cfg.ZeroWireEnabled,
+		Stacks:     stackSvc,
+		Projects:   cveProjects{svc: projSvc},
+		Notifier:   notifySvc,
+		Filter:     filterProjectName,
+		Location:   cfg.DisplayLocation,
+		Logger:     logger,
+	})
+	if err != nil {
+		return nil, &startError{msg: "cve service setup failed", err: err}
+	}
+	if err := sched.Register(svc.ScanKind()); err != nil {
+		return nil, &startError{msg: "job kind registration failed", err: err}
+	}
+	return svc, nil
+}
+
+// filterProjectName is the CVE service's Filter: secretfilter.Text with
+// no exemption (ADR 0020 decision 13, ADR 0017 decision 10).
+func filterProjectName(s string) (string, error) {
+	return secretfilter.Text(s, secretfilter.Options{})
+}
+
+// cveProjects adapts projects.Service.Get to cve.Projects: a missing
+// project is cve.ErrNotFound; any other failure is a *projectReadError.
+type cveProjects struct{ svc *projects.Service }
+
+// NameAndRecipients returns project id's name and report recipients.
+func (p cveProjects) NameAndRecipients(ctx context.Context, id int64) (string, []string, error) {
+	pr, err := p.svc.Get(ctx, id)
+	switch {
+	case err == nil:
+		return pr.Name, pr.Recipients, nil
+	case errors.Is(err, projects.ErrNotFound):
+		return "", nil, cve.ErrNotFound
+	}
+	return "", nil, &projectReadError{id: id, err: err}
+}
+
+// projectReadError is a failed project read of the CVE service. It becomes
+// the scan job's error ("cve: read project: ...") and a 500's log line, so
+// its text is a fixed phrase with the project id only, never a name, a
+// recipient or an email; Unwrap keeps the cause for errors.Is, such as a
+// cancelled context.
+type projectReadError struct {
+	id  int64
+	err error
+}
+
+func (e *projectReadError) Error() string {
+	return "project " + strconv.FormatInt(e.id, 10) + ": read failed"
+}
+
+func (e *projectReadError) Unwrap() error { return e.err }
 
 // newNotifiers returns a Notifier for each channel cfg configures (ADR
 // 0017 decision 2): SMTP when SMTP_HOST is set, its EHLO name the host of

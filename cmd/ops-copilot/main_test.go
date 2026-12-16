@@ -57,10 +57,13 @@ func init() {
 // TestMain makes the test binary the extraction child when it is started as
 // "<test binary> extract <type> <max text bytes>", as the parent starts
 // os.Executable(). It returns before m.Run, so no test runs in the child.
+// Before the tests it replaces newCVESources with fakeCVESources, so no
+// test, run()-based ones included, reaches OSV or the Zero Wire feed.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "extract" {
 		os.Exit(run(context.Background(), os.Args[1:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
 	}
+	newCVESources = fakeCVESources
 	os.Exit(m.Run())
 }
 

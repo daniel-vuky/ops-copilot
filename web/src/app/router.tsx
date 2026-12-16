@@ -1,4 +1,6 @@
 import { createBrowserRouter, type RouteObject } from "react-router";
+import { CvePage } from "../cve/CvePage";
+import { FindingPage } from "../cve/FindingPage";
 import { DocumentPage } from "../pages/DocumentPage";
 import { Knowledge } from "../pages/Knowledge";
 import { NotFound } from "../pages/NotFound";
@@ -43,10 +45,15 @@ export const routes: RouteObject[] = [
             element: <DetailPlaceholder param="investigationId" />,
             handle: handle("Operate", "Investigation"),
           },
-          { path: "cve", element: <Placeholder />, handle: handle("Operate", "CVE") },
+          { path: "cve", element: <CvePage />, handle: handle("Operate", "CVE") },
+          {
+            path: "cve/projects/:projectId",
+            element: <CvePage />,
+            handle: handle("Operate", "CVE"),
+          },
           {
             path: "cve/findings/:findingId",
-            element: <DetailPlaceholder param="findingId" />,
+            element: <FindingPage />,
             handle: handle("Operate", "CVE finding"),
           },
           { path: "knowledge", element: <Knowledge />, handle: handle("Operate", "Knowledge") },

@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.6.0",
+  "id": "GHSA-aaaa-bbbb-cccc",
+  "modified": "2026-11-02T10:00:00Z",
+  "published": "2026-10-30T09:00:00Z",
+  "summary": "Synthetic\u0007 SQL injection​ in the  query builder",
+  "details": "A synthetic advisory for tests. Nothing here is real.",
+  "aliases": ["CVE-2026-11111", "bad alias", "PYSEC-2026-1", "../x"],
+  "related": ["GHSA-dddd-eeee-ffff"],
+  "severity": [
+    {"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+    {"type": "Ubuntu", "score": "high"},
+    {"type": "CVSS_V2", "score": "AV:N/AC:L/Au:N/C:P/I:P/A:P"},
+    {"type": "CVSS_V4", "score": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"}
+  ],
+  "affected": [
+    {
+      "package": {"ecosystem": "PyPI", "name": "Django", "purl": "pkg:pypi/django"},
+      "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N"}],
+      "ranges": [
+        {"type": "SEMVER", "events": [{"introduced": "4.2.0"}, {"fixed": "4.2.1"}]},
+        {"type": "GIT", "repo": "https://example.com/django.git", "events": [{"introduced": "0"}, {"fixed": "abc123"}]},
+        {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "3.2.19"}, {"last_affected": "3.2.30"}, {"limit": "9"}]}
+      ],
+      "versions": ["3.2.18", "4.2.0"],
+      "ecosystem_specific": {"note": "ignored"},
+      "database_specific": {"source": "ignored"}
+    },
+    {
+      "package": {"ecosystem": "PyPI", "name": "DJANGO"},
+      "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "5.0"}, {"fixed": "5.0.1"}]}]
+    },
+    {
+      "package": {"ecosystem": "PyPI", "name": "flask"},
+      "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.3.3"}]}]
+    },
+    {
+      "package": {"ecosystem": "npm", "name": "django"},
+      "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:L/I:N/A:N"}],
+      "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.0.0"}]}]
+    }
+  ],
+  "references": [{"type": "WEB", "url": "https://example.com/advisory"}]
+}

@@ -14,10 +14,12 @@ import (
 func TestServerConfigurationView(t *testing.T) {
 	const (
 		path = "/api/settings/server"
-		want = `{"allowed_people":2,"allowed_domains":["example.org"],"admins":["owner@example.com"]}`
+		want = `{"allowed_people":2,"allowed_domains":["example.org"],"admins":["owner@example.com"],` +
+			`"zero_wire":{"enabled":false,"last_fetched_at":null},"display_tz":"Asia/Ho_Chi_Minh"}`
 	)
 	cfg := e2eConfig()
 	cfg.AllowedDomains = []string{"example.org"}
+	cfg.DisplayTZ = "Asia/Ho_Chi_Minh"
 	idp := newFakeIDP()
 	admin, logs := startE2E(t, cfg, openE2EDB(t), idp)
 	member := &browser{t: t, srv: admin.srv, client: admin.client, cookies: map[string]string{}}

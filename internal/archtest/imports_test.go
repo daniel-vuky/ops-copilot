@@ -35,6 +35,8 @@ const (
 	reasonWebNotStdlib = "web package imports a non-standard-library package"
 	reasonMCPSDK       = "the MCP SDK is imported outside an adapter or a cmd test"
 	reasonNotifyNet    = "notify domain package imports net/smtp, net/http or crypto/tls"
+	reasonCVSS         = "go-cvss is imported outside internal/cve/adapters/cvss"
+	reasonCVENet       = "cve domain package imports net/http or encoding/xml"
 	reasonInvestigator = "docstools imports the investigator"
 )
 
@@ -52,6 +54,22 @@ const notifyDomain = "internal/notify"
 // notifyNetImports are the packages, with their sub-packages, that notify
 // domain code must not import: the transports belong to its adapters.
 var notifyNetImports = []string{"net/smtp", "net/http", "crypto/tls"}
+
+// cvssModule is the module path of go-cvss, which only cvssAdapter, with
+// its sub-packages, may import (ADR 0020 decision 1).
+const (
+	cvssModule  = "github.com/pandatix/go-cvss"
+	cvssAdapter = "internal/cve/adapters/cvss"
+)
+
+// cveDomain is the directory of the CVE domain, whose non-adapter packages
+// must not import cveNetImports (ADR 0020 decision 1, ADR 0018 decision
+// 2).
+const cveDomain = "internal/cve"
+
+// cveNetImports are the packages, with their sub-packages, that CVE domain
+// code must not import: HTTP and XML belong to its adapters.
+var cveNetImports = []string{"net/http", "encoding/xml"}
 
 // docstoolsTree is the directory of the document tools with the adapter of
 // public /mcp. Nothing in it, adapters included, may import
@@ -77,13 +95,15 @@ var skipPaths = map[string]bool{
 // checkImports walks the internal, cmd and web trees of fsys and returns
 // every import that breaks the rules, in walk (lexical) order. module is
 // the module path from go.mod. Test files are never checked. Under internal
-// and cmd, no file under docstoolsTree may import the investigator (ADR
-// 0021 decision 1); apart from that, files in an adapters directory may
-// import anything, and every other file there may not import the MCP SDK
-// (ADR 0014 decision 1). Domain packages under internal are held to
+// and cmd, no file outside cvssAdapter may import go-cvss (ADR 0020
+// decision 1) and no file under docstoolsTree may import the investigator
+// (ADR 0021 decision 1); apart from that, files in an adapters directory
+// may import anything, and every other file there may not import the MCP
+// SDK (ADR 0014 decision 1). Domain packages under internal are held to
 // importViolation too; cmd, which wires adapters, is not. Domain packages
-// under internal/notify are also held to notifyImportViolation. Files under
-// web are held to webImportViolation.
+// under internal/notify are also held to notifyImportViolation, and those
+// under internal/cve to cveImportViolation. Files under web are held to
+// webImportViolation.
 func checkImports(fsys fs.FS, module string) ([]violation, error) {
 	var out []violation
 	fset := token.NewFileSet()
@@ -124,6 +144,8 @@ func checkImports(fsys fs.FS, module string) ([]violation, error) {
 				switch {
 				case web:
 					reason = webImportViolation(imp, module)
+				case inTree(imp, cvssModule) && !inTree(dir, cvssAdapter):
+					reason = reasonCVSS
 				case inTree(dir, docstoolsTree) && inTree(imp, module+"/"+investigatorTree):
 					reason = reasonInvestigator
 				case adapter:
@@ -134,6 +156,9 @@ func checkImports(fsys fs.FS, module string) ([]violation, error) {
 					reason = importViolation(imp, module)
 					if reason == "" && inTree(dir, notifyDomain) {
 						reason = notifyImportViolation(imp)
+					}
+					if reason == "" && inTree(dir, cveDomain) {
+						reason = cveImportViolation(imp)
 					}
 				}
 				if reason != "" {
@@ -193,6 +218,17 @@ func notifyImportViolation(imp string) string {
 	return ""
 }
 
+// cveImportViolation returns why a CVE domain package may not import imp,
+// or "" when the import is allowed.
+func cveImportViolation(imp string) string {
+	for _, banned := range cveNetImports {
+		if inTree(imp, banned) {
+			return reasonCVENet
+		}
+	}
+	return ""
+}
+
 // inTree reports whether the slash-separated path p is root or lies below it.
 func inTree(p, root string) bool {
 	return p == root || strings.HasPrefix(p, root+"/")
@@ -221,9 +257,10 @@ func hasSegment(p, seg string) bool {
 
 // TestRepositoryFollowsImportRule checks the real repository: no domain
 // package imports an adapter or a third-party package, no notify domain
-// package imports net/smtp, net/http or crypto/tls, no file outside an
-// adapter or a cmd test imports the MCP SDK, and no file under
-// internal/docstools imports the investigator.
+// package imports net/smtp, net/http or crypto/tls, no CVE domain package
+// imports net/http or encoding/xml, no file outside an adapter or a cmd
+// test imports the MCP SDK, no file outside the CVSS adapter imports
+// go-cvss, and no file under internal/docstools imports the investigator.
 func TestRepositoryFollowsImportRule(t *testing.T) {
 	t.Parallel()
 
@@ -289,7 +326,30 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		"internal/notify/adapters/smtp/smtp.go":       goFile("smtp", "net/smtp", "crypto/tls"),
 		"internal/notify/adapters/googlechat/chat.go": goFile("googlechat", "net/http", "net/http/httptrace"),
 		"internal/notifyx/z.go":                       goFile("notifyx", "net/http", "crypto/tls"),
-		"internal/billing/http.go":                    goFile("billing", "net/http", "net/smtp"),
+		// go-cvss only under internal/cve/adapters/cvss (ADR 0020 decision
+		// 1): not in another cve adapter, a domain package, cmd or web; a
+		// look-alike module and test files are not the rule's concern.
+		"internal/cve/adapters/cvss/score.go": goFile("cvss", "github.com/pandatix/go-cvss/31", "github.com/pandatix/go-cvss/40"),
+		"internal/cve/adapters/cvss/sub/x.go": goFile("sub", "github.com/pandatix/go-cvss/20"),
+		"internal/cve/adapters/osv/client.go": goFile("osv", "net/http", "github.com/pandatix/go-cvss/31"),
+		"internal/cve/adapters/cvssx/x.go":    goFile("cvssx", "github.com/pandatix/go-cvss"),
+		"internal/stacks/score.go":            goFile("stacks", "github.com/pandatix/go-cvss/31"),
+		"internal/stacks/cvsslike.go":         goFile("stacks", "github.com/pandatix/go-cvss-extra"),
+		"cmd/app/cvss.go":                     goFile("main", "github.com/pandatix/go-cvss/31"),
+		"cmd/app/cvss_test.go":                goFile("main", "github.com/pandatix/go-cvss/31"),
+		"internal/cve/score_test.go":          goFile("cve", "github.com/pandatix/go-cvss/31", "net/http"),
+		"web/cvss.go":                         goFile("web", "github.com/pandatix/go-cvss/31"),
+		// Non-adapter internal/cve code never imports net/http (or a
+		// sub-package) or encoding/xml (ADR 0020 decision 1, ADR 0018
+		// decision 2); its adapters, other domains and a look-alike
+		// directory may.
+		"internal/cve/scan.go":                    goFile("cve", "net/http", "encoding/xml", "encoding/json", "net/url"),
+		"internal/cve/sub/y.go":                   goFile("sub", "net/http/httptest"),
+		"internal/cve/adapters/zerowire/feed.go":  goFile("zerowire", "net/http", "encoding/xml"),
+		"internal/cve/adapters/httpapi/routes.go": goFile("httpapi", "net/http"),
+		"internal/cvex/z.go":                      goFile("cvex", "net/http", "encoding/xml"),
+		"internal/billing/xml.go":                 goFile("billing", "encoding/xml"),
+		"internal/billing/http.go":                goFile("billing", "net/http", "net/smtp"),
 		// Nothing under internal/docstools imports the investigator (ADR
 		// 0021 decision 1), its adapters included; the investigator may
 		// import docstools, cmd wires both, and look-alike directories and
@@ -348,6 +408,11 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		{"adapters segment at end", "internal/billing/domain.go", module + "/internal/billing/adapters", reasonAdapter},
 		{"vendor sdk", "internal/billing/domain.go", "github.com/vendor/sdk", reasonThirdParty},
 		{"x/text outside norm", "internal/billing/title.go", "golang.org/x/text/cases", reasonThirdParty},
+		{"go-cvss module root in a look-alike adapter", "internal/cve/adapters/cvssx/x.go", "github.com/pandatix/go-cvss", reasonCVSS},
+		{"go-cvss in another cve adapter", "internal/cve/adapters/osv/client.go", "github.com/pandatix/go-cvss/31", reasonCVSS},
+		{"net/http in cve", "internal/cve/scan.go", "net/http", reasonCVENet},
+		{"encoding/xml in cve", "internal/cve/scan.go", "encoding/xml", reasonCVENet},
+		{"net/http sub-package in a cve sub-package", "internal/cve/sub/y.go", "net/http/httptest", reasonCVENet},
 		{"MCP SDK in a domain package", "internal/docs/tools.go", "github.com/modelcontextprotocol/go-sdk", reasonMCPSDK},
 		{"investigator in a docstools adapter", "internal/docstools/adapters/mcpsdk/server.go", module + "/internal/investigator", reasonInvestigator},
 		{"investigator adapter in a docstools adapter", "internal/docstools/adapters/mcpsdk/server.go", module + "/internal/investigator/adapters/mcpsdk", reasonInvestigator},
@@ -357,8 +422,12 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		{"crypto/tls in notify", "internal/notify/send.go", "crypto/tls", reasonNotifyNet},
 		{"crypto/tls in a notify sub-package", "internal/notify/sub/y.go", "crypto/tls", reasonNotifyNet},
 		{"net/http sub-package in notify", "internal/notify/x.go", "net/http/httputil", reasonNotifyNet},
+		{"look-alike of go-cvss in a domain", "internal/stacks/cvsslike.go", "github.com/pandatix/go-cvss-extra", reasonThirdParty},
+		{"go-cvss in another domain", "internal/stacks/score.go", "github.com/pandatix/go-cvss/31", reasonCVSS},
+		{"go-cvss in a cmd file", "cmd/app/cvss.go", "github.com/pandatix/go-cvss/31", reasonCVSS},
 		{"MCP SDK in a cmd file", "cmd/app/mcp.go", "github.com/modelcontextprotocol/go-sdk/mcp", reasonMCPSDK},
 		{"web adapter not exempt", "web/adapters/x/x.go", "github.com/vendor/sdk", reasonWebNotStdlib},
+		{"go-cvss in web", "web/cvss.go", "github.com/pandatix/go-cvss/31", reasonWebNotStdlib},
 		{"web module package", "web/embed.go", module + "/internal/platform/clock", reasonWebNotStdlib},
 		{"web vendor sdk", "web/embed.go", "github.com/vendor/sdk", reasonWebNotStdlib},
 	}

@@ -2,6 +2,7 @@ import { useId } from "react";
 import { errorText } from "../api/client";
 import type { ServerConfigResponse } from "../api/types";
 import { useServerConfig } from "./api";
+import { formatDateTime } from "./format";
 
 /** peopleWord is the Allowed people row's word: "email" for one, else "emails". */
 function peopleWord(count: number): string {
@@ -13,7 +14,26 @@ function listText(list: string[]): string {
   return list.length === 0 ? "None" : list.join(", ");
 }
 
-/** Rows are the rows of the panel, in the order of the design (ADR 0019 decision 1). */
+/**
+ * zeroWireText is the Zero Wire row (ADR 0020 decision 21, ADR 0018 decision
+ * 3): on with the last successful fetch in DISPLAY_TZ, on and not fetched
+ * yet, or off.
+ */
+function zeroWireText(config: ServerConfigResponse): string {
+  const zw = config.zero_wire;
+  if (!zw.enabled) {
+    return "Off";
+  }
+  if (zw.last_fetched_at === null) {
+    return "On · not fetched yet";
+  }
+  return `On · last fetched ${formatDateTime(zw.last_fetched_at, config.display_tz)}`;
+}
+
+/**
+ * Rows are the rows of the panel, in the order of the design (ADR 0019
+ * decision 1), then the Zero Wire row last (ADR 0020 decision 21).
+ */
 function Rows({ config }: { config: ServerConfigResponse }) {
   return (
     <dl className="kv">
@@ -25,6 +45,8 @@ function Rows({ config }: { config: ServerConfigResponse }) {
       <dd>{listText(config.allowed_domains)}</dd>
       <dt>Admins</dt>
       <dd>{listText(config.admins)}</dd>
+      <dt>Zero Wire</dt>
+      <dd>{zeroWireText(config)}</dd>
     </dl>
   );
 }

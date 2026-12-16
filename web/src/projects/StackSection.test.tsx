@@ -1,6 +1,7 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it } from "vitest";
 import type { Stack, StackFile, StackPackage } from "../api/types";
 import { meQueryKey, queryClient } from "../app/queryClient";
@@ -93,12 +94,15 @@ function errorBody(status: number, code: string, message: string) {
   return json(status, { error: { code, message } });
 }
 
-/** renderSection renders the section of project 2. */
+/** renderSection renders the section of project 2, in a memory router for its links. */
 function renderSection() {
   queryClient.setQueryData(meQueryKey, testMe);
+  const router = createMemoryRouter([{ path: "/projects", element: <StackSection projectId={2} /> }], {
+    initialEntries: ["/projects?project=2"],
+  });
   render(
     <QueryClientProvider client={queryClient}>
-      <StackSection projectId={2} />
+      <RouterProvider router={router} />
     </QueryClientProvider>,
   );
 }
@@ -127,7 +131,7 @@ describe("StackSection", () => {
     const heading = within(card).getByRole("heading", { level: 2 });
     expect(heading).toHaveTextContent("Declared stack · 412 packages");
     expect(within(heading).getByText("412")).toHaveClass("mono");
-    expect(within(card).queryByText(/See findings/)).toBeNull();
+    expect(within(card).getByRole("link", { name: "See findings" })).toBeInTheDocument();
 
     expect(within(card).getByRole("heading", { name: "From files" })).toBeInTheDocument();
     const input = uploadInput();
@@ -162,6 +166,24 @@ describe("StackSection", () => {
       within(rows[0]).getByRole("button", { name: "Remove magento/product-community-edition 2.4.6" }),
     ).toBeInTheDocument();
     expect(rows[3]).toBe(addRow());
+  });
+
+  it("links See findings to the project's CVE page in the header", async () => {
+    serve(designStack);
+    renderSection();
+
+    const card = await section();
+    const link = within(card).getByRole("link", { name: "See findings" });
+    expect(link).toHaveAttribute("href", "/cve/projects/2");
+    expect(link.closest(".card-h")).not.toBeNull();
+  });
+
+  it("links See findings while the stack loads", () => {
+    serve(designStack, { "GET /api/projects/2/stack": () => never() });
+    renderSection();
+
+    const card = screen.getByRole("region", { name: "Declared stack" });
+    expect(within(card).getByRole("link", { name: "See findings" })).toHaveAttribute("href", "/cve/projects/2");
   });
 
   it("shows Not scanned as a tag for an Other entry", async () => {

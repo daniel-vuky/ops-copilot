@@ -17,11 +17,17 @@ var _ jobs.Store = (*JobStore)(nil)
 const jobColumns = `id, kind, payload, state, attempts, run_after_at, period_at, unique_key,
 	last_error, created_at, updated_at, started_at, finished_at`
 
+// activeKeyQuery tells whether a queued or running job of a kind holds a
+// unique key. Its terms imply the WHERE of the partial index
+// jobs_active_key, which it searches on (kind, unique_key).
+const activeKeyQuery = `SELECT EXISTS (SELECT 1 FROM jobs
+	WHERE kind = ? AND unique_key = ? AND state IN ('queued', 'running'))`
+
 // JobStore implements jobs.Store on the jobs table (migration 0001). Writes
 // and the claim reads use the write transaction of the caller's Write;
-// DueKinds, RunningIDs and QueuedByKind use the reader pool; Get and
-// NextExhausted read in the caller's Write if ctx carries one, else from
-// the reader pool.
+// DueKinds, RunningIDs, QueuedByKind and ActiveKey use the reader pool;
+// Get and NextExhausted read in the caller's Write if ctx carries one,
+// else from the reader pool.
 type JobStore struct {
 	db *DB
 }
@@ -287,6 +293,15 @@ func (s *JobStore) QueuedByKind(ctx context.Context) (map[string]int, error) {
 		counts[kc.kind] = kc.n
 	}
 	return counts, nil
+}
+
+// ActiveKey implements jobs.Store.
+func (s *JobStore) ActiveKey(ctx context.Context, kind, key string) (bool, error) {
+	var active bool
+	if err := s.db.Reader().QueryRowContext(ctx, activeKeyQuery, kind, key).Scan(&active); err != nil {
+		return false, fmt.Errorf("jobs store: active key: %w", err)
+	}
+	return active, nil
 }
 
 // collect scans every row with scan and closes rows.

@@ -11,12 +11,22 @@ import (
 const msgInternal = "internal error"
 
 // serverBody is the answer of GET /api/settings/server: one member per row
-// of serverconfig.View and no other member (ADR 0019 decision 2). A ticket
-// that adds a row adds its member here and to the adapter test's row list.
+// of serverconfig.View, in the panel's order, then display_tz, and no other
+// member (ADR 0019 decision 2, ADR 0020 decision 21). A ticket that adds a
+// row adds its member here and to the adapter test's row list.
 type serverBody struct {
-	AllowedPeople  int      `json:"allowed_people"`
-	AllowedDomains []string `json:"allowed_domains"`
-	Admins         []string `json:"admins"`
+	AllowedPeople  int         `json:"allowed_people"`
+	AllowedDomains []string    `json:"allowed_domains"`
+	Admins         []string    `json:"admins"`
+	ZeroWire       zeroWireRow `json:"zero_wire"`
+	DisplayTZ      string      `json:"display_tz"`
+}
+
+// zeroWireRow is the Zero Wire row (ADR 0020 decision 21): whether it is
+// on and its last successful fetch, RFC 3339 in UTC or null.
+type zeroWireRow struct {
+	Enabled       bool    `json:"enabled"`
+	LastFetchedAt *string `json:"last_fetched_at"`
 }
 
 // writeJSON writes v as JSON with status and Cache-Control: no-store. The

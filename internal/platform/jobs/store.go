@@ -119,4 +119,8 @@ type Store interface {
 	// QueuedByKind returns the number of queued jobs of each kind that has
 	// any. It reads from the readers, outside any Write.
 	QueuedByKind(ctx context.Context) (map[string]int, error)
+	// ActiveKey reports whether a queued or running job of kind holds the
+	// unique key key (ADR 0020 decision 1). It reads from the readers,
+	// even when ctx carries a Write, so it sees committed jobs only.
+	ActiveKey(ctx context.Context, kind, key string) (bool, error)
 }

@@ -13,8 +13,13 @@ func TestFromConfigCopiesTheRows(t *testing.T) {
 		AllowedEmails:  []string{"a@example.com", "b@example.com", "c@example.org"},
 		AllowedDomains: []string{"example.com", "example.org"},
 		AdminEmails:    []string{"a@example.com"},
+		// ZeroWireEnabled is copied as it is (ADR 0020 decision 21).
+		ZeroWireEnabled: true,
 	}
 	v := serverconfig.FromConfig(cfg)
+	if !v.ZeroWireEnabled {
+		t.Errorf("ZeroWireEnabled = false, want true")
+	}
 	if v.AllowedPeople != 3 {
 		t.Errorf("AllowedPeople = %d, want 3", v.AllowedPeople)
 	}
@@ -35,6 +40,9 @@ func TestFromConfigCopiesTheRows(t *testing.T) {
 
 func TestFromConfigEmptyListsAreNotNil(t *testing.T) {
 	v := serverconfig.FromConfig(config.Config{})
+	if v.ZeroWireEnabled {
+		t.Errorf("ZeroWireEnabled = true, want false")
+	}
 	if v.AllowedPeople != 0 {
 		t.Errorf("AllowedPeople = %d, want 0", v.AllowedPeople)
 	}

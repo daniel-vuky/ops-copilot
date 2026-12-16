@@ -765,3 +765,76 @@ func TestHandEntryLogsHoldNoInput(t *testing.T) {
 	}
 	e.wantNoSecrets(t, "secret", "1.2.3", "4.5.6", "7.8.9", "Maven")
 }
+
+// TestScanPackagesPassesRowsThrough checks ADR 0020 decision 1: the
+// Service yields the repository's rows as they come.
+func TestScanPackagesPassesRowsThrough(t *testing.T) {
+	t.Parallel()
+	e := newEnv(nil, nil)
+	ctx := context.WithValue(t.Context(), inWriteKey{}, true)
+	if err := e.repo.ReplaceFile(ctx, 3, stacks.PackageLock, []stacks.Package{
+		{Ecosystem: stacks.Npm, Name: "ms", Version: "2.1.3"},
+	}, testNow); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.repo.AddHandEntry(ctx, 2, stacks.Package{Ecosystem: stacks.Npm, Name: "ms", Version: "2.1.3"}, testNow); err != nil {
+		t.Fatal(err)
+	}
+
+	var got []stacks.ScanPackage
+	if err := e.svc.ScanPackages(t.Context(), func(p stacks.ScanPackage) error {
+		got = append(got, p)
+		return nil
+	}); err != nil {
+		t.Fatalf("ScanPackages: %v", err)
+	}
+	want := []stacks.ScanPackage{
+		{ProjectID: 2, Ecosystem: stacks.Npm, Name: "ms", Version: "2.1.3", Source: stacks.SourceByHand},
+		{ProjectID: 3, Ecosystem: stacks.Npm, Name: "ms", Version: "2.1.3", Source: "package-lock.json"},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("ScanPackages = %+v, want %+v", got, want)
+	}
+	if e.tx.count() != 0 {
+		t.Errorf("ScanPackages ran %d Writes, want 0", e.tx.count())
+	}
+}
+
+// TestScanPackagesReturnsFnError checks fn's first error stops the scan
+// and comes back as fn returned it.
+func TestScanPackagesReturnsFnError(t *testing.T) {
+	t.Parallel()
+	e := newEnv(nil, nil)
+	ctx := context.WithValue(t.Context(), inWriteKey{}, true)
+	for _, name := range []string{"a", "b", "c"} {
+		if err := e.repo.AddHandEntry(ctx, 2, stacks.Package{Ecosystem: stacks.Npm, Name: name, Version: "1.0.0"}, testNow); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stop := errors.New("stop here")
+	calls := 0
+	err := e.svc.ScanPackages(t.Context(), func(stacks.ScanPackage) error {
+		calls++
+		return stop
+	})
+	if err != stop { //nolint:errorlint // fn's error comes back as it was returned.
+		t.Errorf("ScanPackages = %v, want fn's error itself", err)
+	}
+	if calls != 1 {
+		t.Errorf("fn called %d times, want 1", calls)
+	}
+}
+
+// TestScanPackagesWrapsRepositoryError checks a repository failure is
+// wrapped, so errors.Is still matches it.
+func TestScanPackagesWrapsRepositoryError(t *testing.T) {
+	t.Parallel()
+	e := newEnv(nil, nil)
+	broken := errors.New("disk on fire")
+	e.repo.failScan = broken
+	err := e.svc.ScanPackages(t.Context(), func(stacks.ScanPackage) error { return nil })
+	if !errors.Is(err, broken) || err == broken { //nolint:errorlint // checks it is wrapped.
+		t.Errorf("ScanPackages = %v, want the repository error wrapped", err)
+	}
+}
