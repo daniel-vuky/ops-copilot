@@ -18,18 +18,44 @@ type RunInfo struct {
 	ProjectID int64
 }
 
+// Definition is what Claude reads of a tool that does not describe itself
+// (ADR 0023 decision 5). It has passed the secret filter and a size bound
+// already (ADR 0021 decision 1).
+type Definition struct {
+	// Title and Description tell Claude what the tool is for.
+	Title, Description string
+	// InputSchema is the JSON Schema of the arguments, an object with
+	// "type":"object".
+	InputSchema json.RawMessage
+}
+
+// Source gives the definitions of one or more tools, which name it in
+// Tool.Source, for one run (ADR 0023 decision 5). It must be safe for
+// concurrent use and comparable, such as a pointer.
+type Source interface {
+	// Definitions returns the definition of each tool that is offered to
+	// run, by Tool.Name. A tool it leaves out is not offered. It bounds its
+	// own wait and returns when ctx ends. The map and its schemas are read
+	// after it returns, so nobody changes them from then on. The text of its
+	// error is never shown or logged.
+	Definitions(ctx context.Context, run RunInfo) (map[string]Definition, error)
+}
+
 // Tool is one tool of the investigator (ADR 0021 decision 1). It only reads
 // (ADR 0003 §6).
 type Tool struct {
 	// Name is what Claude calls the tool by. Title and Description tell it
-	// what the tool is for. A title, description or schema that does not
-	// come from this binary must have passed the secret filter and a size
-	// bound already.
+	// what the tool is for.
 	Name, Title, Description string
 	// InputSchema is the JSON Schema of the arguments, an object with
 	// "type":"object". It only tells Claude what to send: the tool checks
 	// its arguments itself, with DecodeArgs.
 	InputSchema json.RawMessage
+	// Source, when set, gives the title, the description and the schema for
+	// each run instead, or does not offer the tool (ADR 0023 decision 5).
+	// The three must be empty then. It decides what is listed only: Call
+	// runs for a tool that was not offered too, and checks for itself.
+	Source Source
 	// Identifiers are the dotted key paths of the tool's identifier fields
 	// (secretfilter.Options). They apply to a JSON result only.
 	Identifiers []string

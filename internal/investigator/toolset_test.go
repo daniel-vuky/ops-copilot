@@ -109,6 +109,60 @@ func untilDone(ctx context.Context, _ investigator.RunInfo, _ json.RawMessage) (
 	return investigator.TextResult("result sentinel"), nil
 }
 
+// source is a Source of the tests. It keeps the runs it was asked for.
+type source struct {
+	give  func(context.Context, investigator.RunInfo) (map[string]investigator.Definition, error)
+	asked []investigator.RunInfo
+}
+
+func (s *source) Definitions(ctx context.Context, run investigator.RunInfo) (map[string]investigator.Definition, error) {
+	s.asked = append(s.asked, run)
+	return s.give(ctx, run)
+}
+
+// giving returns a source that gives every run the same definitions.
+func giving(defs map[string]investigator.Definition) *source {
+	return &source{give: func(context.Context, investigator.RunInfo) (map[string]investigator.Definition, error) {
+		return defs, nil
+	}}
+}
+
+// uncomparable is a source that cannot be a map key.
+type uncomparable []int
+
+func (uncomparable) Definitions(context.Context, investigator.RunInfo) (map[string]investigator.Definition, error) {
+	return nil, nil
+}
+
+// holder is a source of a comparable type whose value may not be comparable.
+type holder struct{ held any }
+
+func (holder) Definitions(context.Context, investigator.RunInfo) (map[string]investigator.Definition, error) {
+	return nil, nil
+}
+
+// declared returns a tool that declares itself, for a listing.
+func declared(name string) investigator.Tool {
+	return investigator.Tool{
+		Name: name, Title: "Title of " + name, Description: "Reads " + name, InputSchema: objectSchema,
+		Call: answering(investigator.TextResult("ran")),
+	}
+}
+
+// sourced returns a tool whose definition comes from src.
+func sourced(name string, src investigator.Source) investigator.Tool {
+	return investigator.Tool{Name: name, Source: src, Call: answering(investigator.TextResult("ran"))}
+}
+
+// names returns the names of a listing, in order.
+func names(infos []investigator.ToolInfo) []string {
+	out := make([]string, len(infos))
+	for i, info := range infos {
+		out[i] = info.Name
+	}
+	return out
+}
+
 // equalAnswer reports a got that is not want, shortened.
 func equalAnswer(t *testing.T, got, want investigator.Answer) {
 	t.Helper()
@@ -152,6 +206,22 @@ func TestNewToolset(t *testing.T) {
 		{"schema with the type in other case", investigator.Options{Logger: logger}, schema(`{"Type":"object"}`)},
 		{"schema that is no JSON", investigator.Options{Logger: logger}, schema(`{"type":"object"`)},
 		{"schema that is no object", investigator.Options{Logger: logger}, schema(`["type","object"]`)},
+		{"source and a schema", investigator.Options{Logger: logger}, good(func(tool *investigator.Tool) { tool.Source = giving(nil) })},
+		{"source and a title", investigator.Options{Logger: logger}, good(func(tool *investigator.Tool) {
+			tool.Source, tool.InputSchema, tool.Title = giving(nil), nil, "First"
+		})},
+		{"source and a description", investigator.Options{Logger: logger}, good(func(tool *investigator.Tool) {
+			tool.Source, tool.InputSchema, tool.Description = giving(nil), nil, "Reads"
+		})},
+		{"source that is not comparable", investigator.Options{Logger: logger}, good(func(tool *investigator.Tool) {
+			tool.Source, tool.InputSchema = uncomparable{}, nil
+		})},
+		{"source that holds a value that is not comparable", investigator.Options{Logger: logger}, good(func(tool *investigator.Tool) {
+			tool.Source, tool.InputSchema = holder{held: []int{1}}, nil
+		})},
+		{"source that is a nil pointer", investigator.Options{Logger: logger}, good(func(tool *investigator.Tool) {
+			tool.Source, tool.InputSchema = (*source)(nil), nil
+		})},
 	}
 	for _, tt := range refused {
 		t.Run(tt.name, func(t *testing.T) {
@@ -179,15 +249,195 @@ func TestNewToolset(t *testing.T) {
 			{Name: "a", Title: "A", Description: "reads a", InputSchema: json.RawMessage(`{"type":"object"}`)},
 		}
 		schemaB[0] = 'x' // the set keeps its own copy
-		got := ts.Tools()
+		if n := ts.Len(); n != 2 {
+			t.Errorf("Len = %d, want 2", n)
+		}
+		run := investigator.NewRuns().Open(t.Context(), investigator.RunInfo{}, nil)
+		got := ts.Tools(t.Context(), run)
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("Tools = %+v, want %+v", got, want)
 		}
 		got[0].Name, got[0].InputSchema[0] = "changed", 'x'
-		if again := ts.Tools(); !reflect.DeepEqual(again, want) {
+		if again := ts.Tools(t.Context(), run); !reflect.DeepEqual(again, want) {
 			t.Errorf("Tools after a change to its result = %+v, want %+v", again, want)
 		}
 	})
+}
+
+// TestToolsFromSource checks a listing with a source (ADR 0023 decision 5):
+// it is asked once for all its tools, with the run, and its tools stand in
+// the order of the set with what it gave. A tool it leaves out is not
+// listed, and a definition no tool asks for adds none.
+func TestToolsFromSource(t *testing.T) {
+	t.Parallel()
+
+	schema := json.RawMessage(`{"type":"object","properties":{"q":{}}}`)
+	src := giving(map[string]investigator.Definition{
+		"one":   {Title: "One", Description: "reads one", InputSchema: schema},
+		"three": {InputSchema: objectSchema},
+		"plain": {Title: "Not plain's", InputSchema: objectSchema},
+		"other": {InputSchema: objectSchema},
+	})
+	e := newEnv(t, investigator.Options{},
+		sourced("three", src), declared("plain"), sourced("two", src), sourced("one", src))
+
+	want := []investigator.ToolInfo{
+		{Name: "three", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "plain", Title: "Title of plain", Description: "Reads plain", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "one", Title: "One", Description: "reads one", InputSchema: json.RawMessage(`{"type":"object","properties":{"q":{}}}`)},
+	}
+	got := e.tools.Tools(e.ctx, e.run)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Tools = %+v, want %+v", got, want)
+	}
+	if want := []investigator.RunInfo{{ID: testRunID, ProjectID: 7}}; !slices.Equal(src.asked, want) {
+		t.Errorf("the source was asked for %+v, want %+v", src.asked, want)
+	}
+	if n := e.tools.Len(); n != 4 {
+		t.Errorf("Len = %d, want 4, the tools not listed included", n)
+	}
+	if log := e.log.String(); log != "" {
+		t.Errorf("log = %s, want nothing", log)
+	}
+
+	got[2].InputSchema[0] = 'x' // the source keeps its own copy
+	if again := e.tools.Tools(e.ctx, e.run); !reflect.DeepEqual(again, want) {
+		t.Errorf("Tools after a change to its result = %+v, want %+v", again, want)
+	}
+
+	// Not being listed is no protection: the tool's own Call decides.
+	equalAnswer(t, e.tools.Call(e.ctx, e.run, "two", nil), investigator.Answer{Outcome: "ok", Text: "ran"})
+}
+
+// TestToolsPerRun checks that each run gets the list its source gives it.
+func TestToolsPerRun(t *testing.T) {
+	t.Parallel()
+
+	src := &source{give: func(_ context.Context, run investigator.RunInfo) (map[string]investigator.Definition, error) {
+		if run.ProjectID != 7 {
+			return nil, nil
+		}
+		return map[string]investigator.Definition{"code": {InputSchema: objectSchema}}, nil
+	}}
+	e := newEnv(t, investigator.Options{}, declared("plain"), sourced("code", src))
+	other := e.runs.Open(t.Context(), investigator.RunInfo{ID: 42, ProjectID: 8}, nil)
+
+	if got, want := names(e.tools.Tools(e.ctx, e.run)), []string{"plain", "code"}; !slices.Equal(got, want) {
+		t.Errorf("tools of project 7 = %q, want %q", got, want)
+	}
+	if got, want := names(e.tools.Tools(e.ctx, other)), []string{"plain"}; !slices.Equal(got, want) {
+		t.Errorf("tools of project 8 = %q, want %q", got, want)
+	}
+}
+
+// TestToolsFailingSource checks that a source that fails costs its own tools
+// only, and one log line that names the error's type and holds nothing it
+// said (ADR 0023 decision 5).
+func TestToolsFailingSource(t *testing.T) {
+	t.Parallel()
+
+	type definitions = map[string]investigator.Definition
+	withSchema := func(schema string) func() (definitions, error) {
+		return func() (definitions, error) {
+			return definitions{
+				"broken_a": {InputSchema: objectSchema},
+				"broken_b": {Description: "sentinel", InputSchema: json.RawMessage(schema)},
+			}, nil
+		}
+	}
+	for _, tt := range []struct {
+		name  string
+		give  func() (definitions, error)
+		cause string
+	}{
+		{"error", func() (definitions, error) {
+			return definitions{"broken_a": {InputSchema: objectSchema}}, fmt.Errorf("sentinel: %w", causeError{})
+		}, "investigator_test.causeError"},
+		{"panic", func() (definitions, error) { panic("panic sentinel") }, "string"},
+		{"panic with an error", func() (definitions, error) { panic(fmt.Errorf("sentinel: %w", causeError{})) }, "investigator_test.causeError"},
+		{"no schema", withSchema(``), "*json.SyntaxError"},
+		{"schema that is no JSON", withSchema(`{"type":"object","sentinel`), "*json.SyntaxError"},
+		{"schema that is no object", withSchema(`["sentinel"]`), "*json.UnmarshalTypeError"},
+		{"null schema", withSchema(`null`), "investigator.schemaTypeError"},
+		{"schema of another type", withSchema(`{"type":"sentinel"}`), "investigator.schemaTypeError"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			broken := &source{give: func(context.Context, investigator.RunInfo) (map[string]investigator.Definition, error) {
+				return tt.give()
+			}}
+			good := giving(definitions{"good": {InputSchema: objectSchema}})
+			e := newEnv(t, investigator.Options{},
+				sourced("broken_a", broken), declared("plain"), sourced("broken_b", broken), sourced("good", good))
+
+			if got, want := names(e.tools.Tools(e.ctx, e.run)), []string{"plain", "good"}; !slices.Equal(got, want) {
+				t.Errorf("tools = %q, want %q", got, want)
+			}
+			if len(broken.asked) != 1 {
+				t.Errorf("the source was asked %d times, want once", len(broken.asked))
+			}
+			log := e.log.String()
+			if strings.Contains(log, "sentinel") {
+				t.Errorf("the log holds what the source said: %s", log)
+			}
+			var line map[string]any
+			if err := json.Unmarshal(e.log.Bytes(), &line); err != nil {
+				t.Fatalf("not exactly one log line: %v: %s", err, log)
+			}
+			delete(line, "time")
+			want := map[string]any{
+				"level": "ERROR", "msg": "investigator: tools not offered", "run": float64(testRunID),
+				"source": "*investigator_test.source", "cause": tt.cause,
+			}
+			if !maps.Equal(line, want) {
+				t.Errorf("log line = %v, want %v", line, want)
+			}
+		})
+	}
+}
+
+// TestToolsContextEnds checks that a source's context ends with the caller's
+// and with the run, and that the other tools are still listed.
+func TestToolsContextEnds(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name           string
+		before, during func(*env)
+	}{
+		{name: "cancelled before", before: func(e *env) { e.cancel() }},
+		{name: "cancelled during", during: func(e *env) { e.cancel() }},
+		{name: "ended before", before: func(e *env) { e.run.Close() }},
+		{name: "ended during", during: func(e *env) { e.run.Close() }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var e *env
+				src := &source{give: func(ctx context.Context, _ investigator.RunInfo) (map[string]investigator.Definition, error) {
+					if tt.before != nil && ctx.Err() == nil {
+						t.Error("the source got an open context")
+					}
+					if tt.during != nil {
+						tt.during(e)
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}}
+				e = newEnv(t, investigator.Options{}, declared("plain"), sourced("code", src))
+				if tt.before != nil {
+					tt.before(e)
+				}
+				if got, want := names(e.tools.Tools(e.ctx, e.run)), []string{"plain"}; !slices.Equal(got, want) {
+					t.Errorf("tools = %q, want %q", got, want)
+				}
+				// Nobody waits for the list any more, so it is no fault.
+				if log := e.log.String(); strings.Count(log, "\n") != 1 || !strings.Contains(log, `"level":"INFO"`) {
+					t.Errorf("log = %s, want one line at INFO", log)
+				}
+			})
+		})
+	}
 }
 
 // outcomeRow is one call and what it must give. Its arguments, results,

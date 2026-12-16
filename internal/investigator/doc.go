@@ -7,6 +7,11 @@
 // argument bound, the limits, the secret filter, the cut, the outcome, the
 // step and the log line are the same on both paths. A tool only reads.
 //
+// Toolset.Tools lists the tools for one run, for both as well. A tool may
+// name a Source, which gives its title, description and schema for that run
+// or does not offer it (ADR 0023 decision 5). The names are fixed at start,
+// and a tool that was not offered can still be called: its Call checks.
+//
 // Runs.Open opens a run. It ends at Run.Close, at Runs.CloseAll or when its
 // context ends, whichever is first (ADR 0021 decision 6). Only a run that
 // asked for a token with Run.IssueToken can be found by Runs.Lookup, and

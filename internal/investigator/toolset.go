@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"slices"
 	"time"
 
@@ -110,8 +111,8 @@ type Options struct {
 	Timeout time.Duration
 }
 
-// Toolset is the fixed set of tools and the one path that runs them (ADR
-// 0021 decision 1). It is safe for concurrent use.
+// Toolset is the fixed set of tools and the one path that lists and runs
+// them (ADR 0021 decision 1). It is safe for concurrent use.
 type Toolset struct {
 	log     *slog.Logger
 	timeout time.Duration
@@ -124,7 +125,9 @@ type Toolset struct {
 // NewToolset returns the set of tools, with limits of its own (ADR 0021
 // decisions 1 and 4). A nil logger, a negative option or tool timeout, an
 // empty or repeated name, a nil Call, and an input schema that is not a JSON
-// object with "type":"object" are errors.
+// object with "type":"object" are errors. So are a tool with a Source and a
+// title, description or schema of its own, and a Source that is a nil pointer
+// or not comparable (ADR 0023 decision 5).
 func NewToolset(o Options, tools ...Tool) (*Toolset, error) {
 	if o.Logger == nil {
 		return nil, errors.New("investigator: tool set without a logger")
@@ -169,29 +172,129 @@ func checkTool(tool Tool) error {
 	case tool.Timeout < 0:
 		return errors.New("negative timeout")
 	}
-	var schema map[string]any
-	if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
-		return fmt.Errorf("input schema: %w", err)
+	if tool.Source == nil {
+		return checkSchema(tool.InputSchema)
 	}
-	if schema["type"] != "object" {
-		return errors.New(`the input schema has no "type":"object"`)
+	if tool.Title != "" || tool.Description != "" || len(tool.InputSchema) != 0 {
+		return errors.New("a source beside a title, a description or an input schema")
+	}
+	src := reflect.ValueOf(tool.Source)
+	if src.Kind() == reflect.Pointer && src.IsNil() {
+		return fmt.Errorf("the source is a nil %T", tool.Source)
+	}
+	// The value, not its type: a struct with an interface field can hold a
+	// slice, and would panic as a map key in Tools.
+	if !src.Comparable() {
+		return fmt.Errorf("the source, a %T, is not comparable", tool.Source)
 	}
 	return nil
 }
 
-// Tools lists the tools in the order they were given, for both adapters (ADR
-// 0021 decision 1). The caller may change what it gets.
-func (t *Toolset) Tools() []ToolInfo {
-	infos := make([]ToolInfo, len(t.tools))
-	for i, tool := range t.tools {
-		infos[i] = ToolInfo{
-			Name:        tool.Name,
-			Title:       tool.Title,
-			Description: tool.Description,
-			InputSchema: slices.Clone(tool.InputSchema),
+// schemaTypeError is the fault of a schema that is not an object's. It has a
+// type of its own because a type is all the log says of a source's fault.
+type schemaTypeError struct{}
+
+func (schemaTypeError) Error() string { return `the input schema has no "type":"object"` }
+
+// checkSchema returns why schema cannot be a tool's, or nil.
+func checkSchema(schema json.RawMessage) error {
+	var members map[string]any
+	if err := json.Unmarshal(schema, &members); err != nil {
+		return fmt.Errorf("input schema: %w", err)
+	}
+	if members["type"] != "object" {
+		return schemaTypeError{}
+	}
+	return nil
+}
+
+// Len returns the number of tools in the set, those a run may not be offered
+// included.
+func (t *Toolset) Len() int { return len(t.tools) }
+
+// Tools lists the tools offered to run in the order they were given, for both
+// adapters (ADR 0021 decision 1, ADR 0023 decision 5). The caller may change
+// what it gets.
+//
+// Each Source is asked once, and Tools waits for it. Its context ends with
+// ctx and with the run. One that fails, panics or gives a tool of its own a
+// schema that is not an object's loses all its tools in this listing, with
+// one log line; the other tools are listed all the same.
+func (t *Toolset) Tools(ctx context.Context, run *Run) []ToolInfo {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(run.ctx, cancel)
+	defer stop()
+	if run.ctx.Err() != nil {
+		cancel() // AfterFunc cancels in a goroutine of its own, so maybe later
+	}
+
+	given := map[Source]map[string]Definition{}
+	infos := make([]ToolInfo, 0, len(t.tools))
+	for _, tool := range t.tools {
+		def := Definition{Title: tool.Title, Description: tool.Description, InputSchema: tool.InputSchema}
+		if tool.Source != nil {
+			defs, asked := given[tool.Source]
+			if !asked {
+				defs = t.ask(ctx, run.info, tool.Source)
+				given[tool.Source] = defs
+			}
+			var offered bool
+			if def, offered = defs[tool.Name]; !offered {
+				continue
+			}
 		}
+		infos = append(infos, ToolInfo{
+			Name:        tool.Name,
+			Title:       def.Title,
+			Description: def.Description,
+			InputSchema: slices.Clone(def.InputSchema),
+		})
 	}
 	return infos
+}
+
+// ask returns what src gives for a run, or nil and one log line when it
+// fails (ADR 0023 decision 5). The line names the type of the cause and
+// nothing src said, as for a call (ADR 0021 decision 5). It is an error,
+// unless ctx has ended: then nobody waits for the list.
+func (t *Toolset) ask(ctx context.Context, info RunInfo, src Source) map[string]Definition {
+	defs, cause := t.definitions(ctx, info, src)
+	if cause == "" {
+		return defs
+	}
+	level := slog.LevelError
+	if ctx.Err() != nil {
+		level = slog.LevelInfo
+	}
+	t.log.LogAttrs(ctx, level, "investigator: tools not offered",
+		slog.Int64("run", info.ID), slog.String("source", fmt.Sprintf("%T", src)), slog.String("cause", cause))
+	return nil
+}
+
+// definitions asks src and checks the schemas it gives the tools that name
+// it. After an error or a panic, cause is its type and defs is nil.
+func (t *Toolset) definitions(ctx context.Context, info RunInfo, src Source) (defs map[string]Definition, cause string) {
+	defer func() {
+		if v := recover(); v != nil {
+			defs, cause = nil, causeType(v)
+		}
+	}()
+	defs, err := src.Definitions(ctx, info)
+	if err != nil {
+		return nil, causeType(err)
+	}
+	for _, tool := range t.tools {
+		if tool.Source != src {
+			continue
+		}
+		if def, ok := defs[tool.Name]; ok {
+			if err := checkSchema(def.InputSchema); err != nil {
+				return nil, causeType(err)
+			}
+		}
+	}
+	return defs, ""
 }
 
 // Call runs the tool called name in run, which comes from Runs.Open or

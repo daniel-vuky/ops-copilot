@@ -28,7 +28,7 @@ const (
 // callerKey is the context key of the caller.
 type callerKey struct{}
 
-// caller is what the HTTP layer hands to callTools through the SDK, in one
+// caller is what the HTTP layer hands to serveTools through the SDK, in one
 // context value.
 type caller struct {
 	// run is the open run of the request's token.

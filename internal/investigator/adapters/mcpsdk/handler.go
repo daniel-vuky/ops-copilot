@@ -2,7 +2,6 @@ package mcpsdk
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -51,10 +50,14 @@ type Options struct {
 // clientCapabilities. The SDK answers it, no tool runs, and it leaves no step
 // and no log line.
 //
-// A call ends when the client goes away. The SDK is set as for public /mcp
-// (ADR 0014 decision 2: stateless, JSON answers, no stream, no listChanged,
-// no logging) with two differences: its localhost protection stays on, and
-// nothing it lists may be cached.
+// Every tools/list is answered by Toolset.Tools for that run, in one page
+// whatever its cursor (ADR 0023 decision 5). No tool is registered with the
+// SDK, so without the middleware it would list nothing and run nothing.
+//
+// A call and a listing end when the client goes away. The SDK is set as for
+// public /mcp (ADR 0014 decision 2: stateless, JSON answers, no stream, no
+// listChanged, no logging) with two differences: its localhost protection
+// stays on, and nothing it lists may be cached.
 //
 // NewHandler panics when Toolset, Runs or Logger is nil, when Addr is not
 // 127.0.0.1 with a port, and when BodyBase or BodyMinRate is negative.
@@ -76,19 +79,10 @@ func newHandler(o Options, extra ...mcp.Middleware) http.Handler {
 		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
 		KeepAlive:    0,
 		SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) {
-			c.TTLMs, c.CacheScope = 0, "private"
+			*c = uncached()
 		},
 	})
-	for _, tool := range o.Toolset.Tools() {
-		srv.AddTool(&mcp.Tool{
-			Name:        tool.Name,
-			Title:       tool.Title,
-			Description: tool.Description,
-			InputSchema: tool.InputSchema,
-			Annotations: &mcp.ToolAnnotations{Title: tool.Title, ReadOnlyHint: true},
-		}, notReached)
-	}
-	srv.AddReceivingMiddleware(callTools(o.Toolset))
+	srv.AddReceivingMiddleware(serveTools(o.Toolset))
 	srv.AddReceivingMiddleware(extra...)
 	srv.AddReceivingMiddleware(mcphttp.RecoverPanics(o.Logger))
 
@@ -103,35 +97,37 @@ func newHandler(o Options, extra ...mcp.Middleware) http.Handler {
 	return protect(sdk, o)
 }
 
-// notReached is the SDK's handler of every tool. callTools answers before
-// it, so it runs no tool: one that ran here would skip the filter.
-func notReached(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	return nil, errors.New(msgInternal)
-}
+// uncached returns the cache fields of everything the endpoint lists: nothing
+// may be kept (ADR 0021 decision 8).
+func uncached() mcp.Cacheable { return mcp.Cacheable{TTLMs: 0, CacheScope: "private"} }
 
-// callTools returns the receiving middleware that answers every tools/call
-// with Toolset.Call, in the run protect found (ADR 0021 decision 1).
+// serveTools returns the receiving middleware that answers every tools/list
+// from Toolset.Tools and every tools/call from Toolset.Call, in the run
+// protect found (ADR 0021 decision 1, ADR 0023 decision 5).
 //
 // The SDK keeps the values of the HTTP request's context but not its end,
-// save on the 2026-07-28 protocol. The call's context therefore also ends
-// with the request's, so a client that goes away frees its slot on every
-// protocol.
-func callTools(tools *investigator.Toolset) mcp.Middleware {
+// save on the 2026-07-28 protocol. The context of both therefore also ends
+// with the request's, so a client that goes away frees its slot, and stops
+// the wait for a source, on every protocol.
+func serveTools(tools *investigator.Toolset) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			if method != "tools/call" {
+			if method != "tools/list" && method != "tools/call" {
 				return next(ctx, method, req)
 			}
 			// protect always sets the caller. Without one the assertion
 			// panics, and RecoverPanics answers "internal error".
 			caller := ctx.Value(callerKey{}).(*caller)
-			params := req.(*mcp.CallToolRequest).Params
 
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			stop := context.AfterFunc(caller.request, cancel)
 			defer stop()
 
+			if method == "tools/list" {
+				return listResult(tools.Tools(ctx, caller.run)), nil
+			}
+			params := req.(*mcp.CallToolRequest).Params
 			answer := tools.Call(ctx, caller.run, params.Name, params.Arguments)
 			return &mcp.CallToolResult{
 				Content: []mcp.Content{&mcp.TextContent{Text: answer.Text}},
@@ -139,4 +135,23 @@ func callTools(tools *investigator.Toolset) mcp.Middleware {
 			}, nil
 		}
 	}
+}
+
+// listResult returns the one page that lists infos, in their order. Every
+// tool is announced as reading only (ADR 0021 decision 1).
+func listResult(infos []investigator.ToolInfo) *mcp.ListToolsResult {
+	res := &mcp.ListToolsResult{
+		Cacheable: uncached(),
+		Tools:     make([]*mcp.Tool, 0, len(infos)), // never JSON null
+	}
+	for _, info := range infos {
+		res.Tools = append(res.Tools, &mcp.Tool{
+			Name:        info.Name,
+			Title:       info.Title,
+			Description: info.Description,
+			InputSchema: info.InputSchema,
+			Annotations: &mcp.ToolAnnotations{Title: info.Title, ReadOnlyHint: true},
+		})
+	}
+	return res
 }

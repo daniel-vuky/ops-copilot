@@ -309,6 +309,14 @@ func waitTool() (wait investigator.Tool, entered, ended chan struct{}) {
 	}), entered, ended
 }
 
+// sourceFunc is a source of definitions made of a function. Use a pointer to
+// it: a function is not comparable.
+type sourceFunc func(context.Context, investigator.RunInfo) (map[string]investigator.Definition, error)
+
+func (f *sourceFunc) Definitions(ctx context.Context, run investigator.RunInfo) (map[string]investigator.Definition, error) {
+	return (*f)(ctx, run)
+}
+
 // receive waits for a value of ch, and fails after 10 s, well before the
 // budget of a call.
 func receive[T any](t *testing.T, ch <-chan T, what string) T {
@@ -325,7 +333,8 @@ func receive[T any](t *testing.T, ch <-chan T, what string) T {
 
 // TestToolsList checks that the endpoint lists exactly the tools of the set,
 // as they declare themselves and marked as reading only, and that nothing of
-// it may be cached or announces changes (ADR 0021 decisions 1 and 8).
+// it may be cached or announces changes (ADR 0021 decisions 1 and 8). The
+// order is the set's.
 func TestToolsList(t *testing.T) {
 	t.Parallel()
 
@@ -348,7 +357,8 @@ func TestToolsList(t *testing.T) {
 			}
 			var list struct {
 				cacheable
-				Tools []struct {
+				ResultType string `json:"resultType"`
+				Tools      []struct {
 					Name        string `json:"name"`
 					Title       string `json:"title"`
 					Description string `json:"description"`
@@ -362,6 +372,9 @@ func TestToolsList(t *testing.T) {
 				t.Fatal(err)
 			}
 			private("tools/list", list.cacheable)
+			if protocol == statelessProtocol && list.ResultType != "complete" {
+				t.Errorf("resultType = %q, want complete", list.ResultType)
+			}
 			var names []string
 			for _, got := range list.Tools {
 				names = append(names, got.Name)
@@ -381,7 +394,7 @@ func TestToolsList(t *testing.T) {
 					t.Errorf("%s has no readOnlyHint", got.Name)
 				}
 			}
-			if want := []string{"get_doc", "search_docs"}; !slices.Equal(names, want) {
+			if want := []string{"search_docs", "get_doc"}; !slices.Equal(names, want) {
 				t.Errorf("tools = %q, want %q", names, want)
 			}
 
@@ -404,6 +417,105 @@ func TestToolsList(t *testing.T) {
 				private(hello.method, server.cacheable)
 			}
 		})
+	}
+}
+
+// listedNames returns the tool names of a tools/list result and its cursor.
+func listedNames(t *testing.T, raw json.RawMessage) (names []string, cursor string) {
+	t.Helper()
+
+	var list struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+		NextCursor string `json:"nextCursor"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil || list.Tools == nil {
+		t.Fatalf("result = %.300s, want a list of tools", raw)
+	}
+	for _, tool := range list.Tools {
+		names = append(names, tool.Name)
+	}
+	return names, list.NextCursor
+}
+
+// TestToolsListPerRun checks that a listing is made for the run of the
+// request's token (ADR 0023 decision 5), and that it is one page whatever
+// cursor the client names.
+func TestToolsListPerRun(t *testing.T) {
+	t.Parallel()
+
+	code := sourceFunc(func(_ context.Context, run investigator.RunInfo) (map[string]investigator.Definition, error) {
+		if run != testRun {
+			return nil, nil
+		}
+		return map[string]investigator.Definition{"code": {
+			Title: "Code", Description: "Reads code.", InputSchema: json.RawMessage(`{"type":"object","required":["repo"]}`),
+		}}, nil
+	})
+	sourced := investigator.Tool{Name: "code", Source: &code, Call: echoTool().Call}
+	for _, protocol := range protocols {
+		t.Run(protocol, func(t *testing.T) {
+			t.Parallel()
+
+			e := newEndpoint(t, []investigator.Tool{sourced, echoTool()}, nil)
+			for _, params := range []string{``, `"cursor":"bm90IG91cnM="`} {
+				raw := e.result(t, message{protocol: protocol, method: "tools/list", params: params})
+				names, cursor := listedNames(t, raw)
+				if want := []string{"code", "echo"}; !slices.Equal(names, want) || cursor != "" {
+					t.Errorf("params %q: tools %q, next cursor %q; want %q and none", params, names, cursor, want)
+				}
+				if want := `"inputSchema":{"type":"object","required":["repo"]}`; !strings.Contains(string(raw), want) {
+					t.Errorf("params %q: result %s, want the source's schema", params, raw)
+				}
+			}
+
+			run := e.runs.Open(t.Context(), investigator.RunInfo{ID: 42, ProjectID: 8}, nil)
+			var err error
+			if e.token, err = run.IssueToken(); err != nil {
+				t.Fatal(err)
+			}
+			names, _ := listedNames(t, e.result(t, message{protocol: protocol, method: "tools/list"}))
+			if want := []string{"echo"}; !slices.Equal(names, want) {
+				t.Errorf("tools of the other run = %q, want %q", names, want)
+			}
+		})
+	}
+
+	t.Run("no params", func(t *testing.T) {
+		t.Parallel()
+
+		e := newEndpoint(t, []investigator.Tool{echoTool()}, nil)
+		req := e.post(t.Context(), t, `{"jsonrpc":"2.0","id":7,"method":"tools/list"}`)
+		req.Header.Set("Mcp-Protocol-Version", legacyProtocol)
+		if a := e.do(t, req); a.status != http.StatusOK || !strings.Contains(a.body, `"name":"echo"`) {
+			t.Errorf("status %d, body %q; want the list", a.status, a.body)
+		}
+	})
+
+	t.Run("no tools", func(t *testing.T) {
+		t.Parallel()
+
+		e := newEndpoint(t, nil, nil)
+		if names, _ := listedNames(t, e.result(t, message{protocol: legacyProtocol, method: "tools/list"})); len(names) != 0 {
+			t.Errorf("tools = %q, want none", names)
+		}
+	})
+}
+
+// TestSDKHasNoTool checks that no tool is registered with the SDK (ADR 0023
+// decision 5). The SDK refuses a call in its own words when a tool it knows
+// asks for an argument in a header and the header is missing; here the call
+// must reach the tool.
+func TestSDKHasNoTool(t *testing.T) {
+	t.Parallel()
+
+	inHeader := echoTool()
+	inHeader.InputSchema = json.RawMessage(`{"type":"object","properties":{"text":{"type":"string","x-mcp-header":"Text"}}}`)
+	e := newEndpoint(t, []investigator.Tool{inHeader}, nil)
+	a := e.do(t, e.request(t.Context(), t, toolCall(statelessProtocol, "echo", `{"text":"a"}`)))
+	if a.status != http.StatusOK || !strings.Contains(a.body, `{\"echo\":\"a\"}`) {
+		t.Errorf("status %d, body %q; want the tool's answer", a.status, a.body)
 	}
 }
 
@@ -615,6 +727,55 @@ func TestClientGoneCancels(t *testing.T) {
 			receive(t, ended, "the end of the call's context")
 			if s := receive(t, steps, "the step"); s.Answer.Outcome != investigator.OutcomeCancelled {
 				t.Errorf("outcome = %q, want %q", s.Answer.Outcome, investigator.OutcomeCancelled)
+			}
+		})
+	}
+}
+
+// TestListingEnds checks that a source that waits stops when the client goes
+// away and when the run ends, on both protocols.
+func TestListingEnds(t *testing.T) {
+	t.Parallel()
+
+	for _, protocol := range protocols {
+		t.Run(protocol, func(t *testing.T) {
+			t.Parallel()
+
+			entered, ended := make(chan struct{}, 1), make(chan struct{}, 1)
+			waits := sourceFunc(func(ctx context.Context, _ investigator.RunInfo) (map[string]investigator.Definition, error) {
+				entered <- struct{}{}
+				<-ctx.Done()
+				ended <- struct{}{}
+				return nil, ctx.Err()
+			})
+			e := newEndpoint(t, []investigator.Tool{{Name: "code", Source: &waits, Call: echoTool().Call}, echoTool()}, nil)
+			list := message{protocol: protocol, method: "tools/list"}
+
+			ctx, leave := context.WithCancel(t.Context())
+			defer leave()
+			req := e.request(ctx, t, list)
+			gone := make(chan error, 1)
+			go func() {
+				res, err := e.client.Do(req)
+				if err == nil {
+					_ = res.Body.Close()
+				}
+				gone <- err
+			}()
+			receive(t, entered, "the listing")
+			leave()
+			if err := receive(t, gone, "the client's end"); !errors.Is(err, context.Canceled) {
+				t.Errorf("the client got %v, want context.Canceled", err)
+			}
+			receive(t, ended, "the end of the listing's context")
+
+			go func() {
+				<-entered
+				e.run.Close()
+			}()
+			names, _ := listedNames(t, e.result(t, list))
+			if want := []string{"echo"}; !slices.Equal(names, want) {
+				t.Errorf("tools = %q, want %q", names, want)
 			}
 		})
 	}

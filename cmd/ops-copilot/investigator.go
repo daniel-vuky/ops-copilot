@@ -104,7 +104,7 @@ func startInvestigator(ctx context.Context, logger *slog.Logger, tools ...invest
 	// instead of net/http's empty 200.
 	srv.HTTP().DisableGeneralOptionsHandler = true
 	logger.LogAttrs(ctx, slog.LevelInfo, "investigator endpoint listening",
-		slog.String("addr", ln.Addr().String()), slog.Int("tools", len(set.Tools())))
+		slog.String("addr", ln.Addr().String()), slog.Int("tools", set.Len()))
 	return &investigatorEndpoint{Toolset: set, Runs: runs, URL: invmcp.URL(ln), ln: ln, srv: srv}, nil
 }
 
