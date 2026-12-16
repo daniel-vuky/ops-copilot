@@ -79,8 +79,9 @@ type Handler = (body: unknown) => Response | Promise<Response>;
 
 /**
  * serve stubs fetch: routes keyed "METHOD /path" answer; GET /api/projects
- * defaults to Unassigned and one project, and GET of a project's stack to an
- * empty stack; unknown requests answer 404.
+ * defaults to Unassigned and one project, GET of a project's stack to an
+ * empty stack and GET /api/cve/projects to no counts; unknown requests
+ * answer 404.
  */
 function serve(routes: Record<string, Handler> = {}) {
   const sent: Sent[] = [];
@@ -97,6 +98,9 @@ function serve(routes: Record<string, Handler> = {}) {
     }
     if (method === "GET" && /^\/api\/projects\/[1-9][0-9]*\/stack$/.test(url)) {
       return json(200, emptyStack);
+    }
+    if (method === "GET" && url === "/api/cve/projects") {
+      return json(200, { projects: [] });
     }
     return json(404, { error: { code: "not_found", message: "not found" } });
   });
@@ -189,6 +193,54 @@ describe("Projects list", () => {
     expect(within(tags[0]).getByText(String(n))).toHaveClass("mono");
     expect(items[1].querySelector(".tag")).toBeNull();
     expect(items[1]).not.toHaveTextContent(/alert/i);
+  });
+
+  it("shows each project's new CVEs from /api/cve/projects, and nothing at 0", async () => {
+    const sent = serve({
+      "GET /api/projects": () =>
+        json(200, {
+          projects: [
+            unassignedRow,
+            row(),
+            row({ id: 3, name: "nova-payments" }),
+            row({ id: 4, name: "quiet-service" }),
+            row({ id: 5, name: "no-findings" }),
+          ],
+        }),
+      "GET /api/cve/projects": () =>
+        json(200, {
+          projects: [
+            { project_id: 2, open: 3, new: 2 },
+            { project_id: 3, open: 1, new: 1 },
+            { project_id: 4, open: 4, new: 0 },
+          ],
+        }),
+    });
+    renderProjects();
+
+    const items = await within(listCard()).findAllByRole("listitem");
+    await waitFor(() => expect(within(items[1]).getByText(/new CVE/).textContent).toBe("2 new CVEs"));
+    const tag = items[1].querySelector<HTMLElement>(".tag");
+    expect(tag?.textContent).toBe("2 new CVEs");
+    expect(within(tag as HTMLElement).getByText("2")).toHaveClass("mono");
+    expect(items[2].querySelector(".tag")?.textContent).toBe("1 new CVE");
+    expect(items[3].querySelector(".tag")).toBeNull();
+    expect(items[3]).not.toHaveTextContent(/CVE/);
+    expect(items[4].querySelector(".tag")).toBeNull();
+    expect(items[0]).not.toHaveTextContent(/CVE/);
+    expect(sent.filter((s) => s.url === "/api/cve/projects")).toHaveLength(1);
+    expect(within(listCard()).queryByText("New CVE counts could not be loaded.")).toBeNull();
+  });
+
+  it("shows the list without counts when /api/cve/projects fails", async () => {
+    serve({ "GET /api/cve/projects": () => errorBody(403, "forbidden", "no (test)") });
+    renderProjects();
+
+    const items = await within(listCard()).findAllByRole("listitem");
+    expect(items[1]).toHaveTextContent("atlas-storefront");
+    expect(items[1]).not.toHaveTextContent(/CVE/);
+    expect(await within(listCard()).findByText("New CVE counts could not be loaded.")).toBeInTheDocument();
+    expect(within(listCard()).queryByRole("alert")).toBeNull();
   });
 
   it("asks to choose a project when none is chosen", async () => {
@@ -689,7 +741,7 @@ describe("Projects editor", () => {
     const sent = serve();
     renderProjects("/projects?project=abc");
     expect(await screen.findByText("Project not found")).toBeInTheDocument();
-    expect(sent.map((s) => s.url)).toEqual(["/api/projects"]);
+    expect(sent.map((s) => s.url).sort()).toEqual(["/api/cve/projects", "/api/projects"]);
   });
 });
 
@@ -849,6 +901,14 @@ describe("Declared stack", () => {
       expect(button).toHaveAttribute("type", "button");
     }
     expect(sent.some((s) => s.url === "/api/projects/2/stack")).toBe(true);
+  });
+
+  it("links See findings to the project's CVE page", async () => {
+    serve({ "GET /api/projects/2": () => json(200, project()) });
+    renderProjects("/projects?project=2");
+
+    const card = await stackSection();
+    expect(within(card).getByRole("link", { name: "See findings" })).toHaveAttribute("href", "/cve/projects/2");
   });
 
   it("adds a hand entry on Enter in the add row and never saves the project", async () => {

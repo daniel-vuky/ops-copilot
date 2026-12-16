@@ -1,8 +1,12 @@
 package httpapi
 
 import (
+	"log/slog"
 	"net/http"
+	"time"
 
+	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/logging"
 	"github.com/daniel-vuky/ops-copilot/internal/serverconfig"
 )
 
@@ -18,26 +22,57 @@ type APIMux interface {
 
 // Register mounts GET /api/settings/server on h, behind its guard, for
 // members and admins alike. v is built once at start by
-// serverconfig.FromConfig. Call it before the server starts.
+// serverconfig.FromConfig; zw is the Zero Wire row's run-time part, or nil
+// when nothing reports it; displayTZ is DISPLAY_TZ. Call it before the
+// server starts.
 //
 // # GET /api/settings/server
 //
-// 200 with one JSON object whose members are exactly the rows:
+// 200 with one JSON object whose members are exactly the rows, then
+// display_tz:
 //
-//	{"allowed_people": 18, "allowed_domains": [], "admins": ["admin@example.com"]}
+//	{"allowed_people": 18, "allowed_domains": [], "admins": ["admin@example.com"],
+//	 "zero_wire": {"enabled": true, "last_fetched_at": "2026-12-10T23:00:07Z"},
+//	 "display_tz": "Asia/Ho_Chi_Minh"}
 //
 // allowed_people is the number of ALLOWED_EMAILS entries; the entries are
 // never returned. allowed_domains and admins are sorted, and [] when empty,
-// never null. HEAD answers as GET without a body; any other method answers
-// the guarded mux's JSON 405 with Allow: GET, HEAD. Every answer carries
+// never null. zero_wire.last_fetched_at is RFC 3339 in UTC, or null when
+// Zero Wire is off (zw is then not called), never fetched, or zw is nil
+// (ADR 0020 decision 21). When zw fails the answer is 500 internal, with
+// no partial answer, and zw's error is logged at error (ADR 0019 decision
+// 1). HEAD answers as GET without a body; any other method answers the
+// guarded mux's JSON 405 with Allow: GET, HEAD. Every answer carries
 // Cache-Control: no-store.
-func Register(h APIMux, v serverconfig.View) {
-	body := serverBody{
+func Register(h APIMux, v serverconfig.View, zw serverconfig.ZeroWireStatus, displayTZ string) {
+	fixed := serverBody{
 		AllowedPeople:  v.AllowedPeople,
 		AllowedDomains: nonNil(v.AllowedDomains),
 		Admins:         nonNil(v.Admins),
+		ZeroWire:       zeroWireRow{Enabled: v.ZeroWireEnabled},
+		DisplayTZ:      displayTZ,
 	}
-	h.HandleAPI(serverPattern, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	h.HandleAPI(serverPattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := fixed
+		if fixed.ZeroWire.Enabled && zw != nil {
+			ctx := r.Context()
+			at, ok, err := zw.LastFetched(ctx)
+			if err != nil {
+				// A client that went away is not a fault of the server.
+				level := slog.LevelError
+				if ctx.Err() != nil {
+					level = slog.LevelDebug
+				}
+				logging.FromContext(ctx).LogAttrs(ctx, level, "server configuration request failed",
+					slog.String("op", "zero wire last fetched"), slog.String("error", err.Error()))
+				httpserver.WriteJSONError(w, http.StatusInternalServerError, "internal", msgInternal)
+				return
+			}
+			if ok {
+				s := at.UTC().Format(time.RFC3339)
+				body.ZeroWire.LastFetchedAt = &s
+			}
+		}
 		writeJSON(w, http.StatusOK, body)
 	}))
 }

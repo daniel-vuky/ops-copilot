@@ -9,6 +9,7 @@ import {
   type MouseEvent,
   type RefObject,
 } from "react";
+import { Link } from "react-router";
 import { ApiError, errorText } from "../api/client";
 import type { HandEcosystem, Stack, StackFile } from "../api/types";
 import { formatDay } from "../knowledge/format";
@@ -62,6 +63,15 @@ const dropOneText = "Drop one file at a time.";
 /** Area is the part of the section a write belongs to; its error is shown there. */
 type Area = "files" | "hand";
 
+/** SeeFindings links the section's header to the project's CVE page (ADR 0020 decision 19). */
+function SeeFindings({ projectId }: { projectId: number }) {
+  return (
+    <Link className="link small" to={`/cve/projects/${projectId}`}>
+      See findings
+    </Link>
+  );
+}
+
 /** StackSectionProps feed the section. */
 export type StackSectionProps = {
   /** projectId is an existing project other than "Unassigned" (ADR 0016 §13). */
@@ -70,8 +80,9 @@ export type StackSectionProps = {
 
 /**
  * StackSection is the "Declared stack" card of the Projects screen (ADR 0016
- * §16, design/ui/Projects.dc.html, without "See findings"): uploaded
- * lockfiles and manifests, and packages entered by hand. It sits beside the
+ * §16, design/ui/Projects.dc.html): uploaded lockfiles and manifests, and
+ * packages entered by hand. Its header links "See findings" to the
+ * project's CVE page (ADR 0020 decision 19). It sits beside the
  * project form, never inside it, so nothing here submits the project. Each
  * write answers the whole stack, which replaces the shown one; a refusal is
  * shown as text next to the control that caused it.
@@ -213,6 +224,7 @@ export function StackSection({ projectId }: StackSectionProps) {
           <h2 className="card-t" id={titleId}>
             Declared stack
           </h2>
+          <SeeFindings projectId={projectId} />
         </div>
         {stack.error === null ? (
           <div className="card-b oc-pj-skel">
@@ -240,6 +252,7 @@ export function StackSection({ projectId }: StackSectionProps) {
         <h2 className="card-t" id={titleId}>
           Declared stack · <Packages n={stack.data.package_count} />
         </h2>
+        <SeeFindings projectId={projectId} />
       </div>
       <div className="card-b oc-stk-body">
         <div>

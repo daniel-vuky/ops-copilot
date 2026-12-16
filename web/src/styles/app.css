@@ -130,7 +130,7 @@ body { margin: 0; }
 /* An empty role="status" region stays in the accessibility tree, so what is
    later put in it is announced; it is taken out of the layout (and a flex
    gap) the way .sr is, never removed from that tree. */
-.oc-pj-status:empty, .oc-stk-status:empty, .oc-st-status:empty, .oc-st-copied:empty, .oc-kn-copied:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+.oc-pj-status:empty, .oc-stk-status:empty, .oc-st-status:empty, .oc-st-copied:empty, .oc-kn-copied:empty, .oc-cve-status:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
 /* ---------- Projects (design/ui/Projects.dc.html) ---------- */
 .oc-pj-list { list-style: none; margin: 0; padding: 0; }
@@ -198,3 +198,26 @@ body { margin: 0; }
 .oc-st-channels { list-style: none; margin: 0; padding: 0; }
 .oc-st-channel-text { min-width: 0; }
 .oc-st-channel .oc-st-status p, .oc-st-msg { margin: 6px 0 0; overflow-wrap: anywhere; }
+
+/* ---------- CVE (design/ui/Cve.dc.html) ---------- */
+.oc-cve { display: flex; flex-direction: column; gap: var(--space-5, 20px); }
+.oc-cve-head { padding: 14px 18px; }
+.oc-cve-status p { margin: 6px 0 0; overflow-wrap: anywhere; }
+/* Entry and project names come from people: long ones wrap. */
+.oc-cve-note { overflow-wrap: anywhere; }
+/* Focused by script after an ignore, since the row may be gone; it is not a control. */
+.oc-cve-title:focus { outline: none; }
+.oc-cve-project { flex-direction: row; align-items: center; gap: 8px; }
+.oc-cve-select { width: 180px; }
+.oc-cve-adv { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.oc-cve-sum { color: inherit; text-decoration: none; overflow-wrap: anywhere; }
+.oc-cve-sum:hover { text-decoration: underline; }
+/* Package names, versions and sources come from stack files: long ones wrap. */
+.oc-cve-cell { overflow-wrap: anywhere; }
+.oc-cve-sans { font-family: var(--font-sans); }
+.oc-cve-tag { white-space: normal; overflow-wrap: anywhere; }
+.oc-cve-day { white-space: nowrap; }
+.oc-cve-chip { text-decoration: none; }
+.oc-cve-msg { margin: 0; padding: 10px 20px 0; }
+.oc-cve-msg p { margin: 0 0 6px; }
+.oc-cve-more { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--oc-hair); }

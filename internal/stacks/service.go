@@ -355,6 +355,31 @@ func (s *Service) RemovePackage(ctx context.Context, projectID, entryID int64) (
 	return s.read(ctx, projectID)
 }
 
+// ScanPackages calls fn with every declared package of every project, in
+// the repository's order (project id, ecosystem, name, version, source),
+// from one read transaction (ADR 0020 decision 1). Call it outside any
+// Write: the CVE scan reads its inputs before its network calls (ADR 0005
+// §2). The first error fn returns stops the scan and is returned as it
+// is; a repository error is wrapped. It judges no project and logs
+// nothing.
+func (s *Service) ScanPackages(ctx context.Context, fn func(ScanPackage) error) error {
+	var fnErr error
+	err := s.repo.ScanPackages(ctx, func(p ScanPackage) error {
+		if err := fn(p); err != nil {
+			fnErr = err
+			return err
+		}
+		return nil
+	})
+	if fnErr != nil {
+		return fnErr
+	}
+	if err != nil {
+		return fmt.Errorf("stacks: scan packages: %w", err)
+	}
+	return nil
+}
+
 // read returns the stack of projectID from the repository, with lists
 // that are never nil.
 func (s *Service) read(ctx context.Context, projectID int64) (Stack, error) {

@@ -1,7 +1,10 @@
 package httpapi_test
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -14,6 +17,7 @@ import (
 	"time"
 
 	"github.com/daniel-vuky/ops-copilot/internal/platform/config"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/logging"
 	"github.com/daniel-vuky/ops-copilot/internal/serverconfig"
 	"github.com/daniel-vuky/ops-copilot/internal/serverconfig/adapters/httpapi"
 )
@@ -24,14 +28,50 @@ type apiMux struct{ mux *http.ServeMux }
 
 func (m apiMux) HandleAPI(pattern string, h http.Handler) { m.mux.Handle(pattern, h) }
 
-// serve registers v and answers one request of method to the route.
+// testTZ is the DISPLAY_TZ of the tests that do not use a sentinel.
+const testTZ = "Asia/Ho_Chi_Minh"
+
+// lastFetched is the last Zero Wire fetch the fake port reports.
+var lastFetched = time.Date(2026, 12, 10, 23, 0, 7, 0, time.UTC)
+
+// fakeStatus is the serverconfig.ZeroWireStatus port: it answers at, ok
+// and err, and counts its calls.
+type fakeStatus struct {
+	at    time.Time
+	ok    bool
+	err   error
+	calls int
+}
+
+func (f *fakeStatus) LastFetched(context.Context) (time.Time, bool, error) {
+	f.calls++
+	return f.at, f.ok, f.err
+}
+
+// serve registers v with no Zero Wire port and testTZ and answers one
+// request of method to the route.
 func serve(t *testing.T, v serverconfig.View, method string) *httptest.ResponseRecorder {
 	t.Helper()
-	m := apiMux{mux: http.NewServeMux()}
-	httpapi.Register(m, v)
-	rec := httptest.NewRecorder()
-	m.mux.ServeHTTP(rec, httptest.NewRequest(method, "/api/settings/server", nil))
+	rec, _ := serveWith(t, v, nil, testTZ, method)
 	return rec
+}
+
+// serveWith registers v, zw and displayTZ and answers one request of method
+// to the route, with a request logger in the context as the router puts
+// it there; it returns the answer and what was logged.
+func serveWith(t *testing.T, v serverconfig.View, zw serverconfig.ZeroWireStatus, displayTZ, method string) (
+	*httptest.ResponseRecorder, string,
+) {
+	t.Helper()
+	m := apiMux{mux: http.NewServeMux()}
+	httpapi.Register(m, v, zw, displayTZ)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	req := httptest.NewRequest(method, "/api/settings/server", nil)
+	req = req.WithContext(logging.WithLogger(req.Context(), logger))
+	rec := httptest.NewRecorder()
+	m.mux.ServeHTTP(rec, req)
+	return rec, logs.String()
 }
 
 // row is one row of the view: the JSON member it feeds, and whether the
@@ -47,9 +87,13 @@ type row struct {
 // 0019 decision 4). A ticket that adds a row adds its field here, with
 // verbatim false unless the answer shows the value itself.
 var rowFields = map[string]row{
-	"AllowedEmails":  {member: "allowed_people", verbatim: false},
-	"AllowedDomains": {member: "allowed_domains", verbatim: true},
-	"AdminEmails":    {member: "admins", verbatim: true},
+	"AllowedEmails":   {member: "allowed_people", verbatim: false},
+	"AllowedDomains":  {member: "allowed_domains", verbatim: true},
+	"AdminEmails":     {member: "admins", verbatim: true},
+	"ZeroWireEnabled": {member: "zero_wire", verbatim: true},
+	// DisplayTZ is the expected member of ADR 0019 decision 2, added with
+	// the first row that holds a time (ADR 0020 decision 22).
+	"DisplayTZ": {member: "display_tz", verbatim: true},
 }
 
 // rowMembers are the JSON members of the answer, exactly: those of
@@ -72,8 +116,9 @@ var (
 // sentinelConfig fills every field of config.Config by reflection with a
 // distinct sentinel and returns the config and the sentinels of each field
 // by name. Strings are ASCII letters and digits only, so JSON escaping
-// cannot hide one; numbers have at least 7 digits. A field of a kind it
-// does not know fails the test, so a new field is never left out.
+// cannot hide one; numbers have at least 7 digits; a bool is true and has
+// no sentinel (ADR 0020 decision 22). A field of a kind it does not know
+// fails the test, so a new field is never left out.
 func sentinelConfig(t *testing.T) (config.Config, map[string][]string) {
 	t.Helper()
 	var cfg config.Config
@@ -102,6 +147,13 @@ func sentinelConfig(t *testing.T) (config.Config, map[string][]string) {
 		case f.Type.Kind() == reflect.String:
 			fv.SetString(s)
 			sentinels[f.Name] = []string{s}
+		case f.Type.Kind() == reflect.Bool:
+			// A bool has no value to spot in the answer: it is filled
+			// true and carries no sentinel; a row test asserts its row
+			// for both values (ADR 0020 decision 22, amending 0019
+			// decision 4).
+			fv.SetBool(true)
+			sentinels[f.Name] = nil
 		case f.Type.Kind() == reflect.Slice && f.Type.Elem().Kind() == reflect.String:
 			list := []string{s + "a0", s + "b1", s + "c2"}
 			fv.Set(reflect.ValueOf(list))
@@ -128,7 +180,8 @@ func TestAnswerHoldsOnlyTheRows(t *testing.T) {
 	cfg.AdminEmails = []string{cfg.AllowedEmails[0]}
 	sentinels["AdminEmails"] = cfg.AdminEmails
 
-	rec := serve(t, serverconfig.FromConfig(cfg), http.MethodGet)
+	zw := &fakeStatus{at: lastFetched, ok: true}
+	rec, _ := serveWith(t, serverconfig.FromConfig(cfg), zw, cfg.DisplayTZ, http.MethodGet)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d, want 200; body %s", rec.Code, rec.Body)
 	}
@@ -151,9 +204,23 @@ func TestAnswerHoldsOnlyTheRows(t *testing.T) {
 		AllowedPeople  int      `json:"allowed_people"`
 		AllowedDomains []string `json:"allowed_domains"`
 		Admins         []string `json:"admins"`
+		ZeroWire       struct {
+			Enabled       bool    `json:"enabled"`
+			LastFetchedAt *string `json:"last_fetched_at"`
+		} `json:"zero_wire"`
+		DisplayTZ string `json:"display_tz"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &answer); err != nil {
 		t.Fatalf("decode %q: %v", body, err)
+	}
+	// ZeroWireEnabled is filled true (ADR 0020 decision 22); its row for
+	// false is TestZeroWireRow's.
+	if !answer.ZeroWire.Enabled || answer.ZeroWire.LastFetchedAt == nil ||
+		*answer.ZeroWire.LastFetchedAt != "2026-12-10T23:00:07Z" {
+		t.Errorf("zero_wire = %+v, want enabled and last fetched 2026-12-10T23:00:07Z", answer.ZeroWire)
+	}
+	if answer.DisplayTZ != cfg.DisplayTZ {
+		t.Errorf("display_tz = %q, want %q", answer.DisplayTZ, cfg.DisplayTZ)
 	}
 	if answer.AllowedPeople != len(cfg.AllowedEmails) {
 		t.Errorf("allowed_people = %d, want %d", answer.AllowedPeople, len(cfg.AllowedEmails))
@@ -183,7 +250,8 @@ func TestAnswerHoldsOnlyTheRows(t *testing.T) {
 
 func TestEmptyListsAreEmptyArrays(t *testing.T) {
 	rec := serve(t, serverconfig.FromConfig(config.Config{}), http.MethodGet)
-	want := `{"allowed_people":0,"allowed_domains":[],"admins":[]}`
+	want := `{"allowed_people":0,"allowed_domains":[],"admins":[],` +
+		`"zero_wire":{"enabled":false,"last_fetched_at":null},"display_tz":"Asia/Ho_Chi_Minh"}`
 	if got := rec.Body.String(); got != want {
 		t.Errorf("body = %s, want %s", got, want)
 	}
@@ -197,7 +265,8 @@ func TestEmptyListsAreEmptyArrays(t *testing.T) {
 
 func TestNilViewListsAreEmptyArrays(t *testing.T) {
 	rec := serve(t, serverconfig.View{AllowedPeople: 2}, http.MethodGet)
-	want := `{"allowed_people":2,"allowed_domains":[],"admins":[]}`
+	want := `{"allowed_people":2,"allowed_domains":[],"admins":[],` +
+		`"zero_wire":{"enabled":false,"last_fetched_at":null},"display_tz":"Asia/Ho_Chi_Minh"}`
 	if got := rec.Body.String(); got != want {
 		t.Errorf("body = %s, want %s", got, want)
 	}
@@ -212,5 +281,97 @@ func TestOnlyGetAndHeadAreServed(t *testing.T) {
 		if rec := serve(t, v, m); rec.Code != http.StatusMethodNotAllowed {
 			t.Errorf("%s status %d, want 405", m, rec.Code)
 		}
+	}
+}
+
+// TestZeroWireRow is the Zero Wire row of ADR 0020 decision 21, for both
+// values of the bool (decision 22): the port is read only when Zero Wire
+// is on; last_fetched_at is null when off, never fetched, or with no port.
+func TestZeroWireRow(t *testing.T) {
+	const rest = `{"allowed_people":0,"allowed_domains":[],"admins":[],"zero_wire":`
+	tests := []struct {
+		name      string
+		enabled   bool
+		port      *fakeStatus
+		wantCalls int
+		wantZW    string
+	}{
+		{"on, fetched", true, &fakeStatus{at: lastFetched, ok: true}, 1,
+			`{"enabled":true,"last_fetched_at":"2026-12-10T23:00:07Z"}`},
+		{"on, never fetched", true, &fakeStatus{}, 1, `{"enabled":true,"last_fetched_at":null}`},
+		{"on, no port", true, nil, 0, `{"enabled":true,"last_fetched_at":null}`},
+		{"off", false, &fakeStatus{at: lastFetched, ok: true}, 0, `{"enabled":false,"last_fetched_at":null}`},
+		{"off, no port", false, nil, 0, `{"enabled":false,"last_fetched_at":null}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := serverconfig.FromConfig(config.Config{ZeroWireEnabled: tt.enabled})
+			if v.ZeroWireEnabled != tt.enabled {
+				t.Fatalf("FromConfig: ZeroWireEnabled = %v, want %v", v.ZeroWireEnabled, tt.enabled)
+			}
+			// A nil *fakeStatus must reach Register as a nil interface,
+			// as cmd/ops-copilot wires it.
+			var zw serverconfig.ZeroWireStatus
+			if tt.port != nil {
+				zw = tt.port
+			}
+			rec, _ := serveWith(t, v, zw, testTZ, http.MethodGet)
+			want := rest + tt.wantZW + `,"display_tz":"Asia/Ho_Chi_Minh"}`
+			if rec.Code != http.StatusOK || rec.Body.String() != want {
+				t.Errorf("status %d, body %s; want 200 %s", rec.Code, rec.Body, want)
+			}
+			if tt.port != nil && tt.port.calls != tt.wantCalls {
+				t.Errorf("port called %d times, want %d", tt.port.calls, tt.wantCalls)
+			}
+		})
+	}
+}
+
+// TestZeroWirePortError: a failing port answers 500 internal, with no
+// partial answer, and its error is logged (ADR 0019 decision 1).
+func TestZeroWirePortError(t *testing.T) {
+	zw := &fakeStatus{err: errors.New("cve: last fetched: invented store failure")}
+	v := serverconfig.FromConfig(config.Config{ZeroWireEnabled: true, AdminEmails: []string{"a@example.test"}})
+	rec, logs := serveWith(t, v, zw, testTZ, http.MethodGet)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status %d, body %s; want 500", rec.Code, rec.Body)
+	}
+	var env struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || env.Error.Code != "internal" {
+		t.Errorf("body %s, want the internal error envelope", rec.Body)
+	}
+	if strings.Contains(rec.Body.String(), "a@example.test") {
+		t.Errorf("the refusal holds a row: %s", rec.Body)
+	}
+	if !strings.Contains(logs, "invented store failure") || !strings.Contains(logs, `"level":"ERROR"`) {
+		t.Errorf("the port error is not logged at error: %q", logs)
+	}
+	if strings.Contains(logs, "/api/settings/server") {
+		t.Errorf("the log holds the request path: %q", logs)
+	}
+}
+
+// TestZeroWirePortErrorAfterClientLeft: a port error met after the client
+// went away is logged at debug, not error, since it is not a fault of the
+// server; the answer is still 500 internal.
+func TestZeroWirePortErrorAfterClientLeft(t *testing.T) {
+	zw := &fakeStatus{err: context.Canceled}
+	m := apiMux{mux: http.NewServeMux()}
+	httpapi.Register(m, serverconfig.FromConfig(config.Config{ZeroWireEnabled: true}), zw, testTZ)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	ctx, cancel := context.WithCancel(logging.WithLogger(context.Background(), logger))
+	cancel()
+	rec := httptest.NewRecorder()
+	m.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/settings/server", nil).WithContext(ctx))
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status %d, want 500", rec.Code)
+	}
+	if !strings.Contains(logs.String(), `"level":"DEBUG"`) || strings.Contains(logs.String(), `"level":"ERROR"`) {
+		t.Errorf("logs %q, want one debug line and no error line", logs.String())
 	}
 }

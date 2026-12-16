@@ -37,6 +37,8 @@ type fakeRepo struct {
 	reads   int
 	// failReplace, when set, is returned by ReplaceFile.
 	failReplace error
+	// failScan, when set, is returned by ScanPackages before any row.
+	failScan error
 }
 
 func newFakeRepo() *fakeRepo {
@@ -127,6 +129,42 @@ func (r *fakeRepo) RemoveHandEntry(ctx context.Context, projectID, entryID int64
 	r.entries[projectID] = slices.DeleteFunc(r.entries[projectID],
 		func(e stacks.HandEntry) bool { return e.ID == entryID })
 	return len(r.entries[projectID]) < before, nil
+}
+
+// ScanPackages yields every package in the order the repository
+// documents: project id, ecosystem, name, version, source.
+func (r *fakeRepo) ScanPackages(_ context.Context, fn func(stacks.ScanPackage) error) error {
+	r.mu.Lock()
+	if r.failScan != nil {
+		r.mu.Unlock()
+		return r.failScan
+	}
+	var all []stacks.ScanPackage
+	for project, files := range r.files {
+		for _, f := range files {
+			for _, p := range f.pkgs {
+				all = append(all, stacks.ScanPackage{ProjectID: project, Ecosystem: p.Ecosystem, Name: p.Name,
+					Version: p.Version, Guessed: p.Guessed, Source: string(f.file.Name)})
+			}
+		}
+	}
+	for project, entries := range r.entries {
+		for _, e := range entries {
+			all = append(all, stacks.ScanPackage{ProjectID: project, Ecosystem: e.Ecosystem, Name: e.Name,
+				Version: e.Version, Source: stacks.SourceByHand})
+		}
+	}
+	r.mu.Unlock()
+	slices.SortFunc(all, func(a, b stacks.ScanPackage) int {
+		return cmp.Or(cmp.Compare(a.ProjectID, b.ProjectID), cmp.Compare(a.Ecosystem, b.Ecosystem),
+			cmp.Compare(a.Name, b.Name), cmp.Compare(a.Version, b.Version), cmp.Compare(a.Source, b.Source))
+	})
+	for _, p := range all {
+		if err := fn(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // filePackages returns the stored packages of project's file name.

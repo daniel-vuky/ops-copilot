@@ -92,6 +92,8 @@ const serverConfig: ServerConfigResponse = {
   allowed_people: 18,
   allowed_domains: [],
   admins: ["ada.lovelace@example.com"],
+  zero_wire: { enabled: true, last_fetched_at: null },
+  display_tz: "Asia/Ho_Chi_Minh",
 };
 
 /** connection builds one item of GET /api/connections. */
@@ -970,6 +972,7 @@ describe("Settings for a member", () => {
     expect(within(server).getByText("Set in env · restart to change")).toBeInTheDocument();
     expect(await within(server).findByText("18")).toBeInTheDocument();
     expect(within(server).getByText("ada.lovelace@example.com")).toBeInTheDocument();
+    expect(within(server).getByText("On · not fetched yet")).toBeInTheDocument();
     expect(within(server).queryByRole("button")).toBeNull();
   });
 });

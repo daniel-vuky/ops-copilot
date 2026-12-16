@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>Synthetic briefings</title>
+    <link>https://radar.cloudflare.com/zero-wire</link>
+    <atom:link href="https://radar.cloudflare.com/zero-wire/feed" rel="self" type="application/rss+xml"/>
+    <description>Invented briefings for the adapter tests.</description>
+    <language>en</language>
+    <lastBuildDate>Thu, 10 Dec 2026 09:00:00 GMT</lastBuildDate>
+    <item>
+      <title>Sample Widget Server: heap overflow in the request parser</title>
+      <link>https://radar.cloudflare.com/zero-wire/sample-widget-server-heap-overflow</link>
+      <guid isPermaLink="false">sample-widget-server-heap-overflow@2026-12-09</guid>
+      <pubDate>Wed, 09 Dec 2026 14:30:00 GMT</pubDate>
+      <dc:creator>Example Analyst Team</dc:creator>
+      <description>A crafted header overflows a buffer in the widget parser (CVE-2026-90001).</description>
+      <content:encoded><![CDATA[<p>The widget parser trusts a length field. Track <b>CVE-2026-90001</b> and the related cve-2026-90002.</p><p>See also CVE-2026-90001 again.</p>]]></content:encoded>
+      <category>Widget</category>
+      <category>RCE</category>
+    </item>
+    <item>
+      <title>Gadget Toolkit release fixes two flaws</title>
+      <link>https://radar.cloudflare.com/zero-wire/gadget-toolkit-two-flaws</link>
+      <guid isPermaLink="false">gadget-toolkit-two-flaws@2026-11-20</guid>
+      <pubDate>Fri, 20 Nov 2026 08:15:00 +0700</pubDate>
+      <dc:creator>Example Analyst Team</dc:creator>
+      <description>Two flaws in the gadget toolkit, one exploited.</description>
+      <content:encoded><![CDATA[<ul><li>CVE-2026-90003: path traversal</li><li>CVE-2026-9000400: template injection</li></ul>]]></content:encoded>
+      <category>Gadget</category>
+    </item>
+    <item>
+      <title>Sprocket library advisory with no CVE yet</title>
+      <link>https://radar.cloudflare.com/zero-wire/sprocket-library-advisory</link>
+      <guid isPermaLink="false">sprocket-library-advisory@2026-11-02</guid>
+      <pubDate>Mon, 02 Nov 2026 10:00:00 GMT</pubDate>
+      <dc:creator>Example Analyst Team</dc:creator>
+      <description>Only GHSA-xxxx-yyyy-zzzz is assigned so far.</description>
+      <content:encoded><![CDATA[<p>Tracked as GHSA-xxxx-yyyy-zzzz.</p>]]></content:encoded>
+      <category>Sprocket</category>
+    </item>
+    <item>
+      <title>Mirror of a briefing on another host</title>
+      <link>https://example.com/zero-wire/mirrored-briefing</link>
+      <guid isPermaLink="false">mirrored-briefing@2026-10-15</guid>
+      <pubDate>Thu, 15 Oct 2026 12:00:00 GMT</pubDate>
+      <description>Names CVE-2026-90005.</description>
+    </item>
+    <item>
+      <title>Sample Widget Server: earlier review</title>
+      <link>https://radar.cloudflare.com/zero-wire/sample-widget-server-heap-overflow</link>
+      <guid isPermaLink="false">sample-widget-server-heap-overflow@2026-12-01</guid>
+      <pubDate>Tue, 01 Dec 2026 09:00:00 GMT</pubDate>
+      <description>Earlier text naming CVE-2026-90009.</description>
+    </item>
+  </channel>
+</rss>

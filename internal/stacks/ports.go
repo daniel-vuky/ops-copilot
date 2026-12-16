@@ -39,6 +39,13 @@ type Repository interface {
 	// RemoveHandEntry deletes hand entry entryID of projectID, and reports
 	// whether there was one.
 	RemoveHandEntry(ctx context.Context, projectID, entryID int64) (bool, error)
+	// ScanPackages calls fn with every package of every project, file
+	// and hand rows alike, from one read transaction (in the caller's
+	// Write when ctx carries one), ordered by project id, ecosystem, name,
+	// version and source (ADR 0020 decision 1). It streams the rows
+	// without collecting them, stops at the first error fn returns and
+	// returns that error as it is.
+	ScanPackages(ctx context.Context, fn func(ScanPackage) error) error
 }
 
 // Parser reads one accepted file in one streaming pass (ADR 0016

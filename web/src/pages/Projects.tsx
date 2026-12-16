@@ -1,7 +1,8 @@
-import { useState, type DragEvent } from "react";
+import { useMemo, useState, type DragEvent } from "react";
 import { useSearchParams } from "react-router";
 import { ApiError, errorText } from "../api/client";
 import type { Project } from "../api/types";
+import { useCveProjects } from "../cve/api";
 import { useUser } from "../auth/UserContext";
 import { parseSelection, useProject, useProjects } from "../projects/api";
 import { ProjectEditor } from "../projects/ProjectEditor";
@@ -46,7 +47,9 @@ function StateCard({ title, body }: { title: string; body?: string }) {
  * and the editor of the project chosen in ?project= ("new" for the
  * new-project form). Below the editor of an existing project other than
  * "Unassigned" sits its "Declared stack" section (UC-14, ADR 0016 §16), a
- * sibling of the form so nothing in it submits the project.
+ * sibling of the form so nothing in it submits the project. Each row shows
+ * its count of new CVE findings (ADR 0020 decision 19); when the counts
+ * cannot be loaded the list is shown without them and a quiet line says so.
  */
 export function Projects() {
   const { user } = useUser();
@@ -55,6 +58,12 @@ export function Projects() {
   const selection = parseSelection(params.get("project"));
   const selectedId = selection.kind === "id" ? selection.id : null;
   const list = useProjects();
+  const cveCounts = useCveProjects();
+  const cveData = cveCounts.data;
+  const newCves = useMemo(
+    () => (cveData === undefined ? undefined : new Map(cveData.projects.map((c) => [c.project_id, c.new]))),
+    [cveData],
+  );
   const detail = useProject(selectedId ?? 0, selectedId !== null);
   const [notice, setNotice] = useState<Notice | null>(null);
   // shownSelection is the ?project= value of the last render, so a change of
@@ -136,6 +145,8 @@ export function Projects() {
         onRetry={() => void list.refetch()}
         selectedId={selectedId}
         onNew={() => setParams({ project: "new" })}
+        newCves={newCves}
+        newCvesFailed={cveCounts.isError && cveData === undefined}
       />
       <div className="stack" onDragOver={cancelDrag} onDrop={cancelDrag}>
         {editor}

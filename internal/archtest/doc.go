@@ -16,6 +16,13 @@
 // adapters under internal/notify/adapters/ talk to a mail server or to
 // Google Chat.
 //
+// A domain package under internal/cve must not import net/http or
+// encoding/xml, nor a sub-package of them (ADR 0020 decision 1, ADR 0018
+// decision 2): OSV's HTTP and the Zero Wire feed's XML belong to its
+// adapters. No package outside internal/cve/adapters/cvss, adapters and
+// cmd included, may import github.com/pandatix/go-cvss or a package of it
+// (ADR 0020 decision 1).
+//
 // The rule walks internal/, cmd/ and web/, and each must exist. Every
 // package under web/ (the go:embed of the SPA build, ADR 0001 §13) is held to
 // a stricter rule: the standard library only, so no package of this module
