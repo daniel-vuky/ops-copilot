@@ -2,6 +2,7 @@ package serverconfig_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/daniel-vuky/ops-copilot/internal/platform/config"
@@ -13,10 +14,17 @@ func TestFromConfigCopiesTheRows(t *testing.T) {
 		AllowedEmails:  []string{"a@example.com", "b@example.com", "c@example.org"},
 		AllowedDomains: []string{"example.com", "example.org"},
 		AdminEmails:    []string{"a@example.com"},
+		// The Company MCP row says whether the token is set and counts the
+		// tools (ADR 0023 decision 10).
+		CompanyMCPToken: config.NewSecret(strings.Repeat("ab1", 8)),
+		CompanyMCPTools: []string{"get_file", "list_commits"},
 		// ZeroWireEnabled is copied as it is (ADR 0020 decision 21).
 		ZeroWireEnabled: true,
 	}
 	v := serverconfig.FromConfig(cfg)
+	if !v.CompanyMCPTokenSet || v.CompanyMCPAllowedTools != 2 {
+		t.Errorf("CompanyMCPTokenSet = %v, CompanyMCPAllowedTools = %d; want true, 2", v.CompanyMCPTokenSet, v.CompanyMCPAllowedTools)
+	}
 	if !v.ZeroWireEnabled {
 		t.Errorf("ZeroWireEnabled = false, want true")
 	}
@@ -40,6 +48,9 @@ func TestFromConfigCopiesTheRows(t *testing.T) {
 
 func TestFromConfigEmptyListsAreNotNil(t *testing.T) {
 	v := serverconfig.FromConfig(config.Config{})
+	if v.CompanyMCPTokenSet || v.CompanyMCPAllowedTools != 0 {
+		t.Errorf("CompanyMCPTokenSet = %v, CompanyMCPAllowedTools = %d; want false, 0", v.CompanyMCPTokenSet, v.CompanyMCPAllowedTools)
+	}
 	if v.ZeroWireEnabled {
 		t.Errorf("ZeroWireEnabled = true, want false")
 	}

@@ -15,11 +15,19 @@ const msgInternal = "internal error"
 // member (ADR 0019 decision 2, ADR 0020 decision 21). A ticket that adds a
 // row adds its member here and to the adapter test's row list.
 type serverBody struct {
-	AllowedPeople  int         `json:"allowed_people"`
-	AllowedDomains []string    `json:"allowed_domains"`
-	Admins         []string    `json:"admins"`
-	ZeroWire       zeroWireRow `json:"zero_wire"`
-	DisplayTZ      string      `json:"display_tz"`
+	AllowedPeople  int           `json:"allowed_people"`
+	AllowedDomains []string      `json:"allowed_domains"`
+	Admins         []string      `json:"admins"`
+	CompanyMCP     companyMCPRow `json:"company_mcp"`
+	ZeroWire       zeroWireRow   `json:"zero_wire"`
+	DisplayTZ      string        `json:"display_tz"`
+}
+
+// companyMCPRow is the Company MCP row (ADR 0023 decision 10): whether its
+// token is set and how many tools are allowed, never the token or a name.
+type companyMCPRow struct {
+	TokenSet     bool `json:"token_set"`
+	AllowedTools int  `json:"allowed_tools"`
 }
 
 // zeroWireRow is the Zero Wire row (ADR 0020 decision 21): whether it is

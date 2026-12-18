@@ -15,6 +15,7 @@ func TestServerConfigurationView(t *testing.T) {
 	const (
 		path = "/api/settings/server"
 		want = `{"allowed_people":2,"allowed_domains":["example.org"],"admins":["owner@example.com"],` +
+			`"company_mcp":{"token_set":false,"allowed_tools":0},` +
 			`"zero_wire":{"enabled":false,"last_fetched_at":null},"display_tz":"Asia/Ho_Chi_Minh"}`
 	)
 	cfg := e2eConfig()

@@ -4,7 +4,7 @@ Date: 2026-12-15
 
 ## Status
 
-Accepted
+Amended by [0023](0023-set-conventions-for-the-company-mcp-proxy.md)
 
 Amends [0012](0012-set-conventions-for-projects-webhook-urls-and-the-secret-filter.md) §10 (a third filter function, `Filter`) and [0010](0010-set-conventions-for-document-search.md) §7 (a second way to read text, with the text around a range). Clarifies [0003](0003-investigate-through-a-locked-down-tool-surface.md) §2, §3 and §5 (the endpoint, the cut, what a failed step is), 0012 §10 (the mechanism it leaves to UC-18) and [0014](0014-set-conventions-for-the-public-mcp-endpoint-and-api-keys.md) §3 (its 4 calls in flight are those of public `/mcp`). Applies 0014 §1 and §2, 0014 §7 except where decisions 11 to 13 say otherwise, and [0009](0009-set-a-read-deadline-for-api-request-bodies-and-drain-refused-ones.md) §2.
 

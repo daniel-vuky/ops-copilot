@@ -13,6 +13,7 @@ function config(over: Partial<ServerConfigResponse> = {}): ServerConfigResponse 
     allowed_people: 18,
     allowed_domains: [],
     admins: ["owner@example.com"],
+    company_mcp: { token_set: true, allowed_tools: 4 },
     zero_wire: { enabled: true, last_fetched_at: "2026-12-10T23:00:07Z" },
     display_tz: "Asia/Ho_Chi_Minh",
     ...over,
@@ -77,6 +78,18 @@ describe("ServerConfigPanel", () => {
     expect(await value("Admins")).toBe("None");
   });
 
+  it.each<[string, ServerConfigResponse["company_mcp"], string]>([
+    ["with several tools", { token_set: true, allowed_tools: 4 }, "Token set · 4 read tools allowed"],
+    ["with one tool", { token_set: true, allowed_tools: 1 }, "Token set · 1 read tool allowed"],
+    ["with no tool", { token_set: true, allowed_tools: 0 }, "Token set · 0 read tools allowed"],
+    ["with no token", { token_set: false, allowed_tools: 0 }, "Token not set"],
+  ])("shows the Company MCP row %s", async (_name, companyMcp, text) => {
+    serve(() => json(200, config({ company_mcp: companyMcp })));
+    renderPanel();
+
+    expect(await value("Company MCP")).toBe(text);
+  });
+
   it.each<[string, ServerConfigResponse["zero_wire"], string]>([
     // 23:00 UTC is 06:00 the next day in Asia/Ho_Chi_Minh.
     ["on and fetched", { enabled: true, last_fetched_at: "2026-12-10T23:00:07Z" }, "On · last fetched 11 Dec 2026 06:00"],
@@ -88,7 +101,7 @@ describe("ServerConfigPanel", () => {
 
     expect(await value("Zero Wire")).toBe(text);
     const terms = Array.from(panel().querySelectorAll("dt")).map((dt) => dt.textContent);
-    expect(terms).toEqual(["Allowed people", "Allowed domains", "Admins", "Zero Wire"]);
+    expect(terms).toEqual(["Allowed people", "Allowed domains", "Admins", "Company MCP", "Zero Wire"]);
   });
 
   it("shows the last fetch in display_tz", async () => {

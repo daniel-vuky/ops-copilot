@@ -87,9 +87,13 @@ type row struct {
 // 0019 decision 4). A ticket that adds a row adds its field here, with
 // verbatim false unless the answer shows the value itself.
 var rowFields = map[string]row{
-	"AllowedEmails":   {member: "allowed_people", verbatim: false},
-	"AllowedDomains":  {member: "allowed_domains", verbatim: true},
-	"AdminEmails":     {member: "admins", verbatim: true},
+	"AllowedEmails":  {member: "allowed_people", verbatim: false},
+	"AllowedDomains": {member: "allowed_domains", verbatim: true},
+	"AdminEmails":    {member: "admins", verbatim: true},
+	// The Company MCP row says whether the token is set and counts the
+	// tools; it shows neither value (ADR 0023 decision 10).
+	"CompanyMCPToken": {member: "company_mcp", verbatim: false},
+	"CompanyMCPTools": {member: "company_mcp", verbatim: false},
 	"ZeroWireEnabled": {member: "zero_wire", verbatim: true},
 	// DisplayTZ is the expected member of ADR 0019 decision 2, added with
 	// the first row that holds a time (ADR 0020 decision 22).
@@ -97,14 +101,14 @@ var rowFields = map[string]row{
 }
 
 // rowMembers are the JSON members of the answer, exactly: those of
-// rowFields, sorted.
+// rowFields, sorted, each once: a row may show more than one field.
 var rowMembers = func() []string {
 	var members []string
 	for _, r := range rowFields {
 		members = append(members, r.member)
 	}
 	slices.Sort(members)
-	return members
+	return slices.Compact(members)
 }()
 
 var (
@@ -204,7 +208,11 @@ func TestAnswerHoldsOnlyTheRows(t *testing.T) {
 		AllowedPeople  int      `json:"allowed_people"`
 		AllowedDomains []string `json:"allowed_domains"`
 		Admins         []string `json:"admins"`
-		ZeroWire       struct {
+		CompanyMCP     struct {
+			TokenSet     bool `json:"token_set"`
+			AllowedTools int  `json:"allowed_tools"`
+		} `json:"company_mcp"`
+		ZeroWire struct {
 			Enabled       bool    `json:"enabled"`
 			LastFetchedAt *string `json:"last_fetched_at"`
 		} `json:"zero_wire"`
@@ -218,6 +226,9 @@ func TestAnswerHoldsOnlyTheRows(t *testing.T) {
 	if !answer.ZeroWire.Enabled || answer.ZeroWire.LastFetchedAt == nil ||
 		*answer.ZeroWire.LastFetchedAt != "2026-12-10T23:00:07Z" {
 		t.Errorf("zero_wire = %+v, want enabled and last fetched 2026-12-10T23:00:07Z", answer.ZeroWire)
+	}
+	if !answer.CompanyMCP.TokenSet || answer.CompanyMCP.AllowedTools != len(cfg.CompanyMCPTools) {
+		t.Errorf("company_mcp = %+v, want token set and %d tools", answer.CompanyMCP, len(cfg.CompanyMCPTools))
 	}
 	if answer.DisplayTZ != cfg.DisplayTZ {
 		t.Errorf("display_tz = %q, want %q", answer.DisplayTZ, cfg.DisplayTZ)
@@ -251,6 +262,7 @@ func TestAnswerHoldsOnlyTheRows(t *testing.T) {
 func TestEmptyListsAreEmptyArrays(t *testing.T) {
 	rec := serve(t, serverconfig.FromConfig(config.Config{}), http.MethodGet)
 	want := `{"allowed_people":0,"allowed_domains":[],"admins":[],` +
+		`"company_mcp":{"token_set":false,"allowed_tools":0},` +
 		`"zero_wire":{"enabled":false,"last_fetched_at":null},"display_tz":"Asia/Ho_Chi_Minh"}`
 	if got := rec.Body.String(); got != want {
 		t.Errorf("body = %s, want %s", got, want)
@@ -266,6 +278,7 @@ func TestEmptyListsAreEmptyArrays(t *testing.T) {
 func TestNilViewListsAreEmptyArrays(t *testing.T) {
 	rec := serve(t, serverconfig.View{AllowedPeople: 2}, http.MethodGet)
 	want := `{"allowed_people":2,"allowed_domains":[],"admins":[],` +
+		`"company_mcp":{"token_set":false,"allowed_tools":0},` +
 		`"zero_wire":{"enabled":false,"last_fetched_at":null},"display_tz":"Asia/Ho_Chi_Minh"}`
 	if got := rec.Body.String(); got != want {
 		t.Errorf("body = %s, want %s", got, want)
@@ -284,11 +297,46 @@ func TestOnlyGetAndHeadAreServed(t *testing.T) {
 	}
 }
 
+// TestCompanyMCPRow is the Company MCP row of ADR 0023 decision 10: whether
+// the token is set and how many tools are allowed, before zero_wire. The
+// whole answer is compared, so the URL, the repository argument, the token
+// and the tool names are in no row.
+func TestCompanyMCPRow(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  config.Config
+		want string
+	}{
+		{"unset", config.Config{}, `{"token_set":false,"allowed_tools":0}`},
+		{"no tools", config.Config{
+			CompanyMCPURL:   "https://mcp.example.com/mcp",
+			CompanyMCPToken: config.NewSecret(strings.Repeat("ab1", 8)),
+		}, `{"token_set":true,"allowed_tools":0}`},
+		{"two tools", config.Config{
+			CompanyMCPURL:     "https://mcp.example.com/mcp",
+			CompanyMCPToken:   config.NewSecret(strings.Repeat("ab1", 8)),
+			CompanyMCPTools:   []string{"get_file", "list_commits"},
+			CompanyMCPRepoArg: "repository",
+		}, `{"token_set":true,"allowed_tools":2}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := serve(t, serverconfig.FromConfig(tt.cfg), http.MethodGet)
+			want := `{"allowed_people":0,"allowed_domains":[],"admins":[],"company_mcp":` + tt.want +
+				`,"zero_wire":{"enabled":false,"last_fetched_at":null},"display_tz":"Asia/Ho_Chi_Minh"}`
+			if rec.Code != http.StatusOK || rec.Body.String() != want {
+				t.Errorf("status %d, body %s; want 200 %s", rec.Code, rec.Body, want)
+			}
+		})
+	}
+}
+
 // TestZeroWireRow is the Zero Wire row of ADR 0020 decision 21, for both
 // values of the bool (decision 22): the port is read only when Zero Wire
 // is on; last_fetched_at is null when off, never fetched, or with no port.
 func TestZeroWireRow(t *testing.T) {
-	const rest = `{"allowed_people":0,"allowed_domains":[],"admins":[],"zero_wire":`
+	const rest = `{"allowed_people":0,"allowed_domains":[],"admins":[],` +
+		`"company_mcp":{"token_set":false,"allowed_tools":0},"zero_wire":`
 	tests := []struct {
 		name      string
 		enabled   bool

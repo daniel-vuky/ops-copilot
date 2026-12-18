@@ -6,8 +6,9 @@
 // declared stack and webhook routes, the hook routes that ingest alerts into investigations,
 // the API key routes, the CVE findings routes, the document tools on /mcp
 // and the embedded SPA for every UI path, beside the investigator's
-// internal MCP endpoint on 127.0.0.1 and the job scheduler, which also runs
-// the daily CVE scan, until SIGINT or SIGTERM.
+// internal MCP endpoint on 127.0.0.1, the job scheduler, which also runs
+// the daily CVE scan, and the refresh of the company MCP's tools, until SIGINT
+// or SIGTERM.
 // "ops-copilot version" prints its version. "ops-copilot extract <type>
 // <max text bytes>" is the document extraction child of ADR 0008 §5.
 package main
@@ -24,6 +25,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -45,6 +47,7 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/docstools"
 	"github.com/daniel-vuky/ops-copilot/internal/docstools/adapters/mcpsdk"
 	invsqlite "github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/investigator"
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/blobfs"
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/childproc"
@@ -122,7 +125,7 @@ func versionString() string {
 }
 
 // userAgent returns the User-Agent of the binary's requests to OSV, the Zero
-// Wire feed and New Relic.
+// Wire feed, New Relic and the company MCP.
 func userAgent() string { return "ops-copilot/" + version }
 
 func main() {
@@ -142,20 +145,22 @@ func main() {
 // notification channel or service setup failure, a job kind registration
 // or recovery failure, an upload folder that cannot be set up or swept,
 // webhook tokens that cannot be loaded, a New Relic client that cannot be
-// set up, an investigator endpoint that cannot be set up or listen, an HTTP
-// handler setup failure, a listen error, a server or shutdown error of
-// either listener, a scheduler error or a store close error, 2 for a usage
-// error.
+// set up, a company MCP client or proxy that cannot be set up, an
+// investigator endpoint that cannot be set up or listen, an HTTP handler
+// setup failure, a listen error, a server or shutdown error of either
+// listener, a scheduler error or a store close error, 2 for a usage error.
+// A company MCP that cannot be reached is none of them (ADR 0023 decision 4).
 //
 // "extract" is dispatched before the configuration is read: it raises the
 // process's oom_score_adj and returns extractor.Run's status for the file
 // on stdin.
 //
-// The server, the investigator's endpoint and the scheduler run side by
-// side; when one stops, the others are stopped too. The store is closed on
-// every path after it opens, once all have returned. The server serves the
-// SPA embedded by package web; a binary built without a frontend build logs
-// a warning and serves the placeholder page instead.
+// The server, the investigator's endpoint, the scheduler and, when it is
+// configured, the company MCP's refresh loop run side by side; when one
+// stops, the others are stopped too. The store is closed on every path after
+// it opens, once all have returned. The server serves the SPA embedded by
+// package web; a binary built without a frontend build logs a warning and
+// serves the placeholder page instead.
 func run(ctx context.Context, args []string, getenv func(string) string,
 	stdin io.Reader, stdout, stderr io.Writer,
 ) (code int) {
@@ -224,7 +229,8 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		return exitError
 	}
 	// One projects service serves /api/projects, matches alerts to
-	// projects (ADR 0015 §10) and names the projects of CVE findings.
+	// projects (ADR 0015 §10), names the projects of CVE findings and gives
+	// the company MCP proxy their repositories.
 	projSvc := newProjectsService(cfg, db, clock.System{})
 	// The declared stacks of those projects (ADR 0016), judged through the
 	// same projects service, and the inputs of the CVE scan.
@@ -255,9 +261,17 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		logStartError(ctx, logger, err)
 		return exitError
 	}
+	// The company MCP's tools are for the investigator only too, and only
+	// when it is configured (ADR 0023 decisions 1 and 2).
+	company, err := companyMCPProxy(ctx, cfg, logger, projSvc)
+	if err != nil {
+		logStartError(ctx, logger, err)
+		return exitError
+	}
 	// The investigator's endpoint listens before the public port does (ADR
 	// 0021 decision 7).
-	inv, err := startInvestigator(ctx, logger, append(investigatorTools(docs), nrTools...)...)
+	tools := slices.Concat(investigatorTools(docs), nrTools, investigator.CompanyTools(company))
+	inv, err := startInvestigator(ctx, logger, tools...)
 	if err != nil {
 		logStartError(ctx, logger, err)
 		return exitError
@@ -317,7 +331,13 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 	serve := func(ctx context.Context) error {
 		return serveSignalling(ctx, stopping, func(ctx context.Context) error { return srv.Run(ctx, ln) })
 	}
-	if err := runTogether(ctx, serve, inv.Serve, sched.Run); err != nil {
+	others := []func(context.Context) error{inv.Serve, sched.Run}
+	if company != nil {
+		// It asks for the tools now, without holding up the start (ADR 0023
+		// decision 4).
+		others = append(others, company.Run)
+	}
+	if err := runTogether(ctx, serve, others...); err != nil {
 		logger.LogAttrs(ctx, slog.LevelError, "stopped", slog.Any("error", err))
 		return exitError
 	}

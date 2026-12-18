@@ -40,6 +40,8 @@ const (
 	reasonInvestigator = "docstools imports the investigator"
 	reasonNewRelic     = "docstools imports the New Relic tools"
 	reasonNewRelicNet  = "nrtools domain package imports net/http"
+	reasonCompany      = "docstools imports the company MCP proxy"
+	reasonCompanyNet   = "companymcp domain package imports net/http"
 )
 
 // violation is one import that breaks the rule.
@@ -92,6 +94,16 @@ const (
 	nrtoolsNetImport = "net/http"
 )
 
+// companyTree is the directory of the proxy to the company MCP with the
+// adapter that calls it. Nothing under docstoolsTree, adapters included, may
+// import it (a path inside the module) or a package below it, and its
+// non-adapter packages must not import companyNetImport or a sub-package (ADR
+// 0023 decision 1).
+const (
+	companyTree      = "internal/companymcp"
+	companyNetImport = "net/http"
+)
+
 // walkRoots are the trees checkImports walks. Each must exist.
 var walkRoots = []string{"internal", "cmd", "web"}
 
@@ -109,14 +121,15 @@ var skipPaths = map[string]bool{
 // the module path from go.mod. Test files are never checked. Under internal
 // and cmd, no file outside cvssAdapter may import go-cvss (ADR 0020
 // decision 1) and no file under docstoolsTree may import the investigator
-// (ADR 0021 decision 1) or the New Relic tools (ADR 0022 decision 1); apart
-// from that, files in an adapters directory may import anything, and every
-// other file there may not import the MCP SDK (ADR 0014 decision 1). Domain
-// packages under internal are held to importViolation too; cmd, which wires
-// adapters, is not. Domain packages under internal/notify are also held to
-// notifyImportViolation, those under internal/cve to cveImportViolation and
-// those under internal/nrtools to nrtoolsImportViolation. Files under web are
-// held to webImportViolation.
+// (ADR 0021 decision 1), the New Relic tools (ADR 0022 decision 1) or the
+// company MCP proxy (ADR 0023 decision 1); apart from that, files in an
+// adapters directory may import anything, and every other file there may not
+// import the MCP SDK (ADR 0014 decision 1). Domain packages under internal are
+// held to importViolation too; cmd, which wires adapters, is not. Domain
+// packages under internal/notify are also held to notifyImportViolation, those
+// under internal/cve to cveImportViolation, those under internal/nrtools to
+// nrtoolsImportViolation and those under internal/companymcp to
+// companyImportViolation. Files under web are held to webImportViolation.
 func checkImports(fsys fs.FS, module string) ([]violation, error) {
 	var out []violation
 	fset := token.NewFileSet()
@@ -163,6 +176,8 @@ func checkImports(fsys fs.FS, module string) ([]violation, error) {
 					reason = reasonInvestigator
 				case inTree(dir, docstoolsTree) && inTree(imp, module+"/"+nrtoolsTree):
 					reason = reasonNewRelic
+				case inTree(dir, docstoolsTree) && inTree(imp, module+"/"+companyTree):
+					reason = reasonCompany
 				case adapter:
 					// Adapters may import anything else.
 				case inTree(imp, mcpSDK):
@@ -177,6 +192,9 @@ func checkImports(fsys fs.FS, module string) ([]violation, error) {
 					}
 					if reason == "" && inTree(dir, nrtoolsTree) {
 						reason = nrtoolsImportViolation(imp)
+					}
+					if reason == "" && inTree(dir, companyTree) {
+						reason = companyImportViolation(imp)
 					}
 				}
 				if reason != "" {
@@ -256,6 +274,15 @@ func nrtoolsImportViolation(imp string) string {
 	return ""
 }
 
+// companyImportViolation returns why a companymcp domain package may not
+// import imp, or "" when the import is allowed.
+func companyImportViolation(imp string) string {
+	if inTree(imp, companyNetImport) {
+		return reasonCompanyNet
+	}
+	return ""
+}
+
 // inTree reports whether the slash-separated path p is root or lies below it.
 func inTree(p, root string) bool {
 	return p == root || strings.HasPrefix(p, root+"/")
@@ -285,10 +312,11 @@ func hasSegment(p, seg string) bool {
 // TestRepositoryFollowsImportRule checks the real repository: no domain
 // package imports an adapter or a third-party package, no notify domain
 // package imports net/smtp, net/http or crypto/tls, no CVE domain package
-// imports net/http or encoding/xml, no nrtools domain package imports
-// net/http, no file outside an adapter or a cmd test imports the MCP SDK, no
-// file outside the CVSS adapter imports go-cvss, and no file under
-// internal/docstools imports the investigator or the New Relic tools.
+// imports net/http or encoding/xml, no nrtools or companymcp domain package
+// imports net/http, no file outside an adapter or a cmd test imports the MCP
+// SDK, no file outside the CVSS adapter imports go-cvss, and no file under
+// internal/docstools imports the investigator, the New Relic tools or the
+// company MCP proxy.
 func TestRepositoryFollowsImportRule(t *testing.T) {
 	t.Parallel()
 
@@ -412,6 +440,30 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		"internal/nrtools/adapters/nerdgraph/call.go": goFile("nerdgraph", "net/http", module+"/internal/nrtools"),
 		"internal/nrtoolsx/z.go":                      goFile("nrtoolsx", "net/http"),
 		"cmd/app/newrelic.go":                         goFile("main", module+"/internal/nrtools", module+"/internal/nrtools/adapters/nerdgraph"),
+		// Nothing under internal/docstools imports internal/companymcp
+		// either, its adapters included, and no file of internal/companymcp
+		// outside its adapters imports net/http or a sub-package (ADR 0023
+		// decision 1) or the MCP SDK (ADR 0014 decision 1). The investigator
+		// and cmd may import it; a look-alike directory and test files are
+		// not the rule's concern.
+		"internal/docstools/company.go": goFile("docstools", module+"/internal/companymcp", module+"/internal/companymcpx"),
+		"internal/docstools/adapters/mcpsdk/company.go": goFile("mcpsdk",
+			module+"/internal/companymcp",
+			module+"/internal/companymcp/adapters/mcpclient",
+		),
+		"internal/docstools/company_test.go":    goFile("docstools", module+"/internal/companymcp"),
+		"internal/investigator/companytools.go": goFile("investigator", module+"/internal/companymcp"),
+		"internal/companymcp/proxy.go":          goFile("companymcp", "net/http", "net/url", module+"/internal/projects"),
+		"internal/companymcp/sdk.go":            goFile("companymcp", "github.com/modelcontextprotocol/go-sdk/mcp"),
+		"internal/companymcp/sub/y.go":          goFile("sub", "net/http/httptrace"),
+		"internal/companymcp/proxy_test.go":     goFile("companymcp", "net/http"),
+		"internal/companymcp/adapters/mcpclient/client.go": goFile("mcpclient",
+			"net/http",
+			"github.com/modelcontextprotocol/go-sdk/mcp",
+			module+"/internal/companymcp",
+		),
+		"internal/companymcpx/z.go": goFile("companymcpx", "net/http"),
+		"cmd/app/company.go":        goFile("main", module+"/internal/companymcp", module+"/internal/companymcp/adapters/mcpclient"),
 		"internal/billing/ok.go": goFile("billing",
 			"fmt",
 			module+"/internal/platform/clock",
@@ -454,16 +506,22 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		{"adapters segment at end", "internal/billing/domain.go", module + "/internal/billing/adapters", reasonAdapter},
 		{"vendor sdk", "internal/billing/domain.go", "github.com/vendor/sdk", reasonThirdParty},
 		{"x/text outside norm", "internal/billing/title.go", "golang.org/x/text/cases", reasonThirdParty},
+		{"net/http in companymcp", "internal/companymcp/proxy.go", "net/http", reasonCompanyNet},
+		{"MCP SDK in companymcp", "internal/companymcp/sdk.go", "github.com/modelcontextprotocol/go-sdk/mcp", reasonMCPSDK},
+		{"net/http sub-package in a companymcp sub-package", "internal/companymcp/sub/y.go", "net/http/httptrace", reasonCompanyNet},
 		{"go-cvss module root in a look-alike adapter", "internal/cve/adapters/cvssx/x.go", "github.com/pandatix/go-cvss", reasonCVSS},
 		{"go-cvss in another cve adapter", "internal/cve/adapters/osv/client.go", "github.com/pandatix/go-cvss/31", reasonCVSS},
 		{"net/http in cve", "internal/cve/scan.go", "net/http", reasonCVENet},
 		{"encoding/xml in cve", "internal/cve/scan.go", "encoding/xml", reasonCVENet},
 		{"net/http sub-package in a cve sub-package", "internal/cve/sub/y.go", "net/http/httptest", reasonCVENet},
 		{"MCP SDK in a domain package", "internal/docs/tools.go", "github.com/modelcontextprotocol/go-sdk", reasonMCPSDK},
+		{"companymcp in a docstools adapter", "internal/docstools/adapters/mcpsdk/company.go", module + "/internal/companymcp", reasonCompany},
+		{"companymcp adapter in a docstools adapter", "internal/docstools/adapters/mcpsdk/company.go", module + "/internal/companymcp/adapters/mcpclient", reasonCompany},
 		{"nrtools in a docstools adapter", "internal/docstools/adapters/mcpsdk/newrelic.go", module + "/internal/nrtools", reasonNewRelic},
 		{"nrtools adapter in a docstools adapter", "internal/docstools/adapters/mcpsdk/newrelic.go", module + "/internal/nrtools/adapters/nerdgraph", reasonNewRelic},
 		{"investigator in a docstools adapter", "internal/docstools/adapters/mcpsdk/server.go", module + "/internal/investigator", reasonInvestigator},
 		{"investigator adapter in a docstools adapter", "internal/docstools/adapters/mcpsdk/server.go", module + "/internal/investigator/adapters/mcpsdk", reasonInvestigator},
+		{"companymcp in docstools", "internal/docstools/company.go", module + "/internal/companymcp", reasonCompany},
 		{"nrtools in docstools", "internal/docstools/newrelic.go", module + "/internal/nrtools", reasonNewRelic},
 		{"investigator in docstools", "internal/docstools/tools.go", module + "/internal/investigator", reasonInvestigator},
 		{"net/smtp in notify", "internal/notify/send.go", "net/smtp", reasonNotifyNet},
