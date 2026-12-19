@@ -19,11 +19,12 @@ type Repository interface {
 	// (ADR 0015 §8).
 	FindRecent(ctx context.Context, dedupeKey string, since time.Time) (Investigation, bool, error)
 	// Open stores inv as a new investigation with first as its first
-	// event, and returns its id, which is never reused. first is a firing
-	// event: only a firing event opens an investigation (ADR 0015 §9). It
-	// ignores inv.ID and inv.AlertResolvedAt and leaves alert_resolved_at
-	// NULL; the caller sets OpenedAt and LastEventAt.
-	Open(ctx context.Context, inv Investigation, first Event) (int64, error)
+	// event, and returns its id and the first event's id, neither ever
+	// reused (ADR 0024 §7). first is a firing event: only a firing event
+	// opens an investigation (ADR 0015 §9). It ignores inv.ID and
+	// inv.AlertResolvedAt and leaves alert_resolved_at NULL; the caller
+	// sets OpenedAt and LastEventAt.
+	Open(ctx context.Context, inv Investigation, first Event) (id, firstEventID int64, err error)
 	// Attach records ev as an event of investigation id and applies it
 	// (ADR 0015 §9, first bullet): ev keeps its payload only while the
 	// investigation has fewer than MaxStoredPayloads event rows before the

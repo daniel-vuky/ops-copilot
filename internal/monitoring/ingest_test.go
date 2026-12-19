@@ -37,7 +37,8 @@ type fakeRepo struct {
 	err error
 	// openErr and attachErr are returned by Open and Attach when set.
 	openErr, attachErr error
-	// nextID is the id Open returns.
+	// nextID is the id Open returns; the first event id it returns is
+	// nextID * 10.
 	nextID int64
 
 	finds    []findCall
@@ -68,12 +69,12 @@ func (r *fakeRepo) FindRecent(_ context.Context, key string, since time.Time) (i
 	return r.found, r.hasFound, nil
 }
 
-func (r *fakeRepo) Open(_ context.Context, inv investigations.Investigation, first investigations.Event) (int64, error) {
+func (r *fakeRepo) Open(_ context.Context, inv investigations.Investigation, first investigations.Event) (id, firstEventID int64, err error) {
 	r.opened = append(r.opened, openCall{inv: inv, first: first})
 	if err := cmp.Or(r.openErr, r.err); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return r.nextID, nil
+	return r.nextID, r.nextID * 10, nil
 }
 
 func (r *fakeRepo) Attach(_ context.Context, id int64, ev investigations.Event) error {

@@ -1,6 +1,7 @@
 // Package sqlite stores the investigations of internal/investigations in
 // SQLite, on the investigations and alert_events tables of migration 0009
-// (ADR 0015 §2–§3).
+// (ADR 0015 §2–§3), and their runs and steps on the investigation_runs and
+// investigation_steps tables of migration 0013 (ADR 0024 §5).
 package sqlite
 
 import (
@@ -26,7 +27,8 @@ const investigationColumns = `id, project_id, source, dedupe_key, severity, titl
 // this is the backstop if the UPDATE still matches no row.
 var errNoInvestigation = errors.New("no such investigation")
 
-// Store implements investigations.Repository. Writes use the write
+// Store implements investigations.Repository and
+// investigations.RunRepository. Writes use the write
 // transaction of the caller's Write (ADR 0005 §2); reads run in the
 // caller's Write if ctx carries one, else on the reader pool. Errors name
 // the operation only, never a value they were given.
@@ -72,18 +74,19 @@ func (s *Store) Get(ctx context.Context, id int64) (investigations.Investigation
 }
 
 // Open implements investigations.Repository: the investigation row and its
-// first event are inserted on the caller's transaction. The first event
+// first event are inserted on the caller's transaction, and both ids are
+// returned (ADR 0024 §7). The first event
 // always keeps its payload, since the investigation has no event row yet
 // (ADR 0015 §3). The schema refuses an unknown project, source or
 // severity, a malformed dedupe key, a NUL and an over-long title or
 // incident_ref.
-func (s *Store) Open(ctx context.Context, inv investigations.Investigation, first investigations.Event) (int64, error) {
+func (s *Store) Open(ctx context.Context, inv investigations.Investigation, first investigations.Event) (id, firstEventID int64, err error) {
 	if inv.OpenedAt.IsZero() || inv.LastEventAt.IsZero() || first.At.IsZero() {
-		return 0, errors.New("investigations store: open: times must be set")
+		return 0, 0, errors.New("investigations store: open: times must be set")
 	}
 	q, err := s.db.WriteTx(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("investigations store: open: %w", err)
+		return 0, 0, fmt.Errorf("investigations store: open: %w", err)
 	}
 	res, err := q.ExecContext(ctx, `INSERT INTO investigations
 		(project_id, source, dedupe_key, severity, title, incident_ref, opened_at, last_event_at)
@@ -91,16 +94,17 @@ func (s *Store) Open(ctx context.Context, inv investigations.Investigation, firs
 		inv.ProjectID, inv.Source, inv.DedupeKey, string(inv.Severity),
 		inv.Title, inv.IncidentRef, inv.OpenedAt, inv.LastEventAt)
 	if err != nil {
-		return 0, fmt.Errorf("investigations store: open: insert investigation: %w", err)
+		return 0, 0, fmt.Errorf("investigations store: open: insert investigation: %w", err)
 	}
-	id, err := res.LastInsertId()
+	id, err = res.LastInsertId()
 	if err != nil {
-		return 0, fmt.Errorf("investigations store: open: %w", err)
+		return 0, 0, fmt.Errorf("investigations store: open: %w", err)
 	}
-	if err := insertEvent(ctx, q, id, first, payloadArg(first.Payload)); err != nil {
-		return 0, fmt.Errorf("investigations store: open: %w", err)
+	firstEventID, err = insertEvent(ctx, q, id, first, payloadArg(first.Payload))
+	if err != nil {
+		return 0, 0, fmt.Errorf("investigations store: open: %w", err)
 	}
-	return id, nil
+	return id, firstEventID, nil
 }
 
 // Attach implements investigations.Repository with three statements on the
@@ -129,7 +133,7 @@ func (s *Store) Attach(ctx context.Context, id int64, ev investigations.Event) e
 	if rows < investigations.MaxStoredPayloads {
 		payload = payloadArg(ev.Payload)
 	}
-	if err := insertEvent(ctx, q, id, ev, payload); err != nil {
+	if _, err := insertEvent(ctx, q, id, ev, payload); err != nil {
 		return fmt.Errorf("investigations store: attach: %w", err)
 	}
 	res, err := q.ExecContext(ctx, `UPDATE investigations SET last_event_at = ?, severity = ?,
@@ -150,16 +154,20 @@ func (s *Store) Attach(ctx context.Context, id int64, ev investigations.Event) e
 }
 
 // insertEvent inserts ev as an event of investigation id with payload,
-// which is a string or nil (NULL).
-func insertEvent(ctx context.Context, q platformsqlite.Querier, id int64, ev investigations.Event, payload any) error {
-	_, err := q.ExecContext(ctx, `INSERT INTO alert_events
+// which is a string or nil (NULL), and returns the event's id.
+func insertEvent(ctx context.Context, q platformsqlite.Querier, id int64, ev investigations.Event, payload any) (int64, error) {
+	res, err := q.ExecContext(ctx, `INSERT INTO alert_events
 		(investigation_id, state, severity, received_at, payload)
 		VALUES (?, ?, ?, ?, ?)`,
 		id, string(ev.State), string(ev.Severity), ev.At, payload)
 	if err != nil {
-		return fmt.Errorf("insert event: %w", err)
+		return 0, fmt.Errorf("insert event: %w", err)
 	}
-	return nil
+	eventID, err := res.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("insert event: %w", err)
+	}
+	return eventID, nil
 }
 
 // payloadArg returns p as a bind argument: nil for a nil p (NULL), else a
