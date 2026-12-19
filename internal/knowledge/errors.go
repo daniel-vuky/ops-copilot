@@ -47,7 +47,8 @@ var (
 )
 
 // The fixed failure reasons shown to members (ADR 0008 §4, §5 and §8). A
-// document's FailureReason is always one of them.
+// document's FailureReason is always one of them. build/image/smoke.sh
+// matches ReasonUnparseable by text; keep it in step.
 const (
 	ReasonUnparseable     = "cannot be parsed"
 	ReasonTextTooLarge    = "text too large"
