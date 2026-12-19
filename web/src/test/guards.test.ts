@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { ESLint } from "eslint";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 const webDir = resolve(import.meta.dirname, "../..");
 const checkDist = join(webDir, "scripts/check-dist.mjs");
@@ -264,6 +264,21 @@ describe("ESLint guards", () => {
     const [result] = await eslint.lintText(code, { filePath: "src/x.tsx" });
     return result.messages.map((m) => `${m.ruleId}: ${m.message}`);
   }
+
+  // ESLint's cold start (config, parser and plugin loading, the JSX path)
+  // took over Vitest's 5 s per-test timeout once (#68). Pay it here, under
+  // the hook's own timeout, with clean JSX in both file types the cases use,
+  // so every case below runs warm.
+  beforeAll(async () => {
+    expect(
+      await report('export const A = ({ s }: { s: string }) => <p className="x">{s}</p>;\n'),
+    ).toEqual([]);
+    const [jsx] = await eslint.lintText(
+      'export const A = ({ s }) => <p className="x">{s}</p>;\n',
+      { filePath: "src/x.jsx" },
+    );
+    expect(jsx.messages).toEqual([]);
+  }, 60_000);
 
   /** Wraps a statement in a function that has an element and a string. */
   const inFn = (statement: string) =>
