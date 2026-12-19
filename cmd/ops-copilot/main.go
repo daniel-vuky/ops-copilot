@@ -1,14 +1,16 @@
 // Command ops-copilot is the single Ops Copilot binary. With no argument it
 // loads its configuration from the environment, opens the SQLite store in
-// DATA_DIR, requeues the jobs a previous run left running, sweeps the upload
-// folder of files no document uses, loads the webhook tokens, and serves
-// the public HTTP port, with the embedded OAuth server, the project,
-// declared stack and webhook routes, the hook routes that ingest alerts into investigations,
+// DATA_DIR, puts back in the queue the investigation runs a previous run left
+// investigating, requeues the jobs it left running, sweeps the upload folder
+// of files no document uses, loads the webhook tokens, and serves the public
+// HTTP port, with the embedded OAuth server, the project, declared stack and
+// webhook routes, the hook routes that ingest alerts into investigations and
+// queue their first run, the run again and stop routes of investigation runs,
 // the API key routes, the CVE findings routes, the document tools on /mcp
 // and the embedded SPA for every UI path, beside the investigator's
 // internal MCP endpoint on 127.0.0.1, the job scheduler, which also runs
-// the daily CVE scan, and the refresh of the company MCP's tools, until SIGINT
-// or SIGTERM.
+// the daily CVE scan and the investigation runs, and the refresh of the
+// company MCP's tools, until SIGINT or SIGTERM.
 // "ops-copilot version" prints its version. "ops-copilot extract <type>
 // <max text bytes>" is the document extraction child of ADR 0008 §5.
 package main
@@ -47,6 +49,7 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/docstools"
 	"github.com/daniel-vuky/ops-copilot/internal/docstools/adapters/mcpsdk"
 	"github.com/daniel-vuky/ops-copilot/internal/investigations"
+	invhttp "github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/httpapi"
 	invsqlite "github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/investigator"
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
@@ -147,10 +150,19 @@ func main() {
 // or recovery failure, an upload folder that cannot be set up or swept,
 // webhook tokens that cannot be loaded, a New Relic client that cannot be
 // set up, a company MCP client or proxy that cannot be set up, an
-// investigator endpoint that cannot be set up or listen, an HTTP handler
+// investigator endpoint that cannot be set up or listen, an investigation
+// run service that cannot be set up or reset at start, an HTTP handler
 // setup failure, a listen error, a server or shutdown error of either
 // listener, a scheduler error or a store close error, 2 for a usage error.
-// A company MCP that cannot be reached is none of them (ADR 0023 decision 4).
+// A company MCP that cannot be reached is none of them (ADR 0023 decision 4),
+// nor is the lack of an investigator, which logs a warning (ADR 0024
+// decision 3).
+//
+// Every job kind is registered before the scheduler's Recover (ADR 0006
+// §5): the OAuth cleanup, notify.send, cve.scan, doc.extract, then
+// investigation.run once the investigator's endpoint exists. The run
+// service's start-up reset comes after them and before Recover (ADR 0024
+// §12.6), the document requeue and the upload sweep after Recover.
 //
 // "extract" is dispatched before the configuration is read: it raises the
 // process's oom_score_adj and returns extractor.Run's status for the file
@@ -215,7 +227,7 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 
 	sched := newScheduler(db, clock.System{}, logger)
 	// The OAuth server's recurring cleanup kind is registered here, before
-	// knowledgeDeps runs sched.Recover (ADR 0006 §5, ADR 0011 §10).
+	// sched.Recover (ADR 0006 §5, ADR 0011 §10).
 	oauthSvc := newOAuthService(cfg, db, clock.System{}, logger)
 	if err := sched.Register(oauthSvc.CleanupKind()); err != nil {
 		logger.LogAttrs(ctx, slog.LevelError, "job kind registration failed", slog.Any("error", err))
@@ -243,14 +255,9 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		logStartError(ctx, logger, err)
 		return exitError
 	}
-	docs, err := knowledgeDeps(ctx, cfg, db, sched, logger)
-	if err != nil {
-		logStartError(ctx, logger, err)
-		return exitError
-	}
-	// Loaded before the listener opens, so the hook routes never refuse a
-	// stored token (ADR 0012 §7).
-	hooks, err := monitoringDeps(ctx, cfg, db, clock.System{}, logger, projSvc)
+	// The document library registers its doc.extract kind here; it is
+	// started after sched.Recover (knowledgeStart).
+	docs, err := knowledgeDeps(cfg, db, sched, logger)
 	if err != nil {
 		logStartError(ctx, logger, err)
 		return exitError
@@ -278,6 +285,38 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		return exitError
 	}
 	defer func() { _ = inv.Close() }()
+	// The run service runs its attempts on the endpoint's runs and tool set,
+	// and registers the investigation.run kind, the last one (ADR 0024
+	// decision 11).
+	runs, err := runsDeps(ctx, cfg, db, clock.System{}, sched, logger, notifySvc, projSvc, inv)
+	if err != nil {
+		logStartError(ctx, logger, err)
+		return exitError
+	}
+	// Runs a previous run left investigating go back in the queue before
+	// Recover requeues their jobs (ADR 0024 §12.6, ADR 0006 §3).
+	if err := runs.ResetAtStart(ctx); err != nil {
+		logStartError(ctx, logger, &startError{msg: "investigation run reset failed", err: err})
+		return exitError
+	}
+	// Requeues the jobs a previous run left running; every kind is
+	// registered by now (ADR 0006 §5).
+	if err := sched.Recover(ctx); err != nil {
+		logStartError(ctx, logger, &startError{msg: "job recovery failed", err: err})
+		return exitError
+	}
+	if err := knowledgeStart(ctx, docs, logger); err != nil {
+		logStartError(ctx, logger, err)
+		return exitError
+	}
+	// Loaded before the listener opens, so the hook routes never refuse a
+	// stored token (ADR 0012 §7). Each investigation ingest opens queues its
+	// first run through runs (ADR 0024 §7).
+	hooks, err := monitoringDeps(ctx, cfg, db, clock.System{}, logger, projSvc, runs)
+	if err != nil {
+		logStartError(ctx, logger, err)
+		return exitError
+	}
 
 	ui := web.App()
 	if ui == nil {
@@ -312,6 +351,7 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		Monitoring: hooks,
 		Notify:     notifySvc,
 		CVE:        cveSvc,
+		Runs:       runs,
 		Stopping:   stopping,
 	})
 	if err != nil {
@@ -398,6 +438,10 @@ type httpDeps struct {
 	// server configuration view (decision 21). nil mounts no /api/cve
 	// route and answers that last fetch as null.
 	CVE *cve.Service
+	// Runs is the investigation run service (ADR 0024), built by runsDeps:
+	// it serves the run again and stop routes (decision 14). nil mounts
+	// neither.
+	Runs *investigations.RunService
 	// Stopping is closed when the server starts to shut down, so drains
 	// of refused /api bodies stop at once (ADR 0009 §3); nil means never.
 	Stopping <-chan struct{}
@@ -416,15 +460,17 @@ type httpDeps struct {
 // set (newMCPHandler, ADR 0014 decisions 2–4), and all of /api behind the
 // single guard (ADR 0007 §6), itself behind the body policy of ADR 0009:
 // documents, projects, declared stacks, the webhooks admin API, the
-// notifications API, the CVE findings, API keys and MCP connections, each
-// when its service is set, and the read-only server configuration view
+// notifications API, the CVE findings, the run again and stop routes of
+// investigation runs (ADR 0024 decision 14), API keys and MCP connections,
+// each when its service is set, and the read-only server configuration view
 // built from d.Config (ADR 0019), always, with the Zero Wire row's last
 // fetch from d.CVE. The policy's drain limit is the largest /api body
 // bound (ADR 0009 §3, ADR 0016 decision 7): the larger of d.Knowledge's
 // MaxBodyBytes (knowledge.BodySlack without a library) and d.Stacks'
 // MaxBodyBytes, the upload bounds, which are above the 64 KiB of the
 // project, webhook and notification test routes, the 4 KiB of a hand entry,
-// of a key create and of a CVE ignore (ADR 0020 decision 16), so a later
+// of a key create and of a CVE ignore (ADR 0020 decision 16), and the run
+// routes, which read no body (ADR 0024 decisions 9 and 10), so a later
 // /api route with a larger bound must raise it here.
 // Sessions live in d.DB; the login cookie is sealed with a key made here,
 // so one handler is built per process (ADR 0007 §3). It fails only when
@@ -475,6 +521,15 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 	if d.CVE != nil {
 		cvehttp.Register(signIn, d.CVE, d.Config.DisplayTZ)
 		zwStatus = d.CVE
+	}
+	if d.Runs != nil {
+		// The process logger, whose handler redacts /hooks/ paths, takes
+		// the routes' fault lines (ADR 0013).
+		logger := d.Logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		invhttp.Register(signIn, d.Runs, logger)
 	}
 	serverconfighttp.Register(signIn, serverconfig.FromConfig(d.Config, investigations.MaxWaitingRuns), zwStatus, d.Config.DisplayTZ)
 	api := httpserver.BodyLimits{
@@ -610,12 +665,20 @@ func projectExists(projSvc *projects.Service) stacks.ProjectExists {
 // monitoringDeps returns the webhook service of ADR 0012 §5–§8 on db, with
 // cfg.PublicURL as the origin of its URLs, after loading the current token
 // of every source into memory (§7). Its alert ingest (ADR 0015 §1) stores
-// investigations on db, matches projects through projSvc and reads each
-// source's payload with its parser. Call it before the HTTP listener
-// opens. A load failure is a *startError.
+// investigations on db, matches projects through projSvc, reads each
+// source's payload with its parser and, when runs is not nil, queues the
+// first run of each investigation it opens through runs, inside the
+// ingest Write (ADR 0024 §7); a nil runs queues no run. Call it before the
+// HTTP listener opens. A load failure is a *startError.
 func monitoringDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, clk clock.Clock,
-	logger *slog.Logger, projSvc *projects.Service,
+	logger *slog.Logger, projSvc *projects.Service, runs *investigations.RunService,
 ) (*monitoring.Service, error) {
+	// A nil *investigations.RunService must not become a non-nil
+	// interface: the ingest tests its RunQueuer against nil.
+	var queuer monitoring.RunQueuer
+	if runs != nil {
+		queuer = runs
+	}
 	svc := monitoring.NewService(monitoring.ServiceDeps{
 		Repo:           monsqlite.NewStore(db),
 		Tx:             db,
@@ -624,6 +687,7 @@ func monitoringDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, clk c
 		Logger:         logger,
 		Investigations: invsqlite.NewStore(db),
 		Projects:       projSvc,
+		Runs:           queuer,
 		Parsers: map[monitoring.Source]monitoring.Parser{
 			monitoring.SourceNewRelic: newrelic.Parse,
 			monitoring.SourceAzure:    azure.Parse,
@@ -638,8 +702,8 @@ func monitoringDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, clk c
 // notifyDeps returns the notifications service of ADR 0017 on db, with
 // sched as its queue and a Notifier for each channel cfg configures
 // (decision 2), and registers its notify.send kind on sched (decision 12).
-// Call it before knowledgeDeps, which runs sched.Recover (ADR 0006 §5), so
-// a send a previous run left queued or running is dispatched. Recipients
+// Call it before sched.Recover (ADR 0006 §5), so a send a previous run left
+// queued or running is dispatched. Recipients
 // are re-checked at send time with the mail-recipient check of cfg's
 // allowlist (decision 13). A failure is a *startError whose text is fixed
 // and never quotes a credential.
@@ -695,8 +759,8 @@ var newCVESources = func(cfg config.Config) cveSources {
 // and recipients, notifySvc for the new-findings notification and src as
 // OSV and the Zero Wire feed, and registers its cve.scan kind on sched
 // (decision 2), whose daily start is 06:00 in cfg.DisplayLocation. Call it
-// before knowledgeDeps, which runs sched.Recover (ADR 0006 §5), so a scan
-// a previous run left queued or running is run. The project name of a
+// before sched.Recover (ADR 0006 §5), so a scan a previous run left queued
+// or running is run. The project name of a
 // notification passes secretfilter.Text with no exemption (decision 13).
 // The service needs no shutdown step: a scan ends on its job's context
 // (ADR 0006 §8). A failure is a *startError.
@@ -750,11 +814,13 @@ func (p cveProjects) NameAndRecipients(ctx context.Context, id int64) (string, [
 	return "", nil, &projectReadError{id: id, err: err}
 }
 
-// projectReadError is a failed project read of the CVE service. It becomes
-// the scan job's error ("cve: read project: ...") and a 500's log line, so
-// its text is a fixed phrase with the project id only, never a name, a
-// recipient or an email; Unwrap keeps the cause for errors.Is, such as a
-// cancelled context.
+// projectReadError is a failed project read of the CVE service or, an
+// unknown project included, of the run service's queue_full notification
+// (runProjects). It becomes the scan job's error ("cve: read project:
+// ...") and a 500's log line, or rolls the ingest Write back, so its text
+// is a fixed phrase with the project id only, never a name, a recipient or
+// an email; Unwrap keeps the cause for errors.Is, such as a cancelled
+// context.
 type projectReadError struct {
 	id  int64
 	err error
@@ -872,18 +938,11 @@ func logStartError(ctx context.Context, logger *slog.Logger, err error) {
 }
 
 // knowledgeDeps builds the document library of ADR 0008 on db and sched
-// and prepares it for start, in this order: it registers the doc.extract
-// kind, requeues the jobs a previous run left running (sched.Recover, which
-// needs every kind registered first), gives a new job to each document
-// still to extract or index whose job is not queued or running (ADR 0010
-// §5), then sweeps the upload folder (ADR 0008 §1). Call it before the
-// scheduler runs and before the HTTP listener opens, since the sweep
-// removes the temporary files of uploads in flight.
-// The text extraction runs in the "extract" child of this same binary. A
-// failure is a *startError naming the step.
-func knowledgeDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, sched *jobs.Scheduler,
-	logger *slog.Logger,
-) (*knowledge.Service, error) {
+// and registers its doc.extract kind on sched. Call it before sched.Recover
+// (ADR 0006 §5), and knowledgeStart after it. The text extraction runs in
+// the "extract" child of this same binary. A failure is a *startError
+// naming the step.
+func knowledgeDeps(cfg config.Config, db *sqlite.DB, sched *jobs.Scheduler, logger *slog.Logger) (*knowledge.Service, error) {
 	blobs, err := blobfs.New(cfg.DataDir)
 	if err != nil {
 		return nil, &startError{msg: "upload folder setup failed", err: err}
@@ -902,17 +961,26 @@ func knowledgeDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, sched 
 	if err := sched.Register(svc.ExtractKind()); err != nil {
 		return nil, &startError{msg: "job kind registration failed", err: err}
 	}
-	if err := sched.Recover(ctx); err != nil {
-		return nil, &startError{msg: "job recovery failed", err: err}
-	}
+	return svc, nil
+}
+
+// knowledgeStart prepares svc, built by knowledgeDeps, for start, in this
+// order: it gives a new job to each document still to extract or index
+// whose job is not queued or running (ADR 0010 §5), which needs the jobs a
+// previous run left running requeued first (sched.Recover), then sweeps
+// the upload folder (ADR 0008 §1). Call it after sched.Recover, before the
+// scheduler runs and before the HTTP listener opens, since the sweep
+// removes the temporary files of uploads in flight. A failure is a
+// *startError naming the step.
+func knowledgeStart(ctx context.Context, svc *knowledge.Service, logger *slog.Logger) error {
 	if err := svc.Requeue(ctx); err != nil {
-		return nil, &startError{msg: "document requeue failed", err: err}
+		return &startError{msg: "document requeue failed", err: err}
 	}
 	if err := svc.Sweep(ctx); err != nil {
-		return nil, &startError{msg: "upload sweep failed", err: err}
+		return &startError{msg: "upload sweep failed", err: err}
 	}
 	logger.LogAttrs(ctx, slog.LevelInfo, "uploads swept")
-	return svc, nil
+	return nil
 }
 
 // newGoogleClient returns the HTTP client of every request to Google: a

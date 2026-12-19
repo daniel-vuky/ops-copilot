@@ -149,9 +149,9 @@ func startMCPE2E(t *testing.T, extra ...investigator.Tool) *mcpE2E {
 	if err := sched.Register(oauthSvc.CleanupKind()); err != nil {
 		t.Fatalf("register oauth cleanup: %v", err)
 	}
-	docs, err := knowledgeDeps(ctx, cfg, db, sched, logger)
+	docs, err := knowledgeStarted(ctx, cfg, db, sched, logger)
 	if err != nil {
-		t.Fatalf("knowledgeDeps: %v", err)
+		t.Fatalf("knowledgeStarted: %v", err)
 	}
 	inv, err := startInvestigator(ctx, logger, append(investigatorTools(docs), extra...)...)
 	if err != nil {
