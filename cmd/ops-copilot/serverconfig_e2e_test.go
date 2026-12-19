@@ -15,12 +15,21 @@ func TestServerConfigurationView(t *testing.T) {
 	const (
 		path = "/api/settings/server"
 		want = `{"allowed_people":2,"allowed_domains":["example.org"],"admins":["owner@example.com"],` +
+			`"model":"claude-opus-5-5","budget":{"tokens":200000,"turns":30,"minutes":10},` +
+			`"concurrency":{"running":2,"waiting":20},` +
 			`"company_mcp":{"token_set":false,"allowed_tools":0},` +
 			`"zero_wire":{"enabled":false,"last_fetched_at":null},"display_tz":"Asia/Ho_Chi_Minh"}`
 	)
 	cfg := e2eConfig()
 	cfg.AllowedDomains = []string{"example.org"}
 	cfg.DisplayTZ = "Asia/Ho_Chi_Minh"
+	// The investigation rows (ADR 0024 decision 15); waiting is
+	// investigations.MaxWaitingRuns, passed by the wiring.
+	cfg.Model = "claude-opus-5-5"
+	cfg.InvestigationMaxTokens = 200000
+	cfg.InvestigationMaxTurns = 30
+	cfg.InvestigationMaxMinutes = 10
+	cfg.InvestigationConcurrency = 2
 	idp := newFakeIDP()
 	admin, logs := startE2E(t, cfg, openE2EDB(t), idp)
 	member := &browser{t: t, srv: admin.srv, client: admin.client, cookies: map[string]string{}}

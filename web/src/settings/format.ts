@@ -33,3 +33,18 @@ export function formatDateTime(iso: string, timeZone: string): string {
   }
   return `${formatDay(iso, zone)} ${clock.hour}:${clock.minute}`;
 }
+
+/** THIN_SPACE (U+2009) separates thousands in a token count. */
+const THIN_SPACE = "\u2009";
+
+/**
+ * formatTokens shows a token count for the Budget per run row (ADR 0024
+ * decision 15): "Nk" when a multiple of 1,000, for example "200k", else the
+ * number with a thin space between thousands, for example "150 500".
+ */
+export function formatTokens(tokens: number): string {
+  if (tokens !== 0 && tokens % 1000 === 0) {
+    return `${tokens / 1000}k`;
+  }
+  return String(tokens).replace(/\B(?=(\d{3})+(?!\d))/g, THIN_SPACE);
+}

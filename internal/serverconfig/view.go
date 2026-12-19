@@ -29,6 +29,20 @@ type View struct {
 	AllowedDomains []string
 	// Admins is ADMIN_EMAILS, normalised and sorted; never nil.
 	Admins []string
+	// Model is MODEL, the model every investigation run asks (ADR 0024
+	// decision 15).
+	Model string
+	// BudgetTokens, BudgetTurns and BudgetMinutes are the Budget per run
+	// row: INVESTIGATION_MAX_TOKENS, INVESTIGATION_MAX_TURNS and
+	// INVESTIGATION_MAX_MINUTES.
+	BudgetTokens  int64
+	BudgetTurns   int
+	BudgetMinutes int
+	// ConcurrencyRunning is INVESTIGATION_CONCURRENCY; ConcurrencyWaiting is
+	// the waiting bound of the investigation.run kind, a build constant
+	// passed to FromConfig beside the configuration (ADR 0019 decision 1).
+	ConcurrencyRunning int
+	ConcurrencyWaiting int
 	// CompanyMCPTokenSet reports whether COMPANY_MCP_TOKEN is set, the
 	// first part of the Company MCP row (ADR 0023 decision 10). The token
 	// itself is never read here (ADR 0019 decision 3).
@@ -52,13 +66,22 @@ type ZeroWireStatus interface {
 	LastFetched(ctx context.Context) (time.Time, bool, error)
 }
 
-// FromConfig returns the View of cfg. Its slices are copies, empty rather
-// than nil when the list is empty, so the answer has [] and never null.
-func FromConfig(cfg config.Config) View {
+// FromConfig returns the View of cfg. maxWaitingRuns is the waiting bound
+// of the investigation.run kind (investigations.MaxWaitingRuns), a build
+// constant passed beside the configuration (ADR 0019 decision 1). Its
+// slices are copies, empty rather than nil when the list is empty, so the
+// answer has [] and never null.
+func FromConfig(cfg config.Config, maxWaitingRuns int) View {
 	return View{
 		AllowedPeople:          len(cfg.AllowedEmails),
 		AllowedDomains:         copyList(cfg.AllowedDomains),
 		Admins:                 copyList(cfg.AdminEmails),
+		Model:                  cfg.Model,
+		BudgetTokens:           cfg.InvestigationMaxTokens,
+		BudgetTurns:            cfg.InvestigationMaxTurns,
+		BudgetMinutes:          cfg.InvestigationMaxMinutes,
+		ConcurrencyRunning:     cfg.InvestigationConcurrency,
+		ConcurrencyWaiting:     maxWaitingRuns,
 		CompanyMCPTokenSet:     cfg.CompanyMCPTokenSet(),
 		CompanyMCPAllowedTools: len(cfg.CompanyMCPTools),
 		// A bool carries no credential (ADR 0020 decision 22).

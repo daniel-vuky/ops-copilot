@@ -31,6 +31,15 @@ func (m apiMux) HandleAPI(pattern string, h http.Handler) { m.mux.Handle(pattern
 // testTZ is the DISPLAY_TZ of the tests that do not use a sentinel.
 const testTZ = "Asia/Ho_Chi_Minh"
 
+// testMaxWaiting is the waiting bound the tests pass to FromConfig beside
+// the configuration, as cmd/ops-copilot passes investigations.MaxWaitingRuns.
+const testMaxWaiting = 20
+
+// emptyInvestigationRows are the Model, Budget per run and Concurrency
+// members of the answer for an empty config.Config and testMaxWaiting.
+const emptyInvestigationRows = `"model":"","budget":{"tokens":0,"turns":0,"minutes":0},` +
+	`"concurrency":{"running":0,"waiting":20},`
+
 // lastFetched is the last Zero Wire fetch the fake port reports.
 var lastFetched = time.Date(2026, 12, 10, 23, 0, 7, 0, time.UTC)
 
@@ -95,6 +104,14 @@ var rowFields = map[string]row{
 	"CompanyMCPToken": {member: "company_mcp", verbatim: false},
 	"CompanyMCPTools": {member: "company_mcp", verbatim: false},
 	"ZeroWireEnabled": {member: "zero_wire", verbatim: true},
+	// The Model, Budget per run and Concurrency rows show their values as
+	// they are (ADR 0024 decision 15). The waiting bound is a build
+	// constant, not a field.
+	"Model":                    {member: "model", verbatim: true},
+	"InvestigationMaxTokens":   {member: "budget", verbatim: true},
+	"InvestigationMaxTurns":    {member: "budget", verbatim: true},
+	"InvestigationMaxMinutes":  {member: "budget", verbatim: true},
+	"InvestigationConcurrency": {member: "concurrency", verbatim: true},
 	// DisplayTZ is the expected member of ADR 0019 decision 2, added with
 	// the first row that holds a time (ADR 0020 decision 22).
 	"DisplayTZ": {member: "display_tz", verbatim: true},
@@ -185,7 +202,7 @@ func TestAnswerHoldsOnlyTheRows(t *testing.T) {
 	sentinels["AdminEmails"] = cfg.AdminEmails
 
 	zw := &fakeStatus{at: lastFetched, ok: true}
-	rec, _ := serveWith(t, serverconfig.FromConfig(cfg), zw, cfg.DisplayTZ, http.MethodGet)
+	rec, _ := serveWith(t, serverconfig.FromConfig(cfg, testMaxWaiting), zw, cfg.DisplayTZ, http.MethodGet)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d, want 200; body %s", rec.Code, rec.Body)
 	}
@@ -208,7 +225,17 @@ func TestAnswerHoldsOnlyTheRows(t *testing.T) {
 		AllowedPeople  int      `json:"allowed_people"`
 		AllowedDomains []string `json:"allowed_domains"`
 		Admins         []string `json:"admins"`
-		CompanyMCP     struct {
+		Model          string   `json:"model"`
+		Budget         struct {
+			Tokens  int64 `json:"tokens"`
+			Turns   int   `json:"turns"`
+			Minutes int   `json:"minutes"`
+		} `json:"budget"`
+		Concurrency struct {
+			Running int `json:"running"`
+			Waiting int `json:"waiting"`
+		} `json:"concurrency"`
+		CompanyMCP struct {
 			TokenSet     bool `json:"token_set"`
 			AllowedTools int  `json:"allowed_tools"`
 		} `json:"company_mcp"`
@@ -229,6 +256,18 @@ func TestAnswerHoldsOnlyTheRows(t *testing.T) {
 	}
 	if !answer.CompanyMCP.TokenSet || answer.CompanyMCP.AllowedTools != len(cfg.CompanyMCPTools) {
 		t.Errorf("company_mcp = %+v, want token set and %d tools", answer.CompanyMCP, len(cfg.CompanyMCPTools))
+	}
+	if answer.Model != cfg.Model {
+		t.Errorf("model = %q, want %q", answer.Model, cfg.Model)
+	}
+	if answer.Budget.Tokens != cfg.InvestigationMaxTokens || answer.Budget.Turns != cfg.InvestigationMaxTurns ||
+		answer.Budget.Minutes != cfg.InvestigationMaxMinutes {
+		t.Errorf("budget = %+v, want %d tokens, %d turns, %d min", answer.Budget,
+			cfg.InvestigationMaxTokens, cfg.InvestigationMaxTurns, cfg.InvestigationMaxMinutes)
+	}
+	if answer.Concurrency.Running != cfg.InvestigationConcurrency || answer.Concurrency.Waiting != testMaxWaiting {
+		t.Errorf("concurrency = %+v, want %d running, %d waiting", answer.Concurrency,
+			cfg.InvestigationConcurrency, testMaxWaiting)
 	}
 	if answer.DisplayTZ != cfg.DisplayTZ {
 		t.Errorf("display_tz = %q, want %q", answer.DisplayTZ, cfg.DisplayTZ)
@@ -260,8 +299,8 @@ func TestAnswerHoldsOnlyTheRows(t *testing.T) {
 }
 
 func TestEmptyListsAreEmptyArrays(t *testing.T) {
-	rec := serve(t, serverconfig.FromConfig(config.Config{}), http.MethodGet)
-	want := `{"allowed_people":0,"allowed_domains":[],"admins":[],` +
+	rec := serve(t, serverconfig.FromConfig(config.Config{}, testMaxWaiting), http.MethodGet)
+	want := `{"allowed_people":0,"allowed_domains":[],"admins":[],` + emptyInvestigationRows +
 		`"company_mcp":{"token_set":false,"allowed_tools":0},` +
 		`"zero_wire":{"enabled":false,"last_fetched_at":null},"display_tz":"Asia/Ho_Chi_Minh"}`
 	if got := rec.Body.String(); got != want {
@@ -278,6 +317,7 @@ func TestEmptyListsAreEmptyArrays(t *testing.T) {
 func TestNilViewListsAreEmptyArrays(t *testing.T) {
 	rec := serve(t, serverconfig.View{AllowedPeople: 2}, http.MethodGet)
 	want := `{"allowed_people":2,"allowed_domains":[],"admins":[],` +
+		`"model":"","budget":{"tokens":0,"turns":0,"minutes":0},"concurrency":{"running":0,"waiting":0},` +
 		`"company_mcp":{"token_set":false,"allowed_tools":0},` +
 		`"zero_wire":{"enabled":false,"last_fetched_at":null},"display_tz":"Asia/Ho_Chi_Minh"}`
 	if got := rec.Body.String(); got != want {
@@ -286,7 +326,7 @@ func TestNilViewListsAreEmptyArrays(t *testing.T) {
 }
 
 func TestOnlyGetAndHeadAreServed(t *testing.T) {
-	v := serverconfig.FromConfig(config.Config{AllowedEmails: []string{"a@example.com"}})
+	v := serverconfig.FromConfig(config.Config{AllowedEmails: []string{"a@example.com"}}, testMaxWaiting)
 	if rec := serve(t, v, http.MethodHead); rec.Code != http.StatusOK {
 		t.Errorf("HEAD status %d, want 200", rec.Code)
 	}
@@ -321,9 +361,46 @@ func TestCompanyMCPRow(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rec := serve(t, serverconfig.FromConfig(tt.cfg), http.MethodGet)
-			want := `{"allowed_people":0,"allowed_domains":[],"admins":[],"company_mcp":` + tt.want +
+			rec := serve(t, serverconfig.FromConfig(tt.cfg, testMaxWaiting), http.MethodGet)
+			want := `{"allowed_people":0,"allowed_domains":[],"admins":[],` + emptyInvestigationRows +
+				`"company_mcp":` + tt.want +
 				`,"zero_wire":{"enabled":false,"last_fetched_at":null},"display_tz":"Asia/Ho_Chi_Minh"}`
+			if rec.Code != http.StatusOK || rec.Body.String() != want {
+				t.Errorf("status %d, body %s; want 200 %s", rec.Code, rec.Body, want)
+			}
+		})
+	}
+}
+
+// TestInvestigationRows are the Model, Budget per run and Concurrency rows
+// of ADR 0024 decision 15, after admins and before company_mcp, in the
+// panel's order (ADR 0019 decision 1); waiting is the bound passed to
+// FromConfig.
+func TestInvestigationRows(t *testing.T) {
+	cfg := config.Config{
+		Investigator:             "cli",
+		Model:                    "claude-opus-5-5",
+		InvestigationMaxTokens:   200000,
+		InvestigationMaxTurns:    30,
+		InvestigationMaxMinutes:  10,
+		InvestigationConcurrency: 2,
+	}
+	tests := []struct {
+		name       string
+		maxWaiting int
+		wantWait   string
+	}{
+		{"the build constant", testMaxWaiting, "20"},
+		{"another bound", 7, "7"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := serve(t, serverconfig.FromConfig(cfg, tt.maxWaiting), http.MethodGet)
+			want := `{"allowed_people":0,"allowed_domains":[],"admins":[],"model":"claude-opus-5-5",` +
+				`"budget":{"tokens":200000,"turns":30,"minutes":10},` +
+				`"concurrency":{"running":2,"waiting":` + tt.wantWait + `},` +
+				`"company_mcp":{"token_set":false,"allowed_tools":0},` +
+				`"zero_wire":{"enabled":false,"last_fetched_at":null},"display_tz":"Asia/Ho_Chi_Minh"}`
 			if rec.Code != http.StatusOK || rec.Body.String() != want {
 				t.Errorf("status %d, body %s; want 200 %s", rec.Code, rec.Body, want)
 			}
@@ -335,7 +412,7 @@ func TestCompanyMCPRow(t *testing.T) {
 // values of the bool (decision 22): the port is read only when Zero Wire
 // is on; last_fetched_at is null when off, never fetched, or with no port.
 func TestZeroWireRow(t *testing.T) {
-	const rest = `{"allowed_people":0,"allowed_domains":[],"admins":[],` +
+	const rest = `{"allowed_people":0,"allowed_domains":[],"admins":[],` + emptyInvestigationRows +
 		`"company_mcp":{"token_set":false,"allowed_tools":0},"zero_wire":`
 	tests := []struct {
 		name      string
@@ -353,7 +430,7 @@ func TestZeroWireRow(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			v := serverconfig.FromConfig(config.Config{ZeroWireEnabled: tt.enabled})
+			v := serverconfig.FromConfig(config.Config{ZeroWireEnabled: tt.enabled}, testMaxWaiting)
 			if v.ZeroWireEnabled != tt.enabled {
 				t.Fatalf("FromConfig: ZeroWireEnabled = %v, want %v", v.ZeroWireEnabled, tt.enabled)
 			}
@@ -379,7 +456,7 @@ func TestZeroWireRow(t *testing.T) {
 // partial answer, and its error is logged (ADR 0019 decision 1).
 func TestZeroWirePortError(t *testing.T) {
 	zw := &fakeStatus{err: errors.New("cve: last fetched: invented store failure")}
-	v := serverconfig.FromConfig(config.Config{ZeroWireEnabled: true, AdminEmails: []string{"a@example.test"}})
+	v := serverconfig.FromConfig(config.Config{ZeroWireEnabled: true, AdminEmails: []string{"a@example.test"}}, testMaxWaiting)
 	rec, logs := serveWith(t, v, zw, testTZ, http.MethodGet)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status %d, body %s; want 500", rec.Code, rec.Body)
@@ -409,7 +486,7 @@ func TestZeroWirePortError(t *testing.T) {
 func TestZeroWirePortErrorAfterClientLeft(t *testing.T) {
 	zw := &fakeStatus{err: context.Canceled}
 	m := apiMux{mux: http.NewServeMux()}
-	httpapi.Register(m, serverconfig.FromConfig(config.Config{ZeroWireEnabled: true}), zw, testTZ)
+	httpapi.Register(m, serverconfig.FromConfig(config.Config{ZeroWireEnabled: true}, testMaxWaiting), zw, testTZ)
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	ctx, cancel := context.WithCancel(logging.WithLogger(context.Background(), logger))

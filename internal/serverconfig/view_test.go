@@ -21,7 +21,7 @@ func TestFromConfigCopiesTheRows(t *testing.T) {
 		// ZeroWireEnabled is copied as it is (ADR 0020 decision 21).
 		ZeroWireEnabled: true,
 	}
-	v := serverconfig.FromConfig(cfg)
+	v := serverconfig.FromConfig(cfg, 20)
 	if !v.CompanyMCPTokenSet || v.CompanyMCPAllowedTools != 2 {
 		t.Errorf("CompanyMCPTokenSet = %v, CompanyMCPAllowedTools = %d; want true, 2", v.CompanyMCPTokenSet, v.CompanyMCPAllowedTools)
 	}
@@ -47,7 +47,7 @@ func TestFromConfigCopiesTheRows(t *testing.T) {
 }
 
 func TestFromConfigEmptyListsAreNotNil(t *testing.T) {
-	v := serverconfig.FromConfig(config.Config{})
+	v := serverconfig.FromConfig(config.Config{}, 20)
 	if v.CompanyMCPTokenSet || v.CompanyMCPAllowedTools != 0 {
 		t.Errorf("CompanyMCPTokenSet = %v, CompanyMCPAllowedTools = %d; want false, 0", v.CompanyMCPTokenSet, v.CompanyMCPAllowedTools)
 	}
@@ -62,5 +62,29 @@ func TestFromConfigEmptyListsAreNotNil(t *testing.T) {
 	}
 	if v.Admins == nil || len(v.Admins) != 0 {
 		t.Errorf("Admins = %#v, want an empty non-nil slice", v.Admins)
+	}
+}
+
+// TestFromConfigCopiesTheInvestigationRows: the Model, Budget per run and
+// Concurrency rows copy the five values of config.Config and take the
+// waiting bound from the argument, a build constant (ADR 0019 decision 1,
+// ADR 0024 decision 15).
+func TestFromConfigCopiesTheInvestigationRows(t *testing.T) {
+	cfg := config.Config{
+		Model:                    "claude-opus-5-5",
+		InvestigationMaxTokens:   200000,
+		InvestigationMaxTurns:    30,
+		InvestigationMaxMinutes:  10,
+		InvestigationConcurrency: 2,
+	}
+	v := serverconfig.FromConfig(cfg, 7)
+	if v.Model != "claude-opus-5-5" {
+		t.Errorf("Model = %q, want claude-opus-5-5", v.Model)
+	}
+	if v.BudgetTokens != 200000 || v.BudgetTurns != 30 || v.BudgetMinutes != 10 {
+		t.Errorf("budget = %d tokens, %d turns, %d min; want 200000, 30, 10", v.BudgetTokens, v.BudgetTurns, v.BudgetMinutes)
+	}
+	if v.ConcurrencyRunning != 2 || v.ConcurrencyWaiting != 7 {
+		t.Errorf("concurrency = %d running, %d waiting; want 2, 7", v.ConcurrencyRunning, v.ConcurrencyWaiting)
 	}
 }
