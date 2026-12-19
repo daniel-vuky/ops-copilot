@@ -302,6 +302,98 @@ func TestRestoreBackup(t *testing.T) {
 	}
 }
 
+// TestRetentionReadsStoreSnapshotNames ties the name the store gives a
+// pre-migration snapshot (ADR 0005 decision 3) to the name the backup job
+// parses for retention (ADR 0005 decision 4, ADR 0025 decision 6): a real
+// snapshot is deleted 15 days after its name time and kept 13 days after.
+func TestRetentionReadsStoreSnapshotNames(t *testing.T) {
+	written := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	v1 := notesMigrations()
+	v2 := notesMigrations()
+	v2["0002_tags.sql"] = &fstest.MapFile{Data: []byte("CREATE TABLE tags (name TEXT NOT NULL) STRICT;")}
+
+	for _, tc := range []struct {
+		name  string
+		after time.Duration
+		kept  bool
+	}{
+		{name: "15 days later deleted", after: 15 * 24 * time.Hour, kept: false},
+		{name: "13 days later kept", after: 13 * 24 * time.Hour, kept: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			db, err := sqlite.Open(t.Context(), sqlite.Options{
+				Dir: dataDir, Migrations: v1, Clock: fixedClock(written.Add(-time.Hour)),
+			})
+			if err != nil {
+				t.Fatalf("open at v1: %v", err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatalf("close at v1: %v", err)
+			}
+			db, err = sqlite.Open(t.Context(), sqlite.Options{
+				Dir: dataDir, Migrations: v2, Clock: fixedClock(written),
+			})
+			if err != nil {
+				t.Fatalf("open at v2: %v", err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+
+			snapDir := filepath.Join(dataDir, "snapshots")
+			snap := storeSnapshot(t, snapDir, "pre-migration-v1-to-v2-")
+
+			// As at start, blobfs.New makes uploads/ before the first backup.
+			if _, err := blobfs.New(dataDir); err != nil {
+				t.Fatalf("blobfs.New: %v", err)
+			}
+			files, err := localfs.New(dataDir)
+			if err != nil {
+				t.Fatalf("localfs.New: %v", err)
+			}
+			now := written.Add(tc.after)
+			svc, err := backup.New(backup.Deps{
+				Snapshots: db, Files: files, Clock: fixedClock(now), Location: time.UTC,
+			})
+			if err != nil {
+				t.Fatalf("backup.New: %v", err)
+			}
+			period := time.Date(now.Year(), now.Month(), now.Day(), 3, 0, 0, 0, time.UTC)
+			job := jobs.Job{ID: 1, Kind: backup.KindBackup, Attempt: 1, MaxAttempts: 3, PeriodAt: &period}
+			if err := svc.BackupKind().Handler(t.Context(), job); err != nil {
+				t.Fatalf("backup handler: %v", err)
+			}
+
+			_, err = os.Lstat(filepath.Join(snapDir, snap))
+			switch {
+			case tc.kept && err != nil:
+				t.Errorf("snapshot %s: want kept, lstat err = %v", snap, err)
+			case !tc.kept && !errors.Is(err, fs.ErrNotExist):
+				t.Errorf("snapshot %s: want deleted, lstat err = %v", snap, err)
+			}
+		})
+	}
+}
+
+// storeSnapshot returns the name of the one regular file in dir whose name
+// starts with prefix: a snapshot the store wrote.
+func storeSnapshot(t *testing.T, dir, prefix string) string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	var found []string
+	for _, e := range entries {
+		if e.Type().IsRegular() && strings.HasPrefix(e.Name(), prefix) {
+			found = append(found, e.Name())
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("snapshots starting %q in %s = %q, want one", prefix, dir, found)
+	}
+	return found[0]
+}
+
 // restoreByTheDoc restores backups/<name> into dataDir by steps 2 to 4 of
 // docs/restore-a-backup.md. Steps 1 and 5 (stop and start the container)
 // are the caller's close and reopen.

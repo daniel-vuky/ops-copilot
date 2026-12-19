@@ -3,12 +3,14 @@ package main
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -220,13 +222,22 @@ func userVersion(t *testing.T, db *sql.DB) int {
 
 // TestScrubJobErrorKeepsBackupReason checks that a backup's stored job
 // error keeps its step and reason through the scheduler's scrub (ADR 0025
-// decision 8); the file hash may be redacted.
+// decision 8); the file hash may be redacted. The input has the shape the
+// backup service gives a cross-device link failure: run.go's step prefix
+// around localfs's linkError around the system error.
 func TestScrubJobErrorKeepsBackupReason(t *testing.T) {
+	const name = "20261219T200000Z"
 	hash := "ab" + strings.Repeat("0123456789abcdef", 4)[:62]
-	in := "backup 20261219T200000Z: link uploads: link /data/uploads/ab/" + hash +
-		" /data/backups/20261219T200000Z.tmp/uploads/ab/" + hash + ": invalid cross-device link"
+	from := "/data/uploads/ab/" + hash
+	to := "/data/backups/" + name + backup.TmpSuffix + "/uploads/ab/" + hash
+	linkErr := fmt.Errorf("localfs: link %s to %s: backups and uploads are on different filesystems: %w",
+		from, to, syscall.EXDEV)
+	in := fmt.Errorf("backup %s: %s: %w", name, "link uploads", linkErr).Error()
 	got := scrubJobError(in)
-	for _, want := range []string{"backup 20261219T200000Z: link uploads: ", "invalid cross-device link"} {
+	for _, want := range []string{
+		"backup " + name + ": link uploads: ",
+		"backups and uploads are on different filesystems",
+	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("scrubJobError(%q) = %q, want it to hold %q", in, got, want)
 		}
