@@ -185,6 +185,24 @@ type Config struct {
 	// company tool that names the repository. It is never "" when
 	// CompanyMCPTools has a name.
 	CompanyMCPRepoArg string
+	// Investigator is INVESTIGATOR: "cli", "api", or "" for no investigator
+	// (ADR 0024 decision 3).
+	Investigator string
+	// Model is MODEL, the model every run asks; default "claude-opus-5-5"
+	// (ADR 0024 decision 3).
+	Model string
+	// InvestigationConcurrency is INVESTIGATION_CONCURRENCY: how many runs
+	// may run at once, 1 to 4, default 2 (ADR 0024 decision 4).
+	InvestigationConcurrency int
+	// InvestigationMaxTokens is INVESTIGATION_MAX_TOKENS: the token budget
+	// of one run, 1,000 to 2,000,000, default 200,000 (ADR 0024 decision 4).
+	InvestigationMaxTokens int64
+	// InvestigationMaxTurns is INVESTIGATION_MAX_TURNS: the turn budget of
+	// one run, 1 to 200, default 30 (ADR 0024 decision 4).
+	InvestigationMaxTurns int
+	// InvestigationMaxMinutes is INVESTIGATION_MAX_MINUTES: the time budget
+	// of one run in minutes, 1 to 60, default 10 (ADR 0024 decision 4).
+	InvestigationMaxMinutes int
 }
 
 // VarError reports one environment variable with a bad value.
@@ -210,7 +228,9 @@ func (e *VarError) Error() string {
 // SMTP_PASSWORD, SMTP_FROM, GOOGLE_CHAT_WEBHOOK_URL, ZERO_WIRE_ENABLED,
 // NEW_RELIC_USER_API_KEY, NEW_RELIC_ACCOUNT_ID, NEW_RELIC_REGION,
 // COMPANY_MCP_URL, COMPANY_MCP_TOKEN, COMPANY_MCP_TOOLS,
-// COMPANY_MCP_REPO_ARG.
+// COMPANY_MCP_REPO_ARG, INVESTIGATOR, MODEL, INVESTIGATION_CONCURRENCY,
+// INVESTIGATION_MAX_TOKENS, INVESTIGATION_MAX_TURNS,
+// INVESTIGATION_MAX_MINUTES.
 func Load(getenv func(string) string) (Config, error) {
 	var (
 		cfg  Config
@@ -268,6 +288,7 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	errs = append(errs, parseNewRelic(getenv, &cfg)...)
 	errs = append(errs, parseCompanyMCP(getenv, &cfg)...)
+	errs = append(errs, parseInvestigation(getenv, &cfg)...)
 
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
@@ -281,6 +302,8 @@ func Load(getenv func(string) string) (Config, error) {
 // SMTP or Chat value is logged, and New Relic the same way, without its key,
 // account or region. The company MCP appears as whether it is configured and
 // how many tools are allowed, without its URL, token, tool names or argument.
+// The investigator appears as its mode ("off" when there is none), its model
+// and how many runs may run at once; the run budgets are left out.
 // A future secret field must be a Secret.
 func (c Config) LogAttrs() []slog.Attr {
 	return []slog.Attr{
@@ -302,6 +325,9 @@ func (c Config) LogAttrs() []slog.Attr {
 		slog.Bool("new_relic_configured", c.NewRelicConfigured()),
 		slog.Bool("company_mcp_configured", c.CompanyMCPConfigured()),
 		slog.Int("company_mcp_tools", len(c.CompanyMCPTools)),
+		slog.String("investigator", c.logInvestigator()),
+		slog.String("model", c.Model),
+		slog.Int("investigation_concurrency", c.InvestigationConcurrency),
 	}
 }
 
