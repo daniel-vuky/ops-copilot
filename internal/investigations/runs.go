@@ -164,6 +164,14 @@ type Finish struct {
 	Report *Report
 	// BudgetSummary, when Report is nil and the provisional finding is
 	// not NULL, becomes the summary.
+	//
+	// The provisional finding is then kept as stored: the raw latest text,
+	// cleaned, filtered and cut, never run through ParseReport. The check
+	// step, the failure hook and Stop end a run this way. The end step
+	// instead passes a Report built by PartialReport, which parses the
+	// text and may yield the model's own summary and fix (ADR 0024 §13).
+	// So the same text can give a different stored report depending on
+	// which path ended the run.
 	BudgetSummary string
 }
 

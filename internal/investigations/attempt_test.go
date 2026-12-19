@@ -846,6 +846,22 @@ func TestAttemptChecks(t *testing.T) {
 		wantFinal(t, e.mustRun(t, run.ID), investigations.RunFailed, investigations.ReasonInvestigatorOff)
 	})
 
+	t.Run("no investigator clears an earlier finding", func(t *testing.T) {
+		t.Parallel()
+		e := newAttemptEnv(t)
+		_, run := e.openWithRun(t, "check-off-finding", "Disk full")
+		e.setSpend(t, run.ID, investigations.Spend{Tokens: 5, Turns: 1}, "earlier finding")
+		svc := e.service(t, nil, func(d *investigations.RunServiceDeps) { d.ToolRuns, d.Tools = nil, nil })
+		if err := handle(t.Context(), svc, run, 2); err != nil {
+			t.Fatalf("handle: %v", err)
+		}
+		got := e.mustRun(t, run.ID)
+		wantFinal(t, got, investigations.RunFailed, investigations.ReasonInvestigatorOff)
+		if got.Report != (investigations.Report{}) {
+			t.Errorf("report = %+v, want every report column cleared", got.Report)
+		}
+	})
+
 	t.Run("second call on a final run", func(t *testing.T) {
 		t.Parallel()
 		e := newAttemptEnv(t)
@@ -953,7 +969,13 @@ func TestAttemptRetry(t *testing.T) {
 			if err := handle(t.Context(), svc, run, 1); err != nil {
 				t.Fatalf("handle = %v, want nil", err)
 			}
-			wantFinal(t, e.mustRun(t, run.ID), investigations.RunFailed, tc.reason)
+			got := e.mustRun(t, run.ID)
+			wantFinal(t, got, investigations.RunFailed, tc.reason)
+			// Only budget and stopped ends keep a partial finding (ADR 0024
+			// §12.5): the provisional finding "first" is cleared.
+			if got.Report != (investigations.Report{}) {
+				t.Errorf("report = %+v, want every report column cleared", got.Report)
+			}
 		})
 	}
 
@@ -969,6 +991,43 @@ func TestAttemptRetry(t *testing.T) {
 		}
 		wantFinal(t, e.mustRun(t, run.ID), investigations.RunFailed, investigations.ReasonInvestigatorFailed)
 	})
+
+	// A final text that is empty or only white space, after a turn that
+	// left a provisional finding, fails with investigator_failed and clears
+	// the report columns.
+	for _, tc := range []struct {
+		name  string
+		final bool
+		text  string
+	}{
+		{"empty text after a provisional finding", false, ""},
+		{"white space final text", true, " \n\t  \r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := newAttemptEnv(t)
+			_, run := e.openWithRun(t, "retry-"+tc.name, "Disk full")
+			inv := investigatorFunc(func(ctx context.Context, req investigations.Request) (investigations.Outcome, error) {
+				if err := req.Turn(ctx, investigations.TurnReport{Usage: investigations.Usage{Output: 2}, Text: "A first look."}); err != nil {
+					return investigations.Outcome{}, err
+				}
+				if tc.final {
+					if err := req.Turn(ctx, investigations.TurnReport{Usage: investigations.Usage{Output: 1}, Final: true, Text: tc.text}); err != nil {
+						return investigations.Outcome{}, err
+					}
+				}
+				return investigations.Outcome{Text: tc.text}, nil
+			})
+			if err := handle(t.Context(), e.service(t, inv), run, 1); err != nil {
+				t.Fatalf("handle = %v, want nil", err)
+			}
+			got := e.mustRun(t, run.ID)
+			wantFinal(t, got, investigations.RunFailed, investigations.ReasonInvestigatorFailed)
+			if got.Report != (investigations.Report{}) {
+				t.Errorf("report = %+v, want every report column cleared", got.Report)
+			}
+		})
+	}
 }
 
 // openWithPayload opens investigation name with a first event holding
