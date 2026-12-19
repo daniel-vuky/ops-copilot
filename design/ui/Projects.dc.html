@@ -44,8 +44,8 @@
           <div class="card-b" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 14px;">
             <label class="field"><span>Name</span><input class="input" value="atlas-storefront"></label>
             <label class="field"><span>Report recipients <span class="tag" style="margin-left: 4px;">Admin only</span></span>
-              <sc-if value="{{isAdmin}}" hint-placeholder-val="{{true}}"><input class="input" value="khoa.le@smartosc.com, linh.pham@smartosc.com"></sc-if>
-              <sc-if value="{{notAdmin}}" hint-placeholder-val="{{false}}"><input class="input" value="khoa.le@smartosc.com, linh.pham@smartosc.com" readonly></sc-if>
+              <sc-if value="{{isAdmin}}" hint-placeholder-val="{{true}}"><input class="input" value="khoa@example.test, linh@example.test"></sc-if>
+              <sc-if value="{{notAdmin}}" hint-placeholder-val="{{false}}"><input class="input" value="khoa@example.test, linh@example.test" readonly></sc-if>
               <span class="hint">Allowlisted emails only.</span></label>
             <label class="field"><span>New Relic apps</span><input class="input mono" value="checkout-api, storefront-web, catalog-api"><span class="hint">Alerts from these apps open investigations here.</span></label>
             <label class="field"><span>Azure resource groups</span><input class="input mono" value="rg-atlas-prod"></label>
