@@ -452,6 +452,61 @@ describe("Projects editor", () => {
     expect(within(form).getByRole("status")).toBeEmptyDOMElement();
   });
 
+  it("moves focus to a refused field that another field's Enter submitted, and says nothing more", async () => {
+    serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "PUT /api/projects/2": () =>
+        errorBody(
+          409,
+          "duplicate",
+          'New Relic app "PAY-API" already belongs to project "nova-payments" (test)',
+          "newrelic_apps",
+          "PAY-API",
+        ),
+    });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    const apps = field(form, /^New Relic apps/);
+    const name = field(form, /^Name/);
+    await user.clear(name);
+    await user.type(name, "nova-renamed{Enter}");
+
+    await waitFor(() => expect(apps).toHaveAttribute("aria-invalid", "true"));
+    expect(apps).toHaveFocus();
+    expect(within(form).getByRole("status")).toBeEmptyDOMElement();
+  });
+
+  it("announces a refused field that already has focus in the status line", async () => {
+    const sent = serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "PUT /api/projects/2": () =>
+        errorBody(
+          409,
+          "duplicate",
+          'project name "nova-payments" is taken by project "nova-payments" (test)',
+          "name",
+          "nova-payments",
+        ),
+    });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^Repositories/), "{Enter}commerce/other");
+    const name = field(form, /^Name/);
+    await user.clear(name);
+    await user.type(name, "nova-payments{Enter}");
+
+    await waitFor(() => expect(name).toHaveAttribute("aria-invalid", "true"));
+    expect(name).toHaveFocus();
+    expect(within(form).getByRole("status").textContent).toBe(
+      'Not saved: name, New Relic apps and resource groups; repositories. project name "nova-payments" is taken by project "nova-payments" (test)',
+    );
+    expect(writes(sent).map((s) => s.url)).toEqual(["/api/projects/2"]);
+  });
+
   it("shows a refused recipient next to the recipients field", async () => {
     serve({
       "GET /api/projects/2": () => json(200, project()),
@@ -807,6 +862,7 @@ describe("New project", () => {
     await user.click(within(form).getByRole("button", { name: "Create" }));
 
     await waitFor(() => expect(router.state.location.search).toBe("?project=7"));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
     const next = await screen.findByRole("form", { name: "nova-payments · where to look" });
     expect(within(next).getByText("Project created.")).toBeInTheDocument();
     expect(writes(sent)).toEqual([
@@ -877,6 +933,284 @@ describe("New project", () => {
 
     await waitFor(() => expect(name).toHaveAttribute("aria-invalid", "true"));
     expect(name).toHaveAccessibleDescription(/is taken by project "atlas"/);
+  });
+
+  it("announces a taken name in the status line when Enter submitted it from the name field", async () => {
+    serve({
+      "POST /api/projects": () =>
+        errorBody(409, "duplicate", 'project name "Atlas" is taken by project "atlas"', "name", "Atlas"),
+    });
+    renderProjects("/projects?project=new", member);
+    const user = userEvent.setup();
+
+    const form = await editor();
+    const name = field(form, /^Name/);
+    await user.type(name, "Atlas{Enter}");
+
+    await waitFor(() => expect(name).toHaveAttribute("aria-invalid", "true"));
+    expect(name).toHaveFocus();
+    expect(within(form).getByRole("status").textContent).toBe(
+      'project name "Atlas" is taken by project "atlas"',
+    );
+  });
+});
+
+describe("Unsaved edits", () => {
+  /** routes answer both projects, plus extra. */
+  function routes(extra: Record<string, Handler> = {}): Record<string, Handler> {
+    return {
+      "GET /api/projects/2": () => json(200, project()),
+      "GET /api/projects/1": () => json(200, unassigned),
+      ...extra,
+    };
+  }
+
+  /** listLink finds a project's link in the list. */
+  function listLink(name: RegExp) {
+    return within(listCard()).findByRole("link", { name });
+  }
+
+  /** dialog finds the discard confirmation. */
+  function dialog() {
+    return screen.findByRole("alertdialog", { name: "Discard unsaved edits?" });
+  }
+
+  /** beforeUnload dispatches a cancelable beforeunload and says whether it was cancelled. */
+  function beforeUnload() {
+    const before = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(before);
+    return before.defaultPrevented;
+  }
+
+  it("asks before another project drops unsaved edits, and Cancel or Escape keeps them", async () => {
+    const sent = serve(routes());
+    const router = renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^Name/), "-2");
+    await user.click(await listLink(/Unassigned/));
+
+    const confirm = await dialog();
+    expect(confirm).toHaveAccessibleDescription(
+      "Your edits to atlas-storefront are not saved. If you leave, they are lost.",
+    );
+    expect(within(confirm).getByRole("button", { name: "Cancel" })).toHaveFocus();
+    expect(router.state.location.search).toBe("?project=2");
+
+    await user.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(router.state.location.search).toBe("?project=2");
+    expect(field(form, /^Name/)).toHaveValue("atlas-storefront-2");
+    expect(screen.getByRole("heading", { name: "atlas-storefront · where to look" })).toHaveFocus();
+
+    await user.click(await listLink(/Unassigned/));
+    await dialog();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(router.state.location.search).toBe("?project=2");
+    expect(sent.some((s) => s.url === "/api/projects/1")).toBe(false);
+  });
+
+  it("drops the edits and opens the other project once the admin confirms", async () => {
+    serve(routes());
+    const router = renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^Name/), "-2");
+    await user.click(await listLink(/Unassigned/));
+    await user.click(within(await dialog()).getByRole("button", { name: "Discard edits" }));
+
+    await waitFor(() => expect(router.state.location.search).toBe("?project=1"));
+    expect(await screen.findByRole("form", { name: "Unassigned · where to look" })).toBeInTheDocument();
+    expect(await listLink(/Unassigned/)).toHaveFocus();
+  });
+
+  it("answers a new blocked move that comes before a Cancel has rendered", async () => {
+    serve(routes());
+    const router = renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^Name/), "-2");
+    await user.click(await listLink(/Unassigned/));
+    const cancel = within(await dialog()).getByRole("button", { name: "Cancel" });
+    await act(async () => {
+      fireEvent.click(cancel);
+      await router.navigate("/projects?project=1");
+    });
+    expect(router.state.location.search).toBe("?project=2");
+
+    await user.click(within(await dialog()).getByRole("button", { name: "Discard edits" }));
+    await waitFor(() => expect(router.state.location.search).toBe("?project=1"));
+  });
+
+  it("answers a blocked move once, at the first of several clicks in the same tick", async () => {
+    serve(routes());
+    const router = renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^Name/), "-2");
+    await user.click(await listLink(/Unassigned/));
+    const cancel = within(await dialog()).getByRole("button", { name: "Cancel" });
+    act(() => {
+      fireEvent.click(cancel);
+      fireEvent.click(cancel);
+    });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(router.state.location.search).toBe("?project=2");
+
+    await user.click(await listLink(/Unassigned/));
+    const again = await dialog();
+    const discard = within(again).getByRole("button", { name: "Discard edits" });
+    const cancelAgain = within(again).getByRole("button", { name: "Cancel" });
+    // The first answer wins: neither a second Discard nor a Cancel after it
+    // answers the blocker again.
+    act(() => {
+      fireEvent.click(discard);
+      fireEvent.click(discard);
+      fireEvent.click(cancelAgain);
+    });
+    await waitFor(() => expect(router.state.location.search).toBe("?project=1"));
+    expect(router.state.historyAction).toBe("PUSH");
+  });
+
+  it("asks before New project and before another page drop unsaved edits", async () => {
+    serve(routes());
+    const router = renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^New Relic apps/), "{Enter}pay-api");
+    await user.click(within(listCard()).getByRole("button", { name: "New project" }));
+    const confirm = await dialog();
+    expect(router.state.location.search).toBe("?project=2");
+    await user.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+
+    await act(async () => {
+      await router.navigate("/settings");
+    });
+    expect(await dialog()).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/projects");
+  });
+
+  it("asks before Back drops unsaved edits", async () => {
+    serve(routes());
+    const router = renderProjects("/projects?project=1");
+    const user = userEvent.setup();
+
+    await screen.findByRole("form", { name: "Unassigned · where to look" });
+    await user.click(await listLink(/atlas-storefront/));
+    const form = await screen.findByRole("form", { name: "atlas-storefront · where to look" });
+    await user.type(field(form, /^Name/), "-2");
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    const confirm = await dialog();
+    expect(router.state.location.search).toBe("?project=2");
+
+    await user.click(within(confirm).getByRole("button", { name: "Discard edits" }));
+    await waitFor(() => expect(router.state.location.search).toBe("?project=1"));
+  });
+
+  it("does not ask for the project's own link, and keeps the text", async () => {
+    serve(routes());
+    const router = renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^Name/), "-2");
+    await user.click(await listLink(/atlas-storefront/));
+
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(router.state.location.search).toBe("?project=2");
+    expect(field(form, /^Name/)).toHaveValue("atlas-storefront-2");
+  });
+
+  it("still asks after a refused save", async () => {
+    serve(
+      routes({
+        "PUT /api/projects/2": () =>
+          errorBody(409, "duplicate", 'project name "x" is taken by project "y" (test)', "name", "x"),
+      }),
+    );
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^Name/), "-2");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(field(form, /^Name/)).toHaveAttribute("aria-invalid", "true"));
+    await user.click(await listLink(/Unassigned/));
+
+    expect(await dialog()).toBeInTheDocument();
+  });
+
+  it("asks before leaving a new project that has typed text", async () => {
+    serve(routes());
+    const router = renderProjects("/projects?project=new");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^Name/), "nova");
+    await user.click(await listLink(/atlas-storefront/));
+
+    expect(await dialog()).toHaveAccessibleDescription(
+      "This project has not been created. If you leave, what you typed is lost.",
+    );
+    expect(router.state.location.search).toBe("?project=new");
+  });
+
+  it("does not ask without edits, for blank lines alone, or once the edits are saved", async () => {
+    serve(routes({ "PUT /api/projects/2": () => json(200, project({ name: "atlas-storefront-2" })) }));
+    const router = renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^New Relic apps/), "{Enter}");
+    await user.click(await listLink(/Unassigned/));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await waitFor(() => expect(router.state.location.search).toBe("?project=1"));
+
+    await act(async () => {
+      await router.navigate("/projects?project=2");
+    });
+    const again = await screen.findByRole("form", { name: "atlas-storefront · where to look" });
+    await user.type(field(again, /^Name/), "-2");
+    await user.click(within(again).getByRole("button", { name: "Save" }));
+    await within(again).findByText("Saved.");
+    await user.click(await listLink(/Unassigned/));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await waitFor(() => expect(router.state.location.search).toBe("?project=1"));
+  });
+
+  it("does not ask in-app while a save is in flight, but a reload still asks", async () => {
+    serve(routes({ "PUT /api/projects/2": () => never() }));
+    const router = renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^Name/), "-2");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+    expect(beforeUnload()).toBe(true);
+    await user.click(await listLink(/Unassigned/));
+
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await waitFor(() => expect(router.state.location.search).toBe("?project=1"));
+  });
+
+  it("asks the browser before a reload drops unsaved edits", async () => {
+    serve(routes());
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    expect(beforeUnload()).toBe(false);
+    await user.type(field(form, /^Name/), "-2");
+    expect(beforeUnload()).toBe(true);
   });
 });
 

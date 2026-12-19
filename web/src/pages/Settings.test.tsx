@@ -2,7 +2,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   ApiKey,
   ApiKeysResponse,
@@ -17,6 +17,7 @@ import type {
 } from "../api/types";
 import { meQueryKey, queryClient } from "../app/queryClient";
 import { UserProvider } from "../auth/UserContext";
+import { resetMissed } from "../settings/missedWebhooks";
 import { json, mockFetch, never, testMe } from "../test/fetch";
 import { Settings } from "./Settings";
 
@@ -256,6 +257,15 @@ async function sourceRow(name: string) {
   return li;
 }
 
+/**
+ * enabledButton is the named button of the Webhooks panel once it is enabled:
+ * a panel left with a request in flight refetches the list when it settles.
+ */
+async function enabledButton(name: string) {
+  await waitFor(() => expect(within(hooksPanel()).getByRole("button", { name })).toBeEnabled());
+  return within(hooksPanel()).getByRole("button", { name });
+}
+
 /** queryCacheText is everything the query cache holds, as text. */
 function queryCacheText(): string {
   return JSON.stringify(queryClient.getQueryCache().getAll().map((q) => q.state.data));
@@ -272,6 +282,10 @@ function cachedText(): string {
 }
 
 describe("Settings webhooks", () => {
+  afterEach(() => {
+    resetMissed();
+  });
+
   it("shows each source: not set with Create, or the masked path, last accepted time and Rotate token", async () => {
     serve();
     renderSettings();
@@ -346,14 +360,20 @@ describe("Settings webhooks", () => {
     expect(create).toHaveFocus();
   });
 
-  it("drops the URL of an answer that arrives after the panel has gone", async () => {
+  it("drops the URL of a create answered after the panel has gone, says so on return, and the next create clears the note", async () => {
     const user = userEvent.setup();
     let answer: (res: Response) => void = () => {};
+    let posts = 0;
     serve({
-      "POST /api/webhooks/newrelic": () =>
-        new Promise<Response>((resolve) => {
-          answer = resolve;
-        }),
+      "POST /api/webhooks/newrelic": () => {
+        posts += 1;
+        if (posts === 1) {
+          return new Promise<Response>((resolve) => {
+            answer = resolve;
+          });
+        }
+        return json(200, { url: newURL });
+      },
     });
     const errors = vi.spyOn(console, "error");
     const view = renderSettings();
@@ -371,6 +391,160 @@ describe("Settings webhooks", () => {
     expect(cachedText()).not.toContain("Zm9v");
     expect(errors).not.toHaveBeenCalled();
     errors.mockRestore();
+
+    renderSettings();
+    expect(await within(hooksPanel()).findByRole("alert")).toHaveTextContent(
+      "The New Relic webhook URL was created after you left Settings, so it was not shown. Rotate its token to get a URL.",
+    );
+    expect(document.body.innerHTML).not.toContain("Zm9v");
+
+    await user.click(await enabledButton("Create New Relic webhook URL"));
+    expect(within(hooksPanel()).queryByText(/after you left Settings/)).toBeNull();
+    const dialog = await screen.findByRole("dialog", { name: "New Relic webhook URL" });
+    expect(within(dialog).getByText(newURL)).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Done" }));
+  });
+
+  it("says at once, in a panel reopened before the answer, that a rotate after leaving stopped the old URL", async () => {
+    const user = userEvent.setup();
+    let answer: (res: Response) => void = () => {};
+    let posts = 0;
+    serve({
+      "POST /api/webhooks/azure": () => {
+        posts += 1;
+        if (posts === 1) {
+          return new Promise<Response>((resolve) => {
+            answer = resolve;
+          });
+        }
+        return json(200, { url: rotatedURL });
+      },
+    });
+    const view = renderSettings();
+
+    const az = await sourceRow("Azure Monitor");
+    await user.click(within(az).getByRole("button", { name: "Rotate Azure Monitor token" }));
+    view.unmount();
+    renderSettings();
+    await sourceRow("Azure Monitor");
+    await act(async () => {
+      answer(json(200, { url: rotatedURL }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    expect(await within(hooksPanel()).findByRole("alert")).toHaveTextContent(
+      "The Azure Monitor token was rotated after you left Settings, so the new URL was not shown and the old URL has stopped working. Rotate its token again to get a URL.",
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.body.innerHTML).not.toContain("dGVzdC1v");
+
+    await user.click(await enabledButton("Rotate Azure Monitor token"));
+    expect(within(hooksPanel()).queryByText(/after you left Settings/)).toBeNull();
+    const dialog = await screen.findByRole("dialog", { name: "New Azure Monitor webhook URL" });
+    expect(within(dialog).getByText(rotatedURL)).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Done" }));
+  });
+
+  it("says on return why a create that failed after leaving may have set a token", async () => {
+    const user = userEvent.setup();
+    let fail: (err: unknown) => void = () => {};
+    let posts = 0;
+    serve({
+      "POST /api/webhooks/newrelic": () => {
+        posts += 1;
+        if (posts === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            fail = reject;
+          });
+        }
+        return json(200, { url: newURL });
+      },
+    });
+    const view = renderSettings();
+
+    const nr = await sourceRow("New Relic");
+    await user.click(within(nr).getByRole("button", { name: "Create New Relic webhook URL" }));
+    view.unmount();
+    await act(async () => {
+      fail(new TypeError("network down (test)"));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    renderSettings();
+    expect(await within(hooksPanel()).findByRole("alert")).toHaveTextContent(
+      "After you left Settings: Could not create the New Relic URL: The server could not be reached. If it now shows as set, rotate its token to get a URL.",
+    );
+
+    await user.click(await enabledButton("Create New Relic webhook URL"));
+    expect(within(hooksPanel()).queryByText(/after you left Settings/i)).toBeNull();
+    const dialog = await screen.findByRole("dialog", { name: "New Relic webhook URL" });
+    expect(within(dialog).getByText(newURL)).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Done" }));
+  });
+
+  it("keeps one source's note through another source's create, and Dismiss removes it", async () => {
+    const user = userEvent.setup();
+    let answer: (res: Response) => void = () => {};
+    serve({
+      "POST /api/webhooks/azure": () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve;
+        }),
+      "POST /api/webhooks/newrelic": () => json(200, { url: newURL }),
+    });
+    const view = renderSettings();
+
+    const az = await sourceRow("Azure Monitor");
+    await user.click(within(az).getByRole("button", { name: "Rotate Azure Monitor token" }));
+    view.unmount();
+    await act(async () => {
+      answer(json(200, { url: rotatedURL }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    renderSettings();
+    const azureNote =
+      "The Azure Monitor token was rotated after you left Settings, so the new URL was not shown and the old URL has stopped working. Rotate its token again to get a URL.";
+    expect(await within(hooksPanel()).findByRole("alert")).toHaveTextContent(azureNote);
+
+    await user.click(await enabledButton("Create New Relic webhook URL"));
+    const dialog = await screen.findByRole("dialog", { name: "New Relic webhook URL" });
+    await user.click(within(dialog).getByRole("button", { name: "Done" }));
+    expect(within(hooksPanel()).getByRole("alert")).toHaveTextContent(azureNote);
+
+    await user.click(within(hooksPanel()).getByRole("button", { name: "Dismiss the Azure Monitor note" }));
+    expect(within(hooksPanel()).queryByRole("alert")).toBeNull();
+    expect(within(hooksPanel()).getByRole("heading", { name: "Webhooks" })).toHaveFocus();
+  });
+
+  it("shows a note only to the admin who started the request", async () => {
+    const user = userEvent.setup();
+    let answer: (res: Response) => void = () => {};
+    serve({
+      "POST /api/webhooks/newrelic": () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve;
+        }),
+    });
+    const view = renderSettings();
+
+    const nr = await sourceRow("New Relic");
+    await user.click(within(nr).getByRole("button", { name: "Create New Relic webhook URL" }));
+    view.unmount();
+    await act(async () => {
+      answer(json(200, { url: newURL }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    const grace = renderSettings({ ...testMe, email: "grace.hopper@example.com", name: "Grace Hopper" });
+    await sourceRow("New Relic");
+    expect(within(hooksPanel()).queryByText(/after you left Settings/)).toBeNull();
+    grace.unmount();
+
+    renderSettings();
+    expect(await within(hooksPanel()).findByRole("alert")).toHaveTextContent(
+      "The New Relic webhook URL was created after you left Settings, so it was not shown. Rotate its token to get a URL.",
+    );
   });
 
   it("shows the URL at once even when the list refetch stalls", async () => {
@@ -918,7 +1092,34 @@ describe("Settings Unassigned recipients", () => {
     expect(field).toHaveAccessibleDescription(/stranger@elsewhere.test is not allowlisted/);
     expect(field).toHaveFocus();
     expect(atFocus).toEqual(["true"]);
+    expect(within(form).getByRole("status")).toBeEmptyDOMElement();
     expect(field).toHaveValue("ops@example.test\nstranger@elsewhere.test");
+  });
+
+  it("announces a refused recipient in the status line when the field already has focus", async () => {
+    const user = userEvent.setup();
+    let answer: (res: Response) => void = () => {};
+    serve({
+      "PUT /api/projects/1/recipients": () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve;
+        }),
+    });
+    renderSettings();
+
+    const form = await recipientsForm();
+    const field = within(form).getByLabelText("Recipients for the Unassigned project");
+    await waitFor(() => expect(field).toHaveValue("ops@example.test"));
+    await user.type(field, "{Enter}x@other.test");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+    await user.click(field);
+    await act(async () => {
+      answer(errorBody(400, "bad_request", "x@other.test is not allowlisted (test)", "recipients", "x@other.test"));
+    });
+
+    await waitFor(() => expect(field).toHaveAttribute("aria-invalid", "true"));
+    expect(field).toHaveFocus();
+    expect(within(form).getByRole("status").textContent).toBe("x@other.test is not allowlisted (test)");
   });
 
   it("shows an error that names no field above the field", async () => {

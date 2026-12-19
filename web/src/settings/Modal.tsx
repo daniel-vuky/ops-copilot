@@ -132,11 +132,11 @@ export function Modal({
   );
 }
 
-/** ConfirmDialogProps feed a revoke confirmation. */
+/** ConfirmDialogProps feed a confirmation of a destructive step. */
 export type ConfirmDialogProps = {
   /** title is the question, such as "Revoke key ci-docs-sync?". */
   title: string;
-  /** body says what revoking does. */
+  /** body says what the step does. */
   body: ReactNode;
   /** action is the label of the confirming button. */
   action: string;
@@ -145,9 +145,10 @@ export type ConfirmDialogProps = {
 };
 
 /**
- * ConfirmDialog asks before a revoke (design/ui/Settings.dc.html): an
- * alertdialog naming what is revoked, with Cancel, which takes focus, and
- * the danger action. Escape cancels.
+ * ConfirmDialog asks before a destructive step, such as a revoke or dropping
+ * unsaved project edits (design/ui/Settings.dc.html): an alertdialog naming
+ * what is affected, with Cancel, which takes focus, and the danger action.
+ * Escape cancels.
  */
 export function ConfirmDialog({ title, body, action, onConfirm, onCancel }: ConfirmDialogProps) {
   const titleId = useId();

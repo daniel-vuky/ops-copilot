@@ -4,11 +4,13 @@ import {
   useId,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent,
 } from "react";
 import { createPortal } from "react-dom";
 import { ApiError, errorText } from "../api/client";
 import type { Webhook, WebhookSource } from "../api/types";
+import { useUser } from "../auth/UserContext";
 import {
   rotateWebhook,
   shownLast4,
@@ -19,6 +21,7 @@ import {
 } from "./api";
 import { formatDateTime } from "./format";
 import { makeRestInert } from "./inert";
+import { missedSnapshot, setMissed, subscribeMissed } from "./missedWebhooks";
 
 /** Request is one create or rotate: the source and whether a token was set. */
 type Request = { source: WebhookSource; last4: string; rotate: boolean };
@@ -223,23 +226,49 @@ function problemText(err: unknown, request: Request): string {
 }
 
 /**
+ * missedText is what the next panel says about a create or rotate answered
+ * after the admin left Settings. failure is null on success; otherwise it
+ * wraps the thrown value, which may itself be undefined. It never holds the
+ * URL.
+ */
+function missedText(request: Request, failure: { err: unknown } | null): string {
+  const label = sourceLabel(request.source);
+  if (failure === null) {
+    return request.rotate
+      ? `The ${label} token was rotated after you left Settings, so the new URL was not shown and the old URL has stopped working. Rotate its token again to get a URL.`
+      : `The ${label} webhook URL was created after you left Settings, so it was not shown. Rotate its token to get a URL.`;
+  }
+  return `After you left Settings: ${problemText(failure.err, request)}`;
+}
+
+/** allSources is the order of the notes while the list has not loaded. */
+const allSources: readonly WebhookSource[] = ["newrelic", "azure"];
+
+/**
  * WebhooksPanel is the admin-only Webhooks panel (UC-12, ADR 0012 §15): each
  * source with its state, "Create" when not set, or the masked path, the last
  * accepted time and "Rotate token". A create or rotate sends the last4 the
  * admin saw; the new URL is shown once in a dialog and lives only in this
  * component's state, never in the query or mutation cache, until Done (or
  * leaving the screen) drops it. A 409 means the source changed meanwhile:
- * the panel says so and refetches.
+ * the panel says so and refetches. An answer that arrives after the admin
+ * left is not shown; the panel that admin sees next says so per source
+ * (never the URL), until that source's next create or rotate, or Dismiss.
  */
 export function WebhooksPanel() {
   const queryClient = useQueryClient();
+  const { user } = useUser();
   const titleId = useId();
   const hooks = useWebhooks(true);
+  const notes = useSyncExternalStore(subscribeMissed, missedSnapshot);
   const buttons = useRef(new Map<WebhookSource, HTMLButtonElement>());
+  // titleRef takes focus after Dismiss, which removes the focused button.
+  const titleRef = useRef<HTMLHeadingElement>(null);
   // inFlight is set before the request and cleared when it settles, so a
   // second click in the same tick (before pending renders) sends nothing.
   const inFlight = useRef(false);
-  // mounted is false once the panel has gone, so a late answer sets nothing.
+  // mounted is false once the panel has gone, so an outcome that arrives
+  // later goes to the note for the panel shown next instead of this one.
   const mounted = useRef(true);
   // focusAfter is the source whose button takes focus once the dialog is gone.
   const focusAfter = useRef<WebhookSource | null>(null);
@@ -258,23 +287,29 @@ export function WebhooksPanel() {
     if (inFlight.current) {
       return;
     }
+    // owner is who started the request, captured now: only that admin sees
+    // a note about it.
+    const owner = user.email;
     inFlight.current = true;
     setProblem(null);
+    setMissed(request.source, null);
     setPending(true);
     try {
       const { url } = await rotateWebhook(request.source, request.last4);
       if (mounted.current) {
         setShown({ request, url });
+      } else {
+        setMissed(request.source, { owner, text: missedText(request, null) });
       }
     } catch (err) {
       if (mounted.current) {
         setProblem(problemText(err, request));
+      } else {
+        setMissed(request.source, { owner, text: missedText(request, { err }) });
       }
     } finally {
       inFlight.current = false;
-      if (mounted.current) {
-        setPending(false);
-      }
+      setPending(false);
       // Not awaited: the URL shows at once even if the refetch stalls.
       void queryClient.invalidateQueries({ queryKey: webhooksQueryKey, exact: true });
     }
@@ -305,6 +340,12 @@ export function WebhooksPanel() {
     }
     focusAfter.current = null;
   }, [dialogOpen, busy]);
+
+  const sources = hooks.data?.webhooks.map((hook) => hook.source) ?? allSources;
+  const missed = sources.flatMap((source) => {
+    const note = notes[source];
+    return note !== undefined && note.owner === user.email ? [{ source, text: note.text }] : [];
+  });
 
   let content;
   if (hooks.data !== undefined) {
@@ -352,11 +393,29 @@ export function WebhooksPanel() {
   return (
     <section className="glass" aria-labelledby={titleId}>
       <div className="card-h">
-        <h2 className="card-t" id={titleId}>
+        <h2 className="card-t oc-st-title" id={titleId} ref={titleRef} tabIndex={-1}>
           Webhooks
         </h2>
         <span className="tag">Admin</span>
       </div>
+      {missed.map(({ source, text }) => (
+        <div className="row oc-st-problem oc-st-missed" key={source}>
+          <p className="small bad-fg grow" role="alert">
+            {text}
+          </p>
+          <button
+            className="btn btn-sm"
+            type="button"
+            aria-label={`Dismiss the ${sourceLabel(source)} note`}
+            onClick={() => {
+              setMissed(source, null);
+              titleRef.current?.focus();
+            }}
+          >
+            Dismiss
+          </button>
+        </div>
+      ))}
       {problem !== null && (
         <p className="small bad-fg oc-st-problem" role="alert">
           {problem}

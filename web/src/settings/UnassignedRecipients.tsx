@@ -23,8 +23,10 @@ type RecipientsFormProps = { project: Project; titleId: string };
  * RecipientsForm edits the recipients of "Unassigned", one per line. It
  * starts from the loaded project and then follows only its own saves. A
  * refusal the server ties to recipients is shown next to the field, which
- * then takes focus. The field is read-only while a save is in flight, since
- * the save then shows what the server stored.
+ * then takes focus. When the field already has focus, focusing it again
+ * would announce nothing, so the refusal is also put in the status line. The
+ * field is read-only while a save is in flight, since the save then shows
+ * what the server stored.
  */
 function RecipientsForm({ project, titleId }: RecipientsFormProps) {
   const queryClient = useQueryClient();
@@ -51,7 +53,11 @@ function RecipientsForm({ project, titleId }: RecipientsFormProps) {
     },
     onError: (err) => {
       if (errorField(err) === "recipients") {
-        focusField.current = true;
+        if (fieldRef.current !== null && fieldRef.current === document.activeElement) {
+          setStatus(errorText(err));
+        } else {
+          focusField.current = true;
+        }
         setFieldError(errorText(err));
       } else {
         setFormError(`Could not save: ${errorText(err)}`);
