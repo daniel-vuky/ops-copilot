@@ -13,12 +13,16 @@
 #
 # Exits 0 when every check passes. On failure it prints the reason and the
 # container logs on stderr and exits non-zero. The container and its
-# anonymous /data volume are always removed.
+# anonymous /data volume are always removed, and so are the extract child's
+# container and the temporary file that holds its stderr, once the running
+# `docker run` returns.
 #
-# Two checks match log lines by text; keep them in step with
-# cmd/ops-copilot/main.go ("web UI not embedded") and
+# Some checks match texts or constants; keep them in step with
+# cmd/ops-copilot/main.go ("web UI not embedded"),
 # internal/platform/adapters/sqlite/sqlite.go ("data dir is accessible by
-# group or others").
+# group or others"), internal/knowledge/errors.go ("cannot be parsed") and
+# internal/knowledge/adapters/childproc/childproc.go (childEnv, childDir,
+# exitRefused).
 set -eu
 
 : "${IMAGE:?IMAGE is required}"
@@ -38,6 +42,7 @@ fi
 
 name="oc-smoke-$$"
 started=0
+errfile=""
 
 # Prints the logs of a failed run, then removes the container and its
 # anonymous volume (-v). Runs on every exit, including INT and TERM; a second
@@ -46,6 +51,8 @@ cleanup() {
 	status=$?
 	trap '' INT TERM
 	set +e
+	if [ -n "$errfile" ]; then rm -f "$errfile"; fi
+	docker rm -f "$name-extract" >/dev/null 2>&1 || true
 	if [ "$started" = 1 ]; then
 		if [ "$status" -ne 0 ]; then
 			echo "--- logs of $name ($IMAGE) ---" >&2
@@ -60,7 +67,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 fail() {
-	echo "smoke: $IMAGE: FAIL: $*" >&2
+	printf '%s\n' "smoke: $IMAGE: FAIL: $*" >&2
 	exit 1
 }
 
@@ -175,5 +182,48 @@ if [ "$KIND" = cli ]; then
 		fail "/opt/claude-cli, /usr/local/bin/claude or /usr/local/bin/ops-copilot is missing, or the runtime user can write it, /, /home or /usr/local/bin"
 	pass "the CLI, the binary, / and /home are read-only for the runtime user"
 fi
+
+# 8. The extract child runs in the image (ADR 0008 §5): the image's own
+#    entrypoint with `extract <type> <max text bytes>`, the file on stdin,
+#    working directory / and GOMEMLIMIT=400MiB, as the runtime user on a
+#    read-only root with no network. This covers the child's half only:
+#    Docker also adds the image's own variables (PATH, HOME, HOSTNAME), so
+#    the exact environment and directory stay covered by the childproc
+#    tests, and the parent's half (os.Executable, the memory poll) is not
+#    run here. No host timeout exists on macOS (ADR 0001 §14). A hung child
+#    absorbs the first interrupt (the binary's signal handler); a second one,
+#    or `docker rm -f oc-smoke-<pid>-extract`, ends it, and cleanup then
+#    removes everything.
+extract() {
+	docker run --rm -i --pull=never --name "$name-extract" \
+		--read-only --user 65532:65532 \
+		--cap-drop ALL --security-opt no-new-privileges --network none \
+		-w / -e GOMEMLIMIT=400MiB \
+		"$IMAGE" extract "$1" 1048576
+}
+errfile=$(mktemp)
+set +e
+out=$(printf '# Smoke\n\nThe extract child runs in the image.\n' | extract markdown 2>"$errfile")
+rc=$?
+set -e
+err=$(cat "$errfile")
+[ "$rc" -eq 0 ] || fail "extract markdown exited $rc: $err"
+case "$out" in
+'{"pages":['*'The extract child runs in the image.'*) ;;
+*) fail "extract markdown printed '$out', want the pages JSON" ;;
+esac
+[ -z "$err" ] || fail "extract markdown wrote to stderr: $err"
+pass "extract markdown prints the pages JSON"
+# A file that is not a PDF is refused with exit 3 and the fixed reason; keep
+# the text in step with internal/knowledge/errors.go (ReasonUnparseable).
+set +e
+out=$(printf 'not a pdf\n' | extract pdf 2>"$errfile")
+rc=$?
+set -e
+err=$(cat "$errfile")
+[ "$rc" -eq 3 ] || fail "extract pdf of a garbage file exited $rc, want 3: $err"
+[ "$err" = "cannot be parsed" ] || fail "extract pdf of a garbage file wrote '$err', want 'cannot be parsed'"
+[ -z "$out" ] || fail "extract pdf of a garbage file printed '$out', want nothing"
+pass "extract pdf refuses a garbage file with exit 3 and 'cannot be parsed'"
 
 echo "smoke: $IMAGE: PASS"
