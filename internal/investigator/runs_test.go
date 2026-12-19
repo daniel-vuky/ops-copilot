@@ -369,3 +369,119 @@ func TestCloseAll(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+// isDone reports whether done is closed, waiting for it only inside a
+// synctest bubble until every goroutine there is blocked.
+func isDone(done <-chan struct{}) bool {
+	synctest.Wait()
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}
+
+func TestRunDoneClosesOnClose(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		run := investigator.NewRuns().Open(t.Context(), investigator.RunInfo{ID: 1}, nil)
+		done := run.Done()
+		if isDone(done) {
+			t.Fatal("Done is closed before Close")
+		}
+		run.Close()
+		if !isDone(done) {
+			t.Error("Done is not closed after Close")
+		}
+		if run.Done() != done {
+			t.Error("Done returned another channel after Close")
+		}
+	})
+}
+
+func TestRunDoneClosesOnCloseAll(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		runs := investigator.NewRuns()
+		first := runs.Open(t.Context(), investigator.RunInfo{ID: 1}, nil)
+		second := runs.Open(t.Context(), investigator.RunInfo{ID: 2}, nil)
+		if _, err := second.IssueToken(); err != nil {
+			t.Fatalf("IssueToken: %v", err)
+		}
+		runs.CloseAll()
+		for _, run := range []*investigator.Run{first, second} {
+			if !isDone(run.Done()) {
+				t.Errorf("Done of %v is not closed after CloseAll", run)
+			}
+		}
+	})
+}
+
+func TestRunDoneClosesWithContext(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		parent, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		run := investigator.NewRuns().Open(parent, investigator.RunInfo{ID: 1}, nil)
+		if isDone(run.Done()) {
+			t.Fatal("Done is closed while the context is live")
+		}
+		cancel()
+		if !isDone(run.Done()) {
+			t.Error("Done is not closed after the context ended")
+		}
+	})
+
+	t.Run("opened with an ended context", func(t *testing.T) {
+		t.Parallel()
+
+		run := investigator.NewRuns().Open(canceled(t), investigator.RunInfo{ID: 2}, nil)
+		select {
+		case <-run.Done():
+		default:
+			t.Error("Done of a run opened with an ended context is not closed")
+		}
+	})
+}
+
+func TestRunDoneOpenAfterCloseAll(t *testing.T) {
+	t.Parallel()
+
+	runs := investigator.NewRuns()
+	runs.CloseAll()
+	run := runs.Open(t.Context(), investigator.RunInfo{ID: 1}, nil)
+	// The run has ended already when Open returns, with no wait.
+	select {
+	case <-run.Done():
+	default:
+		t.Error("Done of a run opened after CloseAll is not closed")
+	}
+}
+
+func TestRunDoneNotClosedWhileOpen(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		runs := investigator.NewRuns()
+		run := runs.Open(t.Context(), investigator.RunInfo{ID: 1}, nil)
+		token, err := run.IssueToken()
+		if err != nil {
+			t.Fatalf("IssueToken: %v", err)
+		}
+		// Another run ending, an hour passing and a lookup leave it open.
+		other := runs.Open(t.Context(), investigator.RunInfo{ID: 2}, nil)
+		other.Close()
+		time.Sleep(time.Hour)
+		if _, ok := runs.Lookup(token); !ok {
+			t.Fatal("Lookup did not find the open run")
+		}
+		if isDone(run.Done()) {
+			t.Error("Done is closed while the run is open")
+		}
+		run.Close()
+	})
+}
