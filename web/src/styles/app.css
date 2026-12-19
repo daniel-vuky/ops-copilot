@@ -175,6 +175,9 @@ body { margin: 0; }
 .oc-st-hint { display: block; overflow-wrap: anywhere; }
 .oc-st-skel { display: flex; flex-direction: column; gap: 10px; }
 .oc-st-problem { margin: 0; padding: 12px 20px 0; overflow-wrap: anywhere; }
+/* A missed-answer note: its text and Dismiss in one row (the p keeps no margin
+   and leaves Dismiss room beside it). */
+.oc-st-missed p { margin: 0; flex-basis: 240px; }
 .oc-st-form { display: flex; flex-direction: column; gap: 12px; }
 .oc-st-form .oc-st-problem { padding: 0; }
 .oc-st-status p { margin: 0; }
