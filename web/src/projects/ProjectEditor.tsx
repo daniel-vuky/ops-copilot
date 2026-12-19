@@ -1,15 +1,19 @@
 import { useQueryClient } from "@tanstack/react-query";
 import {
+  useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
   type ReactNode,
   type Ref,
 } from "react";
+import { useBlocker, type Blocker, type BlockerFunction } from "react-router";
 import { errorText } from "../api/client";
 import type { Project, ProjectField } from "../api/types";
+import { ConfirmDialog } from "../settings/Modal";
 import {
   createProject,
   errorField,
@@ -186,7 +190,9 @@ export type ProjectEditorProps = {
  * next to the field the server names. "Unassigned" keeps its name and has no
  * lists but recipients. The new-project form has the core fields only.
  * The parent mounts one editor per project (key), so the fields start from
- * that project and then follow only this editor's saves.
+ * that project and then follow only this editor's saves. Leaving with
+ * unsaved edits (another project, New project, another page, Back, or a
+ * reload) asks first; an in-app move while a save is in flight does not.
  */
 export function ProjectEditor(props: ProjectEditorProps) {
   const { project, isAdmin, notice, onNoticeShown, onCreated } = props;
@@ -215,6 +221,22 @@ export function ProjectEditor(props: ProjectEditorProps) {
   const groupsRef = useRef<HTMLTextAreaElement>(null);
   const reposRef = useRef<HTMLTextAreaElement>(null);
   const recipientsRef = useRef<HTMLTextAreaElement>(null);
+  // leaving is set once a create hands over to the new project, so that
+  // navigation does not ask. It only matters between setSaving(false) and
+  // the commit of the router's transition to the new project, while saving
+  // no longer holds the blocker off.
+  const leaving = useRef(false);
+  // answered is the blocker the dialog last answered, so a second click in
+  // the same tick does not answer it again, while a new blocked move (a new
+  // blocker, even before the answer has rendered) can still be answered.
+  const answered = useRef<Blocker | null>(null);
+  // confirmed is the blocker "Discard edits" answered: the dialog closes and
+  // focus returns first, then the move proceeds.
+  const [confirmed, setConfirmed] = useState<Blocker | null>(null);
+  // invoker is the element that had focus when the move was blocked.
+  const invoker = useRef<HTMLElement | null>(null);
+  // focusTitleAfter asks for the title to take focus once the dialog has gone.
+  const focusTitleAfter = useRef(false);
 
   useEffect(() => {
     alive.current = true;
@@ -344,6 +366,98 @@ export function ProjectEditor(props: ProjectEditorProps) {
     return out;
   }
 
+  /** hasUnsavedEdits says whether the fields hold text the server does not. */
+  function hasUnsavedEdits(): boolean {
+    if (base === null) {
+      return name.trim() !== "" || toLines(apps).length > 0 || toLines(groups).length > 0;
+    }
+    return steps(base).length > 0;
+  }
+
+  // A save in flight is not "unsaved" in-app: it keeps writing after the
+  // editor unmounts, so moving to another project or page does not ask.
+  const blockLeave = !saving && hasUnsavedEdits();
+  const shouldBlock = useCallback<BlockerFunction>(
+    ({ currentLocation, nextLocation }) =>
+      !leaving.current &&
+      blockLeave &&
+      (currentLocation.pathname !== nextLocation.pathname ||
+        currentLocation.search !== nextLocation.search),
+    [blockLeave],
+  );
+  const blocker = useBlocker(shouldBlock);
+
+  // A reload or a closed tab ends a save in flight too, so the browser asks
+  // then as well.
+  const preventUnload = saving || hasUnsavedEdits();
+  useEffect(() => {
+    if (!preventUnload) {
+      return;
+    }
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [preventUnload]);
+
+  // Record what had focus before the dialog's Cancel takes it.
+  useLayoutEffect(() => {
+    if (blocker.state !== "blocked") {
+      return;
+    }
+    const active = document.activeElement;
+    invoker.current = active instanceof HTMLElement && active !== document.body ? active : null;
+  }, [blocker.state]);
+
+  useEffect(() => {
+    if (blocker.state === "blocked" || !focusTitleAfter.current) {
+      return;
+    }
+    focusTitleAfter.current = false;
+    const active = document.activeElement;
+    if (active === null || active === document.body) {
+      titleRef.current?.focus();
+    }
+  }, [blocker.state]);
+
+  // Once the dialog of the confirmed blocker has gone (and the page behind
+  // it is no longer inert), focus returns to what was clicked, then the move
+  // proceeds; proceeding first would unmount the editor in the same commit
+  // and leave focus on <body>.
+  useEffect(() => {
+    if (confirmed === null || confirmed !== blocker || blocker.state !== "blocked") {
+      return;
+    }
+    const target = invoker.current;
+    invoker.current = null;
+    const active = document.activeElement;
+    if (target !== null && target.isConnected && (active === null || active === document.body)) {
+      target.focus();
+    }
+    blocker.proceed();
+  }, [confirmed, blocker]);
+
+  /** confirmLeave drops the edits and goes where the blocked move was going. */
+  function confirmLeave() {
+    if (blocker.state !== "blocked" || answered.current === blocker) {
+      return;
+    }
+    answered.current = blocker;
+    focusTitleAfter.current = false;
+    setConfirmed(blocker);
+  }
+
+  /** cancelLeave keeps the edits and the title takes focus once the dialog has gone. */
+  function cancelLeave() {
+    if (blocker.state !== "blocked" || answered.current === blocker) {
+      return;
+    }
+    answered.current = blocker;
+    focusTitleAfter.current = true;
+    blocker.reset();
+  }
+
   async function create() {
     setSaving(true);
     try {
@@ -355,6 +469,8 @@ export function ProjectEditor(props: ProjectEditorProps) {
       queryClient.setQueryData(projectQueryKey(created.id), created);
       void queryClient.invalidateQueries({ queryKey: projectsQueryKey, exact: true });
       if (alive.current) {
+        // The create hands over to the new project, whose navigation must not ask.
+        leaving.current = true;
         onCreated(created);
       }
     } catch (err) {
@@ -414,99 +530,114 @@ export function ProjectEditor(props: ProjectEditorProps) {
   const adminReadOnly = !isAdmin || saving;
 
   return (
-    <form className="glass glass-strong" aria-labelledby={titleId} onSubmit={onSubmit} noValidate>
-      <div className="card-h">
-        <h2 className="card-t oc-pj-title" id={titleId} ref={titleRef} tabIndex={-1}>
-          {title}
-        </h2>
-        {canSave && (
-          <button className="btn btn-sm btn-primary" type="submit" disabled={saving}>
-            {buttonLabel}
-          </button>
-        )}
-      </div>
-      <div className="card-b oc-pj-body">
-        <div className="small oc-pj-status" role="status">
-          {status !== null && <p>{status}</p>}
-        </div>
-        {formError !== null && (
-          <p className="small bad-fg oc-pj-form-err" role="alert">
-            {formError}
-          </p>
-        )}
-        {builtin && (
-          <p className="small muted oc-pj-note">
-            Alerts that match no project land here. Its name is fixed, and it has no New Relic
-            apps, resource groups or repositories.
-          </p>
-        )}
-        {isNew && isAdmin && (
-          <p className="small muted oc-pj-note">
-            Repositories and report recipients can be set once the project is created.
-          </p>
-        )}
-        <div className="oc-pj-fields">
-          <Field
-            label="Name"
-            value={name}
-            onChange={edit("name", setName)}
-            readOnly={!coreEditable || saving}
-            error={errors.name}
-            inputRef={nameRef}
-          />
-          {showAdminFields && (
-            <Field
-              label="Report recipients"
-              value={recipients}
-              onChange={edit("recipients", setRecipientsText)}
-              multiline
-              readOnly={adminReadOnly}
-              adminOnly
-              hint="Allowlisted emails only. One per line."
-              error={errors.recipients}
-              areaRef={recipientsRef}
-            />
-          )}
-          {coreEditable && (
-            <>
-              <Field
-                label="New Relic apps"
-                value={apps}
-                onChange={edit("newrelic_apps", setApps)}
-                multiline
-                readOnly={saving}
-                hint="One per line. Alerts from these apps open investigations here."
-                error={errors.newrelic_apps}
-                areaRef={appsRef}
-              />
-              <Field
-                label="Azure resource groups"
-                value={groups}
-                onChange={edit("resource_groups", setGroups)}
-                multiline
-                readOnly={saving}
-                hint="One per line."
-                error={errors.resource_groups}
-                areaRef={groupsRef}
-              />
-            </>
-          )}
-          {showRepositories && (
-            <Field
-              label="Repositories on the company MCP"
-              value={repos}
-              onChange={edit("repositories", setRepos)}
-              multiline
-              readOnly={adminReadOnly}
-              adminOnly
-              hint="One per line, as owner/name. Investigations of this project may read these repositories and no others, through the company MCP. Nothing here clones or indexes code."
-              error={errors.repositories}
-              areaRef={reposRef}
-              wide
-            />
+    <>
+      <form className="glass glass-strong" aria-labelledby={titleId} onSubmit={onSubmit} noValidate>
+        <div className="card-h">
+          <h2 className="card-t oc-pj-title" id={titleId} ref={titleRef} tabIndex={-1}>
+            {title}
+          </h2>
+          {canSave && (
+            <button className="btn btn-sm btn-primary" type="submit" disabled={saving}>
+              {buttonLabel}
+            </button>
           )}
         </div>
-      </div>
-    </form>
+        <div className="card-b oc-pj-body">
+          <div className="small oc-pj-status" role="status">
+            {status !== null && <p>{status}</p>}
+          </div>
+          {formError !== null && (
+            <p className="small bad-fg oc-pj-form-err" role="alert">
+              {formError}
+            </p>
+          )}
+          {builtin && (
+            <p className="small muted oc-pj-note">
+              Alerts that match no project land here. Its name is fixed, and it has no New Relic
+              apps, resource groups or repositories.
+            </p>
+          )}
+          {isNew && isAdmin && (
+            <p className="small muted oc-pj-note">
+              Repositories and report recipients can be set once the project is created.
+            </p>
+          )}
+          <div className="oc-pj-fields">
+            <Field
+              label="Name"
+              value={name}
+              onChange={edit("name", setName)}
+              readOnly={!coreEditable || saving}
+              error={errors.name}
+              inputRef={nameRef}
+            />
+            {showAdminFields && (
+              <Field
+                label="Report recipients"
+                value={recipients}
+                onChange={edit("recipients", setRecipientsText)}
+                multiline
+                readOnly={adminReadOnly}
+                adminOnly
+                hint="Allowlisted emails only. One per line."
+                error={errors.recipients}
+                areaRef={recipientsRef}
+              />
+            )}
+            {coreEditable && (
+              <>
+                <Field
+                  label="New Relic apps"
+                  value={apps}
+                  onChange={edit("newrelic_apps", setApps)}
+                  multiline
+                  readOnly={saving}
+                  hint="One per line. Alerts from these apps open investigations here."
+                  error={errors.newrelic_apps}
+                  areaRef={appsRef}
+                />
+                <Field
+                  label="Azure resource groups"
+                  value={groups}
+                  onChange={edit("resource_groups", setGroups)}
+                  multiline
+                  readOnly={saving}
+                  hint="One per line."
+                  error={errors.resource_groups}
+                  areaRef={groupsRef}
+                />
+              </>
+            )}
+            {showRepositories && (
+              <Field
+                label="Repositories on the company MCP"
+                value={repos}
+                onChange={edit("repositories", setRepos)}
+                multiline
+                readOnly={adminReadOnly}
+                adminOnly
+                hint="One per line, as owner/name. Investigations of this project may read these repositories and no others, through the company MCP. Nothing here clones or indexes code."
+                error={errors.repositories}
+                areaRef={reposRef}
+                wide
+              />
+            )}
+          </div>
+        </div>
+      </form>
+      {blocker.state === "blocked" && blocker !== confirmed && (
+        <ConfirmDialog
+          title="Discard unsaved edits?"
+          body={
+            base === null
+              ? "This project has not been created. If you leave, what you typed is lost."
+              : `Your edits to ${base.name} are not saved. If you leave, they are lost.`
+          }
+          action="Discard edits"
+          onConfirm={confirmLeave}
+          onCancel={cancelLeave}
+        />
+      )}
+    </>
   );
 }
