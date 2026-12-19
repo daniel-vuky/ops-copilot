@@ -452,6 +452,61 @@ describe("Projects editor", () => {
     expect(within(form).getByRole("status")).toBeEmptyDOMElement();
   });
 
+  it("moves focus to a refused field that another field's Enter submitted, and says nothing more", async () => {
+    serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "PUT /api/projects/2": () =>
+        errorBody(
+          409,
+          "duplicate",
+          'New Relic app "PAY-API" already belongs to project "nova-payments" (test)',
+          "newrelic_apps",
+          "PAY-API",
+        ),
+    });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    const apps = field(form, /^New Relic apps/);
+    const name = field(form, /^Name/);
+    await user.clear(name);
+    await user.type(name, "nova-renamed{Enter}");
+
+    await waitFor(() => expect(apps).toHaveAttribute("aria-invalid", "true"));
+    expect(apps).toHaveFocus();
+    expect(within(form).getByRole("status")).toBeEmptyDOMElement();
+  });
+
+  it("announces a refused field that already has focus in the status line", async () => {
+    const sent = serve({
+      "GET /api/projects/2": () => json(200, project()),
+      "PUT /api/projects/2": () =>
+        errorBody(
+          409,
+          "duplicate",
+          'project name "nova-payments" is taken by project "nova-payments" (test)',
+          "name",
+          "nova-payments",
+        ),
+    });
+    renderProjects("/projects?project=2");
+    const user = userEvent.setup();
+
+    const form = await editor();
+    await user.type(field(form, /^Repositories/), "{Enter}commerce/other");
+    const name = field(form, /^Name/);
+    await user.clear(name);
+    await user.type(name, "nova-payments{Enter}");
+
+    await waitFor(() => expect(name).toHaveAttribute("aria-invalid", "true"));
+    expect(name).toHaveFocus();
+    expect(within(form).getByRole("status").textContent).toBe(
+      'Not saved: name, New Relic apps and resource groups; repositories. project name "nova-payments" is taken by project "nova-payments" (test)',
+    );
+    expect(writes(sent).map((s) => s.url)).toEqual(["/api/projects/2"]);
+  });
+
   it("shows a refused recipient next to the recipients field", async () => {
     serve({
       "GET /api/projects/2": () => json(200, project()),
@@ -878,6 +933,25 @@ describe("New project", () => {
 
     await waitFor(() => expect(name).toHaveAttribute("aria-invalid", "true"));
     expect(name).toHaveAccessibleDescription(/is taken by project "atlas"/);
+  });
+
+  it("announces a taken name in the status line when Enter submitted it from the name field", async () => {
+    serve({
+      "POST /api/projects": () =>
+        errorBody(409, "duplicate", 'project name "Atlas" is taken by project "atlas"', "name", "Atlas"),
+    });
+    renderProjects("/projects?project=new", member);
+    const user = userEvent.setup();
+
+    const form = await editor();
+    const name = field(form, /^Name/);
+    await user.type(name, "Atlas{Enter}");
+
+    await waitFor(() => expect(name).toHaveAttribute("aria-invalid", "true"));
+    expect(name).toHaveFocus();
+    expect(within(form).getByRole("status").textContent).toBe(
+      'project name "Atlas" is taken by project "atlas"',
+    );
   });
 });
 

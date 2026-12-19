@@ -918,7 +918,34 @@ describe("Settings Unassigned recipients", () => {
     expect(field).toHaveAccessibleDescription(/stranger@elsewhere.test is not allowlisted/);
     expect(field).toHaveFocus();
     expect(atFocus).toEqual(["true"]);
+    expect(within(form).getByRole("status")).toBeEmptyDOMElement();
     expect(field).toHaveValue("ops@example.test\nstranger@elsewhere.test");
+  });
+
+  it("announces a refused recipient in the status line when the field already has focus", async () => {
+    const user = userEvent.setup();
+    let answer: (res: Response) => void = () => {};
+    serve({
+      "PUT /api/projects/1/recipients": () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve;
+        }),
+    });
+    renderSettings();
+
+    const form = await recipientsForm();
+    const field = within(form).getByLabelText("Recipients for the Unassigned project");
+    await waitFor(() => expect(field).toHaveValue("ops@example.test"));
+    await user.type(field, "{Enter}x@other.test");
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+    await user.click(field);
+    await act(async () => {
+      answer(errorBody(400, "bad_request", "x@other.test is not allowlisted (test)", "recipients", "x@other.test"));
+    });
+
+    await waitFor(() => expect(field).toHaveAttribute("aria-invalid", "true"));
+    expect(field).toHaveFocus();
+    expect(within(form).getByRole("status").textContent).toBe("x@other.test is not allowlisted (test)");
   });
 
   it("shows an error that names no field above the field", async () => {

@@ -322,17 +322,24 @@ export function ProjectEditor(props: ProjectEditorProps) {
 
   /**
    * fail shows err next to the field it names, which then takes focus, or
-   * above the fields.
+   * above the fields. Focusing a field that already has focus announces
+   * nothing, so when the named field has focus already fail returns the
+   * message for the caller to put in the status line; otherwise it returns
+   * null.
    */
-  function fail(err: unknown, verb: string) {
+  function fail(err: unknown, verb: string): string | null {
     const field = errorField(err);
     const shown = field === null ? null : control(field);
     if (field !== null && shown !== null) {
-      focusNext.current = shown;
       setErrors({ [field]: errorText(err) });
+      if (shown === document.activeElement) {
+        return errorText(err);
+      }
+      focusNext.current = shown;
     } else {
       setFormError(`Could not ${verb}: ${errorText(err)}`);
     }
+    return null;
   }
 
   /** steps are the writes of a save: each section that differs from what the server holds. */
@@ -474,7 +481,10 @@ export function ProjectEditor(props: ProjectEditorProps) {
         onCreated(created);
       }
     } catch (err) {
-      fail(err, "create the project");
+      const spoken = fail(err, "create the project");
+      if (spoken !== null) {
+        setStatus(spoken);
+      }
     } finally {
       setSaving(false);
     }
@@ -496,10 +506,17 @@ export function ProjectEditor(props: ProjectEditorProps) {
       }
       setStatus("Saved.");
     } catch (err) {
-      fail(err, "save");
+      const spoken = fail(err, "save");
+      const parts: string[] = [];
       if (written.length > 0 || todo.length > 1) {
         const unsaved = todo.slice(written.length).map((step) => step.section);
-        setStatus(partialStatus(written, unsaved));
+        parts.push(partialStatus(written, unsaved));
+      }
+      if (spoken !== null) {
+        parts.push(spoken);
+      }
+      if (parts.length > 0) {
+        setStatus(parts.join(" "));
       }
     } finally {
       setSaving(false);
