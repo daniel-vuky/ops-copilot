@@ -181,15 +181,6 @@ func (s *RunService) Kind() jobs.Kind {
 	}
 }
 
-// errAttemptNotBuilt is the stub handler's error, until the attempt of
-// ADR 0024 §12 is built.
-var errAttemptNotBuilt = errors.New("investigations: attempt not built")
-
-// handle runs one attempt of a run.
-func (s *RunService) handle(context.Context, jobs.Job) error {
-	return jobs.Permanent(errAttemptNotBuilt)
-}
-
 // onFailed is the kind's FailedHook (ADR 0024 §11). It runs inside the
 // scheduler's Write and moves a run that is not final: to stopped for a
 // cancelled job or a run with a stop request, else to failed with
