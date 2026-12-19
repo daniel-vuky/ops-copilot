@@ -5,6 +5,12 @@
 // investigation is opened or an event attached, lives in
 // internal/monitoring (ADR 0015 §1).
 //
-// It is a domain package: it imports the standard library only (ADR 0001
-// §1). SQLite lives in internal/investigations/adapters.
+// It also holds the investigation runs of ADR 0024: their model, and the
+// port to the repository that keeps runs and their steps (§5–§6).
+//
+// It is a domain package (ADR 0001 §1): besides the standard library it
+// may import only internal/investigator, internal/secretfilter,
+// internal/notify, internal/platform/jobs, internal/platform/store and
+// internal/platform/clock (ADR 0024 §1), never an adapter, an SDK or
+// internal/platform/config. SQLite lives in internal/investigations/adapters.
 package investigations

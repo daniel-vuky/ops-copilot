@@ -199,7 +199,7 @@ func (s *Service) apply(ctx context.Context, ev ingestEvent) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	id, err := s.investigations.Open(ctx, investigations.Investigation{
+	id, _, err := s.investigations.Open(ctx, investigations.Investigation{
 		ProjectID:   projectID,
 		Source:      string(ev.src),
 		DedupeKey:   ev.key,

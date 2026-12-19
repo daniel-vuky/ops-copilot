@@ -189,9 +189,9 @@ func (f *fakeInvestigations) FindRecent(ctx context.Context, key string, since t
 
 func (f *fakeInvestigations) Open(_ context.Context, inv investigations.Investigation,
 	first investigations.Event,
-) (int64, error) {
+) (id, firstEventID int64, err error) {
 	if err := f.check("Open"); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -199,7 +199,7 @@ func (f *fakeInvestigations) Open(_ context.Context, inv investigations.Investig
 	inv.AlertResolvedAt = nil
 	f.invs = append(f.invs, inv)
 	f.events[inv.ID] = []investigations.Event{first}
-	return inv.ID, nil
+	return inv.ID, inv.ID, nil
 }
 
 func (f *fakeInvestigations) Attach(_ context.Context, id int64, ev investigations.Event) error {
