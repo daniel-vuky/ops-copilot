@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatDateTime } from "./format";
+import { formatDateTime, formatTokens } from "./format";
 
 describe("formatDateTime", () => {
   it.each([
@@ -10,5 +10,19 @@ describe("formatDateTime", () => {
     ["not a time", "UTC", "not a time"],
   ])("shows %s in %s as %s", (iso, zone, want) => {
     expect(formatDateTime(iso, zone)).toBe(want);
+  });
+});
+
+describe("formatTokens", () => {
+  it.each([
+    [200000, "200k"],
+    [1000, "1k"],
+    [2000000, "2000k"],
+    // Not a multiple of 1,000: the number with a thin space (U+2009) between thousands.
+    [150500, "150\u2009500"],
+    [1234567, "1\u2009234\u2009567"],
+    [999, "999"],
+  ])("shows %d tokens as %s", (tokens, want) => {
+    expect(formatTokens(tokens)).toBe(want);
   });
 });

@@ -46,6 +46,7 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/cve/adapters/zerowire"
 	"github.com/daniel-vuky/ops-copilot/internal/docstools"
 	"github.com/daniel-vuky/ops-copilot/internal/docstools/adapters/mcpsdk"
+	"github.com/daniel-vuky/ops-copilot/internal/investigations"
 	invsqlite "github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/investigator"
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
@@ -475,7 +476,7 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 		cvehttp.Register(signIn, d.CVE, d.Config.DisplayTZ)
 		zwStatus = d.CVE
 	}
-	serverconfighttp.Register(signIn, serverconfig.FromConfig(d.Config), zwStatus, d.Config.DisplayTZ)
+	serverconfighttp.Register(signIn, serverconfig.FromConfig(d.Config, investigations.MaxWaitingRuns), zwStatus, d.Config.DisplayTZ)
 	api := httpserver.BodyLimits{
 		DrainLimit: drainLimit,
 		Base:       httpserver.DefaultBodyBase,
