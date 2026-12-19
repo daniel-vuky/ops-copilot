@@ -69,6 +69,8 @@ import (
 	oauthsqlite "github.com/daniel-vuky/ops-copilot/internal/oauth/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/backup"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/backup/adapters/localfs"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/clock"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/config"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/jobs"
@@ -239,6 +241,12 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 	// a scan a previous run left is run (ADR 0020 decision 2).
 	cveSvc, err := cveDeps(cfg, db, clock.System{}, sched, logger, stackSvc, projSvc, notifySvc, newCVESources(cfg))
 	if err != nil {
+		logStartError(ctx, logger, err)
+		return exitError
+	}
+	// The daily backup registers its platform.backup kind here, before
+	// Recover, so a backup a previous run left is run (ADR 0025 decision 2).
+	if err := backupDeps(cfg, db, sched, logger); err != nil {
 		logStartError(ctx, logger, err)
 		return exitError
 	}
@@ -725,6 +733,35 @@ func cveDeps(cfg config.Config, db *sqlite.DB, clk clock.Clock, sched *jobs.Sche
 		return nil, &startError{msg: "job kind registration failed", err: err}
 	}
 	return svc, nil
+}
+
+// backupDeps builds the daily backup of ADR 0025 on db and the files under
+// cfg.DataDir, and registers its platform.backup kind on sched (decision
+// 2), whose daily start is 03:00 in cfg.DisplayLocation. Call it before
+// knowledgeDeps, which runs sched.Recover (ADR 0006 §5), so a backup a
+// previous run left queued or running is run; the first one runs once
+// sched.Run starts, after knowledgeDeps made uploads/. The backup needs no
+// shutdown step: it ends on its job's context (ADR 0006 §8). A failure is
+// a *startError.
+func backupDeps(cfg config.Config, db *sqlite.DB, sched *jobs.Scheduler, logger *slog.Logger) error {
+	files, err := localfs.New(cfg.DataDir)
+	if err != nil {
+		return &startError{msg: "backup setup failed", err: err}
+	}
+	svc, err := backup.New(backup.Deps{
+		Snapshots: db,
+		Files:     files,
+		Clock:     clock.System{},
+		Location:  cfg.DisplayLocation,
+		Logger:    logger,
+	})
+	if err != nil {
+		return &startError{msg: "backup setup failed", err: err}
+	}
+	if err := sched.Register(svc.BackupKind()); err != nil {
+		return &startError{msg: "job kind registration failed", err: err}
+	}
+	return nil
 }
 
 // filterProjectName is the CVE service's Filter: secretfilter.Text with
