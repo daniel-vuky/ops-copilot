@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -83,9 +84,10 @@ type checked struct {
 
 // check is the check step (ADR 0024 §12.1), one Write: a final run stays
 // as it is; a stop request makes it stopped; no investigator makes it
-// failed (investigator_off); a budget the recorded spend reached makes it
-// failed with that budget's reason, its provisional finding kept with the
-// budget's summary. Otherwise the run is started, which clears an earlier
+// failed (investigator_off), clearing any report part an earlier attempt
+// left; a budget the recorded spend reached makes it failed with that
+// budget's reason, its provisional finding kept with the budget's
+// summary. Otherwise the run is started, which clears an earlier
 // attempt's steps and provisional report, and the prompt's inputs are
 // read. A missing run is a permanent error.
 func (s *RunService) check(ctx context.Context, id int64) (checked, error) {
@@ -150,7 +152,9 @@ func (s *RunService) endAtCheck(run Run, now time.Time) (Finish, bool) {
 	case run.StopRequestedAt != nil:
 		return Finish{State: RunStopped, At: now, BudgetSummary: SummaryStopped}, true
 	case s.investigator == nil:
-		return Finish{State: RunFailed, Reason: ReasonInvestigatorOff, At: now}, true
+		// Not a budget or stopped end: no partial finding (ADR 0024 §12.5),
+		// so a finding an earlier attempt left is cleared.
+		return Finish{State: RunFailed, Reason: ReasonInvestigatorOff, At: now, Report: &Report{}}, true
 	}
 	if reason := s.reached(run.Spend, true); reason != "" {
 		return Finish{State: RunFailed, Reason: reason, At: now, BudgetSummary: BudgetSummary(reason)}, true
@@ -502,9 +506,9 @@ func (a *attempt) decide(refused EndReason, final bool, cause error, text, lates
 	case invErr == nil:
 		p.finish = report(text)
 	case errors.Is(invErr, ErrCredentialExpired):
-		p.finish = &Finish{State: RunFailed, Reason: ReasonCredentialExpired}
+		p.finish = &Finish{State: RunFailed, Reason: ReasonCredentialExpired, Report: &Report{}}
 	case errors.Is(invErr, ErrPermanent):
-		p.finish = &Finish{State: RunFailed, Reason: ReasonInvestigatorFailed}
+		p.finish = &Finish{State: RunFailed, Reason: ReasonInvestigatorFailed, Report: &Report{}}
 	default:
 		p.other = invErr
 	}
@@ -531,10 +535,13 @@ func partial(state RunState, reason EndReason, text string) *Finish {
 // report returns the finish of a run whose investigator returned text with
 // no error (ADR 0024 §12.5, §13): reported with the filtered report;
 // failed with filter_failed and no part stored when the filter fails; or
-// failed with investigator_failed for an empty text.
+// failed with investigator_failed for a text that is empty or only white
+// space. A failed run keeps no report part: only budget and stopped ends
+// keep a partial finding (ADR 0024 §12.5), so the provisional finding is
+// cleared.
 func report(text string) *Finish {
-	if text == "" {
-		return &Finish{State: RunFailed, Reason: ReasonInvestigatorFailed}
+	if strings.TrimSpace(text) == "" {
+		return &Finish{State: RunFailed, Reason: ReasonInvestigatorFailed, Report: &Report{}}
 	}
 	parsed, _ := ParseReport(text)
 	r, err := FilterReport(parsed)

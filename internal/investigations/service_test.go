@@ -451,12 +451,25 @@ func TestOnFailedHook(t *testing.T) {
 		t.Parallel()
 		e := newRunEnv(t)
 		_, run := e.openWithRun(t, "hook-failed", "Disk full")
+		// The last attempt left the run investigating with a provisional
+		// finding.
+		e.write(t, func(ctx context.Context) error {
+			if ok, err := e.st.Start(ctx, run.ID, runT0); err != nil || !ok {
+				return errors.Join(err, errors.New("not started"))
+			}
+			return e.st.Record(ctx, run.ID, investigations.RunUpdate{SetFinding: true, Finding: "provisional finding"})
+		})
 		if err := e.hook(t, jobs.Job{ID: run.JobID, Kind: investigations.RunKind, Payload: e.job(t, run.JobID).Payload, Attempt: 3}, jobs.ReasonFailed); err != nil {
 			t.Fatalf("hook: %v", err)
 		}
 		got := e.mustRun(t, run.ID)
 		if got.State != investigations.RunFailed || got.EndReason != investigations.ReasonInvestigatorFailed || got.FinishedAt == nil {
 			t.Errorf("run = %s %q finished %v, want failed investigator_failed", got.State, got.EndReason, got.FinishedAt)
+		}
+		// Only budget and stopped ends keep a partial finding (ADR 0024
+		// §12.5).
+		if got.Report != (investigations.Report{}) {
+			t.Errorf("report = %+v, want every report column cleared", got.Report)
 		}
 	})
 

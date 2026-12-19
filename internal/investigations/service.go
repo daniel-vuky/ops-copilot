@@ -183,9 +183,10 @@ func (s *RunService) Kind() jobs.Kind {
 
 // onFailed is the kind's FailedHook (ADR 0024 §11). It runs inside the
 // scheduler's Write and moves a run that is not final: to stopped for a
-// cancelled job or a run with a stop request, else to failed with
-// investigator_failed. A payload it cannot read or a missing run changes
-// nothing. It logs nothing.
+// cancelled job or a run with a stop request, keeping its provisional
+// finding under the stopped summary, else to failed with
+// investigator_failed and every report column cleared. A payload it
+// cannot read or a missing run changes nothing. It logs nothing.
 func (s *RunService) onFailed(ctx context.Context, job jobs.Job, reason jobs.Reason, _ string) error {
 	id, err := decodeRunPayload(job.Payload)
 	if err != nil {
@@ -198,7 +199,9 @@ func (s *RunService) onFailed(ctx context.Context, job jobs.Job, reason jobs.Rea
 	if !found || run.State.Final() {
 		return nil
 	}
-	f := Finish{State: RunFailed, Reason: ReasonInvestigatorFailed, At: s.clock.Now()}
+	// A failed run keeps no partial finding (ADR 0024 §12.5): the report
+	// columns are cleared.
+	f := Finish{State: RunFailed, Reason: ReasonInvestigatorFailed, At: s.clock.Now(), Report: &Report{}}
 	if reason == jobs.ReasonCancelled || run.StopRequestedAt != nil {
 		f = Finish{State: RunStopped, At: f.At, BudgetSummary: SummaryStopped}
 	}

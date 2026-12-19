@@ -6,7 +6,13 @@
 // internal/monitoring (ADR 0015 §1).
 //
 // It also holds the investigation runs of ADR 0024: their model, and the
-// port to the repository that keeps runs and their steps (§5–§6).
+// port to the repository that keeps runs and their steps (§5–§6); the
+// RunService, which queues, reruns and stops runs and plays each attempt
+// of the investigation.run job (§7–§12); the Investigator port its
+// adapters implement (§2); the prompt builder, which puts the filtered
+// alert in a nonce-delimited block (§12.2); and the report parser and
+// filter, which turn the final or latest text into a stored report or
+// partial finding (§13).
 //
 // It is a domain package (ADR 0001 §1): besides the standard library it
 // may import only internal/investigator, internal/secretfilter,
