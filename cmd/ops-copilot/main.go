@@ -161,10 +161,11 @@ func main() {
 // decision 3).
 //
 // Every job kind is registered before the scheduler's Recover (ADR 0006
-// §5): the OAuth cleanup, notify.send, cve.scan, doc.extract, then
-// investigation.run once the investigator's endpoint exists. The run
-// service's start-up reset comes after them and before Recover (ADR 0024
-// §12.6), the document requeue and the upload sweep after Recover.
+// §5): the OAuth cleanup, notify.send, cve.scan, platform.backup,
+// doc.extract, then investigation.run once the investigator's endpoint
+// exists. The run service's start-up reset comes after them and before
+// Recover (ADR 0024 §12.6), the document requeue and the upload sweep
+// after Recover.
 //
 // "extract" is dispatched before the configuration is read: it raises the
 // process's oom_score_adj and returns extractor.Run's status for the file
@@ -803,11 +804,10 @@ func cveDeps(cfg config.Config, db *sqlite.DB, clk clock.Clock, sched *jobs.Sche
 // backupDeps builds the daily backup of ADR 0025 on db and the files under
 // cfg.DataDir, and registers its platform.backup kind on sched (decision
 // 2), whose daily start is 03:00 in cfg.DisplayLocation. Call it before
-// knowledgeDeps, which runs sched.Recover (ADR 0006 §5), so a backup a
-// previous run left queued or running is run; the first one runs once
-// sched.Run starts, after knowledgeDeps made uploads/. The backup needs no
-// shutdown step: it ends on its job's context (ADR 0006 §8). A failure is
-// a *startError.
+// sched.Recover (ADR 0006 §5), so a backup a previous run left queued or
+// running is run; the first one runs once sched.Run starts, after
+// knowledgeDeps made uploads/. The backup needs no shutdown step: it ends
+// on its job's context (ADR 0006 §8). A failure is a *startError.
 func backupDeps(cfg config.Config, db *sqlite.DB, sched *jobs.Scheduler, logger *slog.Logger) error {
 	files, err := localfs.New(cfg.DataDir)
 	if err != nil {
