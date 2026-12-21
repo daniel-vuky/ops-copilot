@@ -2,7 +2,7 @@ import { useId } from "react";
 import { errorText } from "../api/client";
 import type { ServerConfigResponse } from "../api/types";
 import { useServerConfig } from "./api";
-import { formatDateTime } from "./format";
+import { formatDateTime, formatTokens } from "./format";
 
 /** peopleWord is the Allowed people row's word: "email" for one, else "emails". */
 function peopleWord(count: number): string {
@@ -47,6 +47,31 @@ function CompanyMcpValue({ row }: { row: ServerConfigResponse["company_mcp"] }) 
 }
 
 /**
+ * BudgetValue is the Budget per run row (ADR 0024 decision 15), for example
+ * "200k tokens · 30 turns · 10 min".
+ */
+function BudgetValue({ row }: { row: ServerConfigResponse["budget"] }) {
+  return (
+    <>
+      <span className="mono">{formatTokens(row.tokens)}</span> tokens · <span className="mono">{row.turns}</span> turns
+      · <span className="mono">{row.minutes}</span> min
+    </>
+  );
+}
+
+/**
+ * ConcurrencyValue is the Concurrency row (ADR 0024 decision 15), for
+ * example "2 running, 20 waiting at most".
+ */
+function ConcurrencyValue({ row }: { row: ServerConfigResponse["concurrency"] }) {
+  return (
+    <>
+      <span className="mono">{row.running}</span> running, <span className="mono">{row.waiting}</span> waiting at most
+    </>
+  );
+}
+
+/**
  * Rows are the rows of the panel, in the order of the design (ADR 0019
  * decision 1), then the Zero Wire row last (ADR 0020 decision 21).
  */
@@ -61,6 +86,16 @@ function Rows({ config }: { config: ServerConfigResponse }) {
       <dd>{listText(config.allowed_domains)}</dd>
       <dt>Admins</dt>
       <dd>{listText(config.admins)}</dd>
+      <dt>Model</dt>
+      <dd className="mono">{config.model}</dd>
+      <dt>Budget per run</dt>
+      <dd>
+        <BudgetValue row={config.budget} />
+      </dd>
+      <dt>Concurrency</dt>
+      <dd>
+        <ConcurrencyValue row={config.concurrency} />
+      </dd>
       <dt>Company MCP</dt>
       <dd>
         <CompanyMcpValue row={config.company_mcp} />

@@ -90,7 +90,7 @@ func open(t *testing.T, db *platformsqlite.DB, s *Store, inv investigations.Inve
 	var id int64
 	mustWrite(t, db, func(ctx context.Context) error {
 		var err error
-		id, err = s.Open(ctx, inv, first)
+		id, _, err = s.Open(ctx, inv, first)
 		return err
 	})
 	return id
@@ -144,6 +144,10 @@ func payloads(t *testing.T, db *platformsqlite.DB, id int64) []*string {
 
 func TestOpenAndGet(t *testing.T) {
 	db, s := openStore(t)
+	// Another investigation with two events first, so the ids under test
+	// differ: investigation 2, first event 3.
+	other := open(t, db, s, newInvestigation("other", t0), firing(t0))
+	attach(t, db, s, other, firing(t0))
 	want := newInvestigation("a", t0)
 	want.Severity = investigations.SeverityCritical
 	want.LastEventAt = t0.Add(time.Second)
@@ -154,7 +158,12 @@ func TestOpenAndGet(t *testing.T) {
 	first := firing(t0)
 	first.Severity = investigations.SeverityCritical
 
-	id := open(t, db, s, want, first)
+	var id, eventID int64
+	mustWrite(t, db, func(ctx context.Context) error {
+		var err error
+		id, eventID, err = s.Open(ctx, want, first)
+		return err
+	})
 	if id <= 0 {
 		t.Fatalf("Open id = %d, want > 0", id)
 	}
@@ -181,15 +190,19 @@ func TestOpenAndGet(t *testing.T) {
 	}
 
 	// The first event is stored with its state, severity, time and payload.
+	// Open returns the first event's row id (ADR 0024 §7).
 	var (
 		state, severity, payload string
-		received                 int64
+		received, rowID          int64
 	)
 	err := db.Reader().QueryRowContext(t.Context(),
-		"SELECT state, severity, received_at, payload FROM alert_events WHERE investigation_id = ?", id,
-	).Scan(&state, &severity, &received, &payload)
+		"SELECT id, state, severity, received_at, payload FROM alert_events WHERE investigation_id = ?", id,
+	).Scan(&rowID, &state, &severity, &received, &payload)
 	if err != nil {
 		t.Fatalf("read first event: %v", err)
+	}
+	if eventID != rowID || eventID == id {
+		t.Errorf("Open first event id = %d (investigation %d), want the event's row id %d", eventID, id, rowID)
 	}
 	if state != "firing" || severity != "critical" || received != t0.UnixMilli() || payload != string(first.Payload) {
 		t.Errorf("first event = %q %q %d %q, want firing critical %d %q",
@@ -239,7 +252,7 @@ func TestFindRecentWindow(t *testing.T) {
 
 	// Inside a Write, FindRecent sees the Write's rows.
 	mustWrite(t, db, func(ctx context.Context) error {
-		id, err := s.Open(ctx, newInvestigation("c", t0), firing(t0))
+		id, _, err := s.Open(ctx, newInvestigation("c", t0), firing(t0))
 		if err != nil {
 			return err
 		}
@@ -352,7 +365,7 @@ func TestAttachUnknownInvestigation(t *testing.T) {
 
 func TestWritesOutsideWriteFail(t *testing.T) {
 	db, s := openStore(t)
-	if _, err := s.Open(t.Context(), newInvestigation("a", t0), firing(t0)); !errors.Is(err, store.ErrNoWriteTx) {
+	if _, _, err := s.Open(t.Context(), newInvestigation("a", t0), firing(t0)); !errors.Is(err, store.ErrNoWriteTx) {
 		t.Errorf("Open outside a Write: %v, want ErrNoWriteTx", err)
 	}
 	id := open(t, db, s, newInvestigation("b", t0), firing(t0))
@@ -366,7 +379,7 @@ func TestUnknownProjectRefused(t *testing.T) {
 	inv := newInvestigation("a", t0)
 	inv.ProjectID = 999
 	err := db.Write(t.Context(), func(ctx context.Context) error {
-		_, err := s.Open(ctx, inv, firing(t0))
+		_, _, err := s.Open(ctx, inv, firing(t0))
 		return err
 	})
 	if err == nil {
@@ -405,7 +418,7 @@ func TestSchemaRefusesBadValues(t *testing.T) {
 			inv, ev := newInvestigation(tc.name, t0), firing(t0)
 			tc.edit(&inv, &ev)
 			err := db.Write(t.Context(), func(ctx context.Context) error {
-				_, err := s.Open(ctx, inv, ev)
+				_, _, err := s.Open(ctx, inv, ev)
 				return err
 			})
 			if err == nil {

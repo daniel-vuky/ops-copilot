@@ -42,6 +42,8 @@ const (
 	reasonNewRelicNet  = "nrtools domain package imports net/http"
 	reasonCompany      = "docstools imports the company MCP proxy"
 	reasonCompanyNet   = "companymcp domain package imports net/http"
+	reasonTestKit      = "investigatortest is imported by a non-test file outside its own directory"
+	reasonTestKitTest  = "investigatortest is imported by a test file outside an external test package"
 )
 
 // violation is one import that breaks the rule.
@@ -104,6 +106,13 @@ const (
 	companyNetImport = "net/http"
 )
 
+// investigatortestDir is the directory of the fake adapter and the shared
+// adapter test set. Only test files of an external test package (a package
+// name ending in "_test") may import it (a path inside the module) or a
+// package below it; a non-test file may only in investigatortestDir itself
+// (ADR 0024 decision 1). It is the one rule that test files are held to.
+const investigatortestDir = "internal/investigations/investigatortest"
+
 // walkRoots are the trees checkImports walks. Each must exist.
 var walkRoots = []string{"internal", "cmd", "web"}
 
@@ -118,8 +127,9 @@ var skipPaths = map[string]bool{
 
 // checkImports walks the internal, cmd and web trees of fsys and returns
 // every import that breaks the rules, in walk (lexical) order. module is
-// the module path from go.mod. Test files are never checked. Under internal
-// and cmd, no file outside cvssAdapter may import go-cvss (ADR 0020
+// the module path from go.mod. Test files are held only to the
+// investigatortest rule (testKitViolation), which every file of every tree
+// is held to first. Under internal and cmd, no file outside cvssAdapter may import go-cvss (ADR 0020
 // decision 1) and no file under docstoolsTree may import the investigator
 // (ADR 0021 decision 1), the New Relic tools (ADR 0022 decision 1) or the
 // company MCP proxy (ADR 0023 decision 1); apart from that, files in an
@@ -157,6 +167,7 @@ func checkImports(fsys fs.FS, module string) ([]violation, error) {
 			if err != nil {
 				return fmt.Errorf("parse %s: %w", p, err)
 			}
+			test := strings.HasSuffix(d.Name(), "_test.go")
 			web := root == "web"
 			dir := path.Dir(p)
 			adapter := !web && hasSegment(dir, "adapters")
@@ -168,6 +179,10 @@ func checkImports(fsys fs.FS, module string) ([]violation, error) {
 				}
 				var reason string
 				switch {
+				case inTree(imp, module+"/"+investigatortestDir):
+					reason = testKitViolation(dir, f.Name.Name, test)
+				case test:
+					// No other rule holds test files.
 				case web:
 					reason = webImportViolation(imp, module)
 				case inTree(imp, cvssModule) && !inTree(dir, cvssAdapter):
@@ -216,11 +231,24 @@ func skipDir(name string) bool {
 	return name == "testdata" || hasIgnoredPrefix(name)
 }
 
-// skipFile reports whether a file is left out: anything that is not a
-// non-test Go file, and, like the go tool, names starting with "." or "_".
+// skipFile reports whether a file is left out: anything that is not a Go
+// file, and, like the go tool, names starting with "." or "_".
 func skipFile(name string) bool {
-	return !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") ||
-		hasIgnoredPrefix(name)
+	return !strings.HasSuffix(name, ".go") || hasIgnoredPrefix(name)
+}
+
+// testKitViolation returns why a file in dir, of package pkg, may not import
+// investigatortest or a package below it, or "" when it may (ADR 0024
+// decision 1). test says whether it is a test file.
+func testKitViolation(dir, pkg string, test bool) string {
+	switch {
+	case test && !strings.HasSuffix(pkg, "_test"):
+		return reasonTestKitTest
+	case !test && dir != investigatortestDir:
+		return reasonTestKit
+	default:
+		return ""
+	}
 }
 
 // hasIgnoredPrefix reports whether the go tool ignores a file or directory
@@ -314,9 +342,10 @@ func hasSegment(p, seg string) bool {
 // package imports net/smtp, net/http or crypto/tls, no CVE domain package
 // imports net/http or encoding/xml, no nrtools or companymcp domain package
 // imports net/http, no file outside an adapter or a cmd test imports the MCP
-// SDK, no file outside the CVSS adapter imports go-cvss, and no file under
+// SDK, no file outside the CVSS adapter imports go-cvss, no file under
 // internal/docstools imports the investigator, the New Relic tools or the
-// company MCP proxy.
+// company MCP proxy, and investigatortest is imported only by test files of
+// an external test package.
 func TestRepositoryFollowsImportRule(t *testing.T) {
 	t.Parallel()
 
@@ -464,6 +493,34 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		),
 		"internal/companymcpx/z.go": goFile("companymcpx", "net/http"),
 		"cmd/app/company.go":        goFile("main", module+"/internal/companymcp", module+"/internal/companymcp/adapters/mcpclient"),
+		// investigatortest is imported only by test files of an external
+		// test package (ADR 0024 decision 1): not by a non-test file outside
+		// its own directory, adapters and cmd included, and not by a test
+		// file of an internal test package; a look-alike path is not the
+		// rule's concern.
+		"internal/investigations/investigatortest/fake.go": goFile("investigatortest", module+"/internal/investigations"),
+		"internal/investigations/investigatortest/fake_test.go": goFile("investigatortest_test",
+			module+"/internal/investigations/investigatortest",
+		),
+		"internal/investigations/investigatortest/sub/y.go": goFile("sub", module+"/internal/investigations/investigatortest"),
+		"internal/investigations/attempt_test.go": goFile("investigations_test",
+			module+"/internal/investigations/investigatortest",
+		),
+		"internal/investigations/inner_test.go": goFile("investigations",
+			module+"/internal/investigations/investigatortest",
+		),
+		"internal/investigations/wiring.go": goFile("investigations",
+			module+"/internal/investigations/investigatortest",
+			module+"/internal/investigations/investigatortestx",
+		),
+		"internal/investigations/adapters/claudecli/cli.go": goFile("claudecli",
+			module+"/internal/investigations/investigatortest",
+		),
+		"internal/investigations/adapters/claudecli/cli_test.go": goFile("claudecli_test",
+			module+"/internal/investigations/investigatortest",
+		),
+		"cmd/app/runs.go":      goFile("main", module+"/internal/investigations/investigatortest"),
+		"cmd/app/runs_test.go": goFile("main", module+"/internal/investigations/investigatortest"),
 		"internal/billing/ok.go": goFile("billing",
 			"fmt",
 			module+"/internal/platform/clock",
@@ -524,6 +581,10 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		{"companymcp in docstools", "internal/docstools/company.go", module + "/internal/companymcp", reasonCompany},
 		{"nrtools in docstools", "internal/docstools/newrelic.go", module + "/internal/nrtools", reasonNewRelic},
 		{"investigator in docstools", "internal/docstools/tools.go", module + "/internal/investigator", reasonInvestigator},
+		{"investigatortest in an adapter", "internal/investigations/adapters/claudecli/cli.go", module + "/internal/investigations/investigatortest", reasonTestKit},
+		{"investigatortest in an internal test package", "internal/investigations/inner_test.go", module + "/internal/investigations/investigatortest", reasonTestKitTest},
+		{"investigatortest in its own sub-package", "internal/investigations/investigatortest/sub/y.go", module + "/internal/investigations/investigatortest", reasonTestKit},
+		{"investigatortest in a domain package", "internal/investigations/wiring.go", module + "/internal/investigations/investigatortest", reasonTestKit},
 		{"net/smtp in notify", "internal/notify/send.go", "net/smtp", reasonNotifyNet},
 		{"net/http in notify", "internal/notify/send.go", "net/http", reasonNotifyNet},
 		{"crypto/tls in notify", "internal/notify/send.go", "crypto/tls", reasonNotifyNet},
@@ -535,6 +596,8 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		{"go-cvss in another domain", "internal/stacks/score.go", "github.com/pandatix/go-cvss/31", reasonCVSS},
 		{"go-cvss in a cmd file", "cmd/app/cvss.go", "github.com/pandatix/go-cvss/31", reasonCVSS},
 		{"MCP SDK in a cmd file", "cmd/app/mcp.go", "github.com/modelcontextprotocol/go-sdk/mcp", reasonMCPSDK},
+		{"investigatortest in a cmd file", "cmd/app/runs.go", module + "/internal/investigations/investigatortest", reasonTestKit},
+		{"investigatortest in a cmd test of package main", "cmd/app/runs_test.go", module + "/internal/investigations/investigatortest", reasonTestKitTest},
 		{"web adapter not exempt", "web/adapters/x/x.go", "github.com/vendor/sdk", reasonWebNotStdlib},
 		{"go-cvss in web", "web/cvss.go", "github.com/pandatix/go-cvss/31", reasonWebNotStdlib},
 		{"web module package", "web/embed.go", module + "/internal/platform/clock", reasonWebNotStdlib},

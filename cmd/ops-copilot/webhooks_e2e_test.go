@@ -118,13 +118,13 @@ func startStackE2E(t *testing.T) *stackE2E {
 	if err := sched.Register(oauthSvc.CleanupKind()); err != nil {
 		t.Fatalf("register oauth cleanup: %v", err)
 	}
-	docs, err := knowledgeDeps(ctx, cfg, db, sched, logger)
+	docs, err := knowledgeStarted(ctx, cfg, db, sched, logger)
 	if err != nil {
-		t.Fatalf("knowledgeDeps: %v", err)
+		t.Fatalf("knowledgeStarted: %v", err)
 	}
 	projSvc := newProjectsService(cfg, db, clk)
 	stackSvc := newStacksService(cfg, db, clk, logger, projSvc)
-	hooks, err := monitoringDeps(ctx, cfg, db, clk, logger, projSvc)
+	hooks, err := monitoringDeps(ctx, cfg, db, clk, logger, projSvc, nil)
 	if err != nil {
 		t.Fatalf("monitoringDeps: %v", err)
 	}
@@ -782,7 +782,7 @@ func TestMonitoringDepsLoadFailure(t *testing.T) {
 		t.Fatalf("close store: %v", err)
 	}
 	cfg := stackConfig(t.TempDir())
-	svc, err := monitoringDeps(ctx, cfg, db, clock.System{}, discard, newProjectsService(cfg, db, clock.System{}))
+	svc, err := monitoringDeps(ctx, cfg, db, clock.System{}, discard, newProjectsService(cfg, db, clock.System{}), nil)
 	var se *startError
 	if !errors.As(err, &se) || se.msg != "webhook token load failed" || se.err == nil {
 		t.Fatalf("monitoringDeps on a closed store = %v, %v; want the startError %q", svc, err, "webhook token load failed")

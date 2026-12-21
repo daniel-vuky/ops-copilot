@@ -13,6 +13,9 @@ function config(over: Partial<ServerConfigResponse> = {}): ServerConfigResponse 
     allowed_people: 18,
     allowed_domains: [],
     admins: ["owner@example.com"],
+    model: "claude-opus-5-5",
+    budget: { tokens: 200000, turns: 30, minutes: 10 },
+    concurrency: { running: 2, waiting: 20 },
     company_mcp: { token_set: true, allowed_tools: 4 },
     zero_wire: { enabled: true, last_fetched_at: "2026-12-10T23:00:07Z" },
     display_tz: "Asia/Ho_Chi_Minh",
@@ -101,7 +104,40 @@ describe("ServerConfigPanel", () => {
 
     expect(await value("Zero Wire")).toBe(text);
     const terms = Array.from(panel().querySelectorAll("dt")).map((dt) => dt.textContent);
-    expect(terms).toEqual(["Allowed people", "Allowed domains", "Admins", "Company MCP", "Zero Wire"]);
+    expect(terms).toEqual([
+      "Allowed people",
+      "Allowed domains",
+      "Admins",
+      "Model",
+      "Budget per run",
+      "Concurrency",
+      "Company MCP",
+      "Zero Wire",
+    ]);
+  });
+
+  it("shows the Model, Budget per run and Concurrency rows after Admins and before Company MCP", async () => {
+    serve(() => json(200, config()));
+    renderPanel();
+
+    expect(await value("Model")).toBe("claude-opus-5-5");
+    expect(await value("Budget per run")).toBe("200k tokens · 30 turns · 10 min");
+    expect(await value("Concurrency")).toBe("2 running, 20 waiting at most");
+    const terms = Array.from(panel().querySelectorAll("dt")).map((dt) => dt.textContent);
+    expect(terms.slice(terms.indexOf("Admins"), terms.indexOf("Company MCP") + 1)).toEqual([
+      "Admins",
+      "Model",
+      "Budget per run",
+      "Concurrency",
+      "Company MCP",
+    ]);
+  });
+
+  it("shows a token budget that is not a multiple of 1,000 with thin spaces", async () => {
+    serve(() => json(200, config({ budget: { tokens: 150500, turns: 5, minutes: 15 } })));
+    renderPanel();
+
+    expect(await value("Budget per run")).toBe("150\u2009500 tokens · 5 turns · 15 min");
   });
 
   it("shows the last fetch in display_tz", async () => {
@@ -114,10 +150,12 @@ describe("ServerConfigPanel", () => {
   });
 
   it("renders values as text, never as markup", async () => {
-    serve(() => json(200, config({ allowed_domains: ["<b>bold</b>.example"] })));
+    serve(() => json(200, config({ allowed_domains: ["<b>bold</b>.example"], model: "<i>model</i>" })));
     renderPanel();
 
     expect(await value("Allowed domains")).toBe("<b>bold</b>.example");
+    expect(await value("Model")).toBe("<i>model</i>");
+    expect(panel().querySelector("i")).toBeNull();
     expect(panel().querySelector("b")).toBeNull();
   });
 

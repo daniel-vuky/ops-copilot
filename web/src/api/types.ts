@@ -379,6 +379,18 @@ export type ServerConfigResponse = {
   allowed_domains: string[];
   /** admins is ADMIN_EMAILS, sorted; empty when none. */
   admins: string[];
+  /** model is MODEL, the model every investigation run asks (ADR 0024 decision 15). */
+  model: string;
+  /**
+   * budget is the Budget per run row: INVESTIGATION_MAX_TOKENS,
+   * INVESTIGATION_MAX_TURNS and INVESTIGATION_MAX_MINUTES.
+   */
+  budget: { tokens: number; turns: number; minutes: number };
+  /**
+   * concurrency is INVESTIGATION_CONCURRENCY and how many runs may wait
+   * (always 20, a build constant).
+   */
+  concurrency: { running: number; waiting: number };
   /**
    * company_mcp says whether COMPANY_MCP_TOKEN is set and how many tools
    * COMPANY_MCP_TOOLS allows; neither value is sent (ADR 0023 decision 10).

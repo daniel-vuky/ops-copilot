@@ -37,7 +37,8 @@ type fakeRepo struct {
 	err error
 	// openErr and attachErr are returned by Open and Attach when set.
 	openErr, attachErr error
-	// nextID is the id Open returns.
+	// nextID is the id Open returns; the first event id it returns is
+	// nextID * 10.
 	nextID int64
 
 	finds    []findCall
@@ -68,12 +69,12 @@ func (r *fakeRepo) FindRecent(_ context.Context, key string, since time.Time) (i
 	return r.found, r.hasFound, nil
 }
 
-func (r *fakeRepo) Open(_ context.Context, inv investigations.Investigation, first investigations.Event) (int64, error) {
+func (r *fakeRepo) Open(_ context.Context, inv investigations.Investigation, first investigations.Event) (id, firstEventID int64, err error) {
 	r.opened = append(r.opened, openCall{inv: inv, first: first})
 	if err := cmp.Or(r.openErr, r.err); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return r.nextID, nil
+	return r.nextID, r.nextID * 10, nil
 }
 
 func (r *fakeRepo) Attach(_ context.Context, id int64, ev investigations.Event) error {
@@ -107,10 +108,18 @@ func (m *fakeMatcher) MatchAlert(_ context.Context, kind projects.ResourceKind, 
 	return m.id, m.err
 }
 
-// fakeTx is a store.Transactor that runs fn in place, after before.
+// fakeTx is a store.Transactor that runs fn in place, after before. It
+// records the Write's steps in log, and counts the Writes whose fn failed,
+// which a real Transactor rolls back.
 type fakeTx struct {
 	before func()
 	calls  int
+	// active is set while fn runs.
+	active bool
+	// rollbacks counts the Writes whose fn returned an error.
+	rollbacks int
+	// log records "begin", "commit" and "rollback", shared with fakeRuns.
+	log *[]string
 }
 
 func (tx *fakeTx) Write(ctx context.Context, fn func(ctx context.Context) error) error {
@@ -118,7 +127,54 @@ func (tx *fakeTx) Write(ctx context.Context, fn func(ctx context.Context) error)
 	if tx.before != nil {
 		tx.before()
 	}
-	return fn(ctx)
+	tx.record("begin")
+	tx.active = true
+	err := fn(ctx)
+	tx.active = false
+	if err != nil {
+		tx.rollbacks++
+		tx.record("rollback")
+		return err
+	}
+	tx.record("commit")
+	return nil
+}
+
+func (tx *fakeTx) record(step string) {
+	if tx.log != nil {
+		*tx.log = append(*tx.log, step)
+	}
+}
+
+// fakeRuns is a monitoring.RunQueuer that records its calls, and whether
+// each ran inside the fake Write.
+type fakeRuns struct {
+	tx  *fakeTx
+	err error
+
+	queued  []queueCall
+	created []investigations.Run
+}
+
+type queueCall struct {
+	inv          investigations.Investigation
+	firstEventID int64
+	inWrite      bool
+}
+
+func (r *fakeRuns) QueueFirstRun(_ context.Context, inv investigations.Investigation, firstEventID int64) (investigations.Run, error) {
+	r.queued = append(r.queued, queueCall{inv: inv, firstEventID: firstEventID, inWrite: r.tx.active})
+	r.tx.record("queue")
+	if r.err != nil {
+		return investigations.Run{}, r.err
+	}
+	return investigations.Run{ID: 77, InvestigationID: inv.ID, Number: 1, AlertEventID: firstEventID,
+		Origin: investigations.OriginAlert, State: investigations.RunQueued, JobID: 88}, nil
+}
+
+func (r *fakeRuns) Created(_ context.Context, run investigations.Run) {
+	r.created = append(r.created, run)
+	r.tx.record("created")
 }
 
 // fakePayload is the payload fakeParse reads.
@@ -153,6 +209,8 @@ type ingestEnv struct {
 	repo  *fakeRepo
 	match *fakeMatcher
 	tx    *fakeTx
+	runs  *fakeRuns
+	steps []string
 	clock *fakeClock
 	logs  *syncBuffer
 }
@@ -163,22 +221,29 @@ func newIngestEnv(t *testing.T, parse monitoring.Parser) *ingestEnv {
 	e := &ingestEnv{
 		repo:  &fakeRepo{nextID: 1001},
 		match: &fakeMatcher{id: 7},
-		tx:    &fakeTx{},
 		clock: &fakeClock{now: testNow},
 		logs:  &syncBuffer{},
 	}
-	e.svc = monitoring.NewService(monitoring.ServiceDeps{
+	e.tx = &fakeTx{log: &e.steps}
+	e.runs = &fakeRuns{tx: e.tx}
+	e.svc = monitoring.NewService(e.deps(parse))
+	return e
+}
+
+// deps returns the ServiceDeps of e, both sources parsing with parse.
+func (e *ingestEnv) deps(parse monitoring.Parser) monitoring.ServiceDeps {
+	return monitoring.ServiceDeps{
 		Tx:             e.tx,
 		Clock:          e.clock,
 		Logger:         logging.New(e.logs, slog.LevelDebug),
 		Investigations: e.repo,
 		Projects:       e.match,
+		Runs:           e.runs,
 		Parsers: map[monitoring.Source]monitoring.Parser{
 			monitoring.SourceNewRelic: parse,
 			monitoring.SourceAzure:    parse,
 		},
-	})
-	return e
+	}
 }
 
 // ingest runs Ingest and fails the test on error.
@@ -771,5 +836,107 @@ func TestIngestLogsNoPayloadText(t *testing.T) {
 				t.Errorf("log output holds the raw id %d times, want %d:\n%s", n, wantIDs, out)
 			}
 		})
+	}
+}
+
+func TestIngestQueuesFirstRun(t *testing.T) {
+	e := newIngestEnv(t, fakeParse)
+	raw := fakeBody(t, "inc-1", "Disk full", monitoring.StateFiring, "app-x")
+
+	res := e.ingest(t, monitoring.SourceNewRelic, raw)
+
+	if res.Outcome != monitoring.OutcomeOpened || res.InvestigationID != 1001 {
+		t.Fatalf("Result = %+v, want opened 1001", res)
+	}
+	if len(e.runs.queued) != 1 {
+		t.Fatalf("QueueFirstRun called %d times, want 1", len(e.runs.queued))
+	}
+	q := e.runs.queued[0]
+	wantInv := e.opened(t).inv
+	wantInv.ID = 1001
+	if q.inv != wantInv || q.firstEventID != 10010 || !q.inWrite {
+		t.Errorf("QueueFirstRun(%+v, %d) in write %v; want (%+v, 10010) inside the Write", q.inv, q.firstEventID, q.inWrite, wantInv)
+	}
+	if len(e.runs.created) != 1 || e.runs.created[0].ID != 77 || e.runs.created[0].InvestigationID != 1001 {
+		t.Errorf("Created calls = %+v, want one with the queued run", e.runs.created)
+	}
+	if want := []string{"begin", "queue", "commit", "created"}; !slices.Equal(e.steps, want) {
+		t.Errorf("steps = %q, want %q", e.steps, want)
+	}
+}
+
+func TestIngestAttachQueuesNothing(t *testing.T) {
+	for _, state := range []monitoring.State{monitoring.StateFiring, monitoring.StateResolved} {
+		t.Run(string(state), func(t *testing.T) {
+			e := newIngestEnv(t, fakeParse)
+			e.repo.found = investigations.Investigation{ID: 42}
+			e.repo.hasFound = true
+
+			e.ingest(t, monitoring.SourceNewRelic, fakeBody(t, "inc-1", "Disk full", state, "app-x"))
+
+			if len(e.runs.queued) != 0 || len(e.runs.created) != 0 {
+				t.Errorf("QueueFirstRun %d, Created %d; want none", len(e.runs.queued), len(e.runs.created))
+			}
+		})
+	}
+	t.Run("dropped", func(t *testing.T) {
+		e := newIngestEnv(t, fakeParse)
+		e.ingest(t, monitoring.SourceNewRelic, fakeBody(t, "inc-1", "Disk full", monitoring.StateResolved, "app-x"))
+		if len(e.runs.queued) != 0 || len(e.runs.created) != 0 {
+			t.Errorf("QueueFirstRun %d, Created %d; want none", len(e.runs.queued), len(e.runs.created))
+		}
+	})
+}
+
+func TestIngestRunQueueErrorRollsBack(t *testing.T) {
+	const (
+		incident = "inc-sentinel-4c1d"
+		title    = "SentinelTitle-8e2a"
+		app      = "sentinel-app-x"
+	)
+	e := newIngestEnv(t, fakeParse)
+	queueErr := errors.New("investigations: queue first run: store failed")
+	e.runs.err = queueErr
+
+	res, err := e.svc.Ingest(t.Context(), monitoring.SourceNewRelic, fakeBody(t, incident, title, monitoring.StateFiring, app))
+
+	if err == nil || !errors.Is(err, queueErr) {
+		t.Fatalf("Ingest = %+v, %v; want an error wrapping the queue error", res, err)
+	}
+	if res != (monitoring.Result{}) {
+		t.Errorf("Result = %+v, want zero", res)
+	}
+	if e.tx.rollbacks != 1 {
+		t.Errorf("rolled back Writes = %d, want 1: the investigation must not be stored", e.tx.rollbacks)
+	}
+	if len(e.runs.created) != 0 {
+		t.Errorf("Created called %d times, want 0", len(e.runs.created))
+	}
+	if errors.Is(err, monitoring.ErrInvalidPayload) {
+		t.Error("the queue error matches ErrInvalidPayload; it must be retryable")
+	}
+	for _, s := range []string{incident, title, app} {
+		if strings.Contains(err.Error(), s) {
+			t.Errorf("error %q holds %q", err, s)
+		}
+	}
+	if out := e.logs.String(); out != "" {
+		t.Errorf("Ingest logged on error:\n%s", out)
+	}
+}
+
+func TestIngestNilRuns(t *testing.T) {
+	e := newIngestEnv(t, fakeParse)
+	d := e.deps(fakeParse)
+	d.Runs = nil
+	e.svc = monitoring.NewService(d)
+
+	res := e.ingest(t, monitoring.SourceNewRelic, fakeBody(t, "inc-1", "Disk full", monitoring.StateFiring, "app-x"))
+
+	if res.Outcome != monitoring.OutcomeOpened {
+		t.Fatalf("Outcome = %s, want opened", res.Outcome)
+	}
+	if len(e.runs.queued) != 0 || len(e.runs.created) != 0 {
+		t.Errorf("QueueFirstRun %d, Created %d; want none", len(e.runs.queued), len(e.runs.created))
 	}
 }

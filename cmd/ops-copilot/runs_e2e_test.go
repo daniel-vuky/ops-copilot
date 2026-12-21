@@ -1,0 +1,998 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/daniel-vuky/ops-copilot/internal/investigations"
+	invsqlite "github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/clock"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/config"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/jobs"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/logging"
+	"github.com/daniel-vuky/ops-copilot/internal/projects"
+)
+
+// realNewInvestigatorAdapter is the binary's newInvestigatorAdapter, kept
+// before any test replaces it: package variables are set before TestMain
+// runs.
+var realNewInvestigatorAdapter = newInvestigatorAdapter
+
+// runWait bounds every wait for a run's state in these tests: the run job
+// is claimed on the nudge of its Enqueue, so the waits are short.
+const runWait = 10 * time.Second
+
+// The values of the run end-to-end tests. Only synthetic hosts, emails and
+// texts appear here; each text is in no other value of these tests, so a
+// log line that holds one leaks it.
+const (
+	runsRecipient = "oncall@" + stackMailDomain
+	runsTitle     = "Disk full on the quokka worker"
+	runsProject   = "Wombat shop"
+	runsApp       = "wombat-api"
+	runsSummary   = "The numbat volume filled."
+	runsFinding   = "The worker's numbat volume filled with rotated logs."
+	runsFix       = "Rotate the platypus logs daily."
+	// runsReport is the final answer of the reporting investigator, in the
+	// report format of ADR 0024 decision 13.
+	runsReport = `{"summary":"` + runsSummary + `","finding":"` + runsFinding +
+		`","fix":{"kind":"text","text":"` + runsFix + `"}}`
+	// warnNoInvestigator is the start's one warning when this binary has no
+	// investigator (ADR 0024 decision 3).
+	warnNoInvestigator = "investigations: no investigator; runs fail with investigator_off"
+)
+
+// The usage of the reporting investigator's two turns: 120 and 250 counted
+// tokens (ADR 0024 decision 2).
+var (
+	runsTurn1 = investigations.Usage{Input: 100, Output: 20, CacheRead: 999}
+	runsTurn2 = investigations.Usage{Input: 200, Output: 50}
+)
+
+// testInvestigator is the investigator of these tests in place of an
+// adapter. When block is false it calls search_docs once through the tool
+// set and returns runsReport; when block is true it waits until its
+// context ends. Each Investigate first sends its run's id on started,
+// when there is room.
+type testInvestigator struct {
+	block   bool
+	started chan int64
+}
+
+func newTestInvestigator(block bool) *testInvestigator {
+	return &testInvestigator{block: block, started: make(chan int64, 64)}
+}
+
+func (f *testInvestigator) Investigate(ctx context.Context, req investigations.Request) (investigations.Outcome, error) {
+	select {
+	case f.started <- req.Run.Info().ID:
+	default:
+	}
+	if f.block {
+		<-ctx.Done()
+		return investigations.Outcome{}, context.Cause(ctx)
+	}
+	if err := req.Turn(ctx, investigations.TurnReport{Usage: runsTurn1}); err != nil {
+		return investigations.Outcome{}, err
+	}
+	if a := req.Tools.Call(ctx, req.Run, "search_docs", json.RawMessage(`{"query":"disk"}`)); a.IsError() {
+		return investigations.Outcome{}, errors.New("test investigator: search_docs answered " + string(a.Outcome))
+	}
+	if err := req.Turn(ctx, investigations.TurnReport{Usage: runsTurn2, Final: true, Text: runsReport}); err != nil {
+		return investigations.Outcome{Text: runsReport}, err
+	}
+	return investigations.Outcome{Text: runsReport}, nil
+}
+
+// useInvestigator makes newInvestigatorAdapter return inv until the test
+// ends.
+func useInvestigator(t *testing.T, inv investigations.Investigator) {
+	t.Helper()
+	newInvestigatorAdapter = func(config.Config) investigations.Investigator { return inv }
+	t.Cleanup(func() { newInvestigatorAdapter = realNewInvestigatorAdapter })
+}
+
+// runsEnv is the environment of the run end-to-end tests, with dir as
+// DATA_DIR.
+func runsEnv(dir string) map[string]string {
+	return map[string]string{
+		"PUBLIC_URL":           stackOrigin,
+		"GOOGLE_CLIENT_ID":     "client.apps.example",
+		"GOOGLE_CLIENT_SECRET": "example-client-secret-value",
+		"ALLOWED_EMAILS":       stackMember + "," + stackAdmin,
+		"ALLOWED_DOMAINS":      stackMailDomain,
+		"ADMIN_EMAILS":         stackAdmin,
+		"DATA_DIR":             dir,
+		"DISPLAY_TZ":           "Asia/Ho_Chi_Minh",
+		"ZERO_WIRE_ENABLED":    "false",
+	}
+}
+
+// runsE2E is the whole server as run wires it, with the fake Google
+// provider in place of Google: the configuration read by config.Load, the
+// store, the scheduler with every kind run registers but the CVE scan, the
+// notifications, the projects, the document library, the investigator's
+// endpoint, the run service with its kind, the start-up reset, the
+// scheduler's Recover, the library's start, the webhook tokens and the
+// public port with the two run routes, served beside the endpoint and the
+// scheduler (runTogether), in run's order.
+type runsE2E struct {
+	*stackE2E
+	cfg      config.Config
+	db       *sqlite.DB
+	store    *invsqlite.Store
+	sched    *jobs.Scheduler
+	projects *projects.Service
+}
+
+// startRunsE2E starts the stack with env; it stops at the end of the
+// test, before the store closes.
+func startRunsE2E(t *testing.T, env map[string]string) *runsE2E {
+	t.Helper()
+	cfg, err := config.Load(envOf(env))
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	logs := &lockedBuffer{}
+	logger := logging.New(logs, slog.LevelDebug)
+	ctx := context.Background()
+	clk := clock.System{}
+
+	db, err := sqlite.Open(ctx, sqlite.Options{Dir: cfg.DataDir, Logger: logger})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+
+	sched := newScheduler(db, clk, logger)
+	oauthSvc := newOAuthService(cfg, db, clk, logger)
+	if err := sched.Register(oauthSvc.CleanupKind()); err != nil {
+		t.Fatalf("register oauth cleanup: %v", err)
+	}
+	notifySvc, err := notifyDeps(cfg, db, clk, sched, logger)
+	if err != nil {
+		t.Fatalf("notifyDeps: %v", err)
+	}
+	projSvc := newProjectsService(cfg, db, clk)
+	stackSvc := newStacksService(cfg, db, clk, logger, projSvc)
+	docs, err := knowledgeDeps(cfg, db, sched, logger)
+	if err != nil {
+		t.Fatalf("knowledgeDeps: %v", err)
+	}
+	inv, err := startInvestigator(ctx, logger, investigatorTools(docs)...)
+	if err != nil {
+		t.Fatalf("startInvestigator: %v", err)
+	}
+	t.Cleanup(func() { _ = inv.Close() })
+	runs, err := runsDeps(ctx, cfg, db, clk, sched, logger, notifySvc, projSvc, inv)
+	if err != nil {
+		t.Fatalf("runsDeps: %v", err)
+	}
+	if err := runs.ResetAtStart(ctx); err != nil {
+		t.Fatalf("ResetAtStart: %v", err)
+	}
+	if err := sched.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if err := knowledgeStart(ctx, docs, logger); err != nil {
+		t.Fatalf("knowledgeStart: %v", err)
+	}
+	hooks, err := monitoringDeps(ctx, cfg, db, clk, logger, projSvc, runs)
+	if err != nil {
+		t.Fatalf("monitoringDeps: %v", err)
+	}
+	idp := newFakeIDP()
+	ready := &httpserver.Readiness{}
+	stopping := make(chan struct{})
+	h, err := newHTTPHandler(httpDeps{
+		Config:     cfg,
+		DB:         db,
+		Clock:      clk,
+		Logger:     logger,
+		Ready:      ready,
+		Provider:   idp,
+		Knowledge:  docs,
+		OAuth:      oauthSvc,
+		Projects:   projSvc,
+		Stacks:     stackSvc,
+		Monitoring: hooks,
+		Notify:     notifySvc,
+		Runs:       runs,
+		Stopping:   stopping,
+	})
+	if err != nil {
+		t.Fatalf("newHTTPHandler: %v", err)
+	}
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := httpserver.NewServer(h, ready, logger)
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		serve := func(ctx context.Context) error {
+			return serveSignalling(ctx, stopping, func(ctx context.Context) error { return srv.Run(ctx, ln) })
+		}
+		done <- runTogether(runCtx, serve, inv.Serve, sched.Run)
+	}()
+
+	tr := &http.Transport{}
+	s := &stackE2E{
+		t:    t,
+		addr: ln.Addr().String(),
+		idp:  idp,
+		client: &http.Client{
+			Transport:     tr,
+			Timeout:       rawWait,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		logs:   logs,
+		cancel: cancel,
+		done:   done,
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	t.Cleanup(s.stop)
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("log:\n%s", logs.String())
+		}
+	})
+	return &runsE2E{stackE2E: s, cfg: cfg, db: db, store: invsqlite.NewStore(db), sched: sched, projects: projSvc}
+}
+
+// newRelicToken creates the New Relic webhook URL as the admin and
+// returns its token.
+func (e *runsE2E) newRelicToken() string {
+	e.t.Helper()
+	_, tok := e.signedIn(stackAdmin).webhookURL("newrelic", "")
+	return tok
+}
+
+// alert posts a New Relic alert with incident id, title and the impacted
+// entities to the hook route of tok, and fails unless it is ingested (an
+// empty 202).
+func (e *runsE2E) alert(tok, id, title string, entities ...string) {
+	e.t.Helper()
+	body := map[string]any{"id": id, "priority": "HIGH", "state": "ACTIVATED", "title": title}
+	if len(entities) > 0 {
+		body["impactedEntities"] = entities
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		e.t.Fatalf("marshal alert: %v", err)
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		"http://"+e.addr+"/hooks/newrelic/"+tok, bytes.NewReader(raw))
+	if err != nil {
+		e.t.Fatalf("alert %s: %v", id, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := e.client.Do(req)
+	if err != nil {
+		e.t.Fatalf("alert %s: %v", id, err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	got, _ := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusAccepted || len(got) != 0 {
+		e.t.Fatalf("alert %s: status %d, body %q; want an empty 202", id, res.StatusCode, got)
+	}
+}
+
+// run returns run number of investigation invID, failing when there is
+// none.
+func (e *runsE2E) run(invID int64, number int) investigations.Run {
+	e.t.Helper()
+	r, found, err := e.store.RunByNumber(context.Background(), invID, number)
+	if err != nil || !found {
+		e.t.Fatalf("run %d of investigation %d: found %v, error %v", number, invID, found, err)
+	}
+	return r
+}
+
+// waitRun polls run number of investigation invID until it is in state
+// want, failing after runWait, and returns it.
+func (e *runsE2E) waitRun(invID int64, number int, want investigations.RunState) investigations.Run {
+	e.t.Helper()
+	// Allowed poll: the run's state is written by the job's goroutine.
+	deadline := time.Now().Add(runWait)
+	for {
+		r, found, err := e.store.RunByNumber(context.Background(), invID, number)
+		if err != nil {
+			e.t.Fatalf("run %d of investigation %d: %v", number, invID, err)
+		}
+		if found && r.State == want {
+			return r
+		}
+		if time.Now().After(deadline) {
+			e.t.Fatalf("run %d of investigation %d: %+v after %s, want %s", number, invID, r, runWait, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// runAnswer is the body of a 202 of the run routes.
+type runAnswer struct {
+	Run struct {
+		ID     int64  `json:"id"`
+		Number int    `json:"number"`
+		State  string `json:"state"`
+	} `json:"run"`
+}
+
+// wantRun fails unless res is a 202 with no-store whose run is id, number
+// and state.
+func wantRun(t *testing.T, what string, res *http.Response, body []byte, id int64, number int, state string) runAnswer {
+	t.Helper()
+	if res.StatusCode != http.StatusAccepted || res.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("%s: status %d, Cache-Control %q, body %s; want 202 with no-store",
+			what, res.StatusCode, res.Header.Get("Cache-Control"), body)
+	}
+	var a runAnswer
+	if err := json.Unmarshal(body, &a); err != nil {
+		t.Fatalf("%s: body %s: %v", what, body, err)
+	}
+	if (id != 0 && a.Run.ID != id) || a.Run.Number != number || a.Run.State != state {
+		t.Fatalf("%s: body %s; want run id %d, number %d, state %s", what, body, id, number, state)
+	}
+	return a
+}
+
+// wantRefusal fails unless res is status with the envelope of code and
+// no-store.
+func wantRefusal(t *testing.T, what string, res *http.Response, body []byte, status int, code string) {
+	t.Helper()
+	if res.StatusCode != status || errorCode(t, body) != code || res.Header.Get("Cache-Control") != "no-store" {
+		t.Errorf("%s: status %d, Cache-Control %q, body %s; want %d %s with no-store",
+			what, res.StatusCode, res.Header.Get("Cache-Control"), body, status, code)
+	}
+}
+
+// runLines returns the log lines whose msg is msg.
+func runLines(t *testing.T, logs, msg string) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, l := range jsonLines(t, bytes.NewBufferString(logs)) {
+		if l["msg"] == msg {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// runLogSecrets are the texts no log line may hold (ADR 0024 §16).
+func runLogSecrets() map[string]string {
+	return map[string]string{
+		"member email":    stackMember,
+		"recipient":       runsRecipient,
+		"alert title":     runsTitle,
+		"project name":    runsProject,
+		"report summary":  runsSummary,
+		"report finding":  runsFinding,
+		"report fix":      runsFix,
+		"search argument": `"disk"`,
+	}
+}
+
+// TestNewInvestigatorAdapterIsNil checks that this binary has no adapter
+// for either mode, so investigations are off whatever INVESTIGATOR says
+// (ADR 0024 decision 3).
+func TestNewInvestigatorAdapterIsNil(t *testing.T) {
+	for _, mode := range []string{"", "cli", "api"} {
+		if inv := realNewInvestigatorAdapter(config.Config{Investigator: mode}); inv != nil {
+			t.Errorf("newInvestigatorAdapter(%q) = %v, want nil", mode, inv)
+		}
+	}
+}
+
+// TestRunProjects checks the run service's project names: a project's
+// name and recipients, and for an unknown project or a failed read an
+// error of fixed text with the id only (ADR 0024 §16, ADR 0015 §11).
+func TestRunProjects(t *testing.T) {
+	db := openE2EDB(t)
+	cfg := stackConfig(t.TempDir())
+	projSvc := newProjectsService(cfg, db, clock.System{})
+	p, err := projSvc.Create(t.Context(), projects.Core{Name: runsProject})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+	if _, err := projSvc.SetRecipients(t.Context(), p.ID, []string{runsRecipient}); err != nil {
+		t.Fatalf("set recipients: %v", err)
+	}
+	rp := runProjects{svc: projSvc}
+
+	name, rcpts, err := rp.NameAndRecipients(t.Context(), p.ID)
+	if err != nil || name != runsProject || len(rcpts) != 1 || rcpts[0] != runsRecipient {
+		t.Errorf("NameAndRecipients(%d) = %q, %v, %v; want %q, [%s]", p.ID, name, rcpts, err, runsProject, runsRecipient)
+	}
+
+	_, _, err = rp.NameAndRecipients(t.Context(), 999)
+	if err == nil || err.Error() != "project 999: read failed" || !errors.Is(err, projects.ErrNotFound) {
+		t.Errorf("NameAndRecipients(999) error = %v; want \"project 999: read failed\" wrapping projects.ErrNotFound", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err = rp.NameAndRecipients(ctx, p.ID)
+	if err == nil || err.Error() != "project "+strconv.FormatInt(p.ID, 10)+": read failed" ||
+		!errors.Is(err, context.Canceled) {
+		t.Errorf("NameAndRecipients(cancelled) error = %v; want the fixed text wrapping context.Canceled", err)
+	}
+}
+
+// TestWebhookStartsRunE2E: a New Relic alert is ingested (202) and its
+// run 1 reaches reported through the real scheduler, tool set and store,
+// with its report, spend and one step, and logs only ids, states and
+// counters (ADR 0024 §7, §12, §16).
+func TestWebhookStartsRunE2E(t *testing.T) {
+	keepDefaultLogger(t)
+	fake := newTestInvestigator(false)
+	useInvestigator(t, fake)
+	e := startRunsE2E(t, runsEnv(t.TempDir()))
+	tok := e.newRelicToken()
+
+	e.alert(tok, "e2e-run-0001", runsTitle)
+	r := e.waitRun(1, 1, investigations.RunReported)
+	if r.Origin != investigations.OriginAlert || r.RequestedBy != "" || r.EndReason != "" || r.FinishedAt == nil {
+		t.Errorf("run = %+v; want an alert run reported with no reason", r)
+	}
+	wantReport := investigations.Report{Summary: runsSummary, Finding: runsFinding, Fix: runsFix, FixKind: investigations.FixText}
+	if r.Report != wantReport {
+		t.Errorf("report = %+v, want %+v", r.Report, wantReport)
+	}
+	if want := runsTurn1.Counted() + runsTurn2.Counted(); r.Spend.Tokens != want || r.Spend.Turns != 2 {
+		t.Errorf("spend = %+v, want %d tokens and 2 turns", r.Spend, want)
+	}
+	steps, err := e.store.Steps(t.Context(), r.ID)
+	if err != nil || len(steps) != 1 || steps[0].Tool != "search_docs" || steps[0].Outcome != "ok" {
+		t.Errorf("steps = %+v, %v; want one ok search_docs step", steps, err)
+	}
+	logs := e.stopAndLogs()
+	// The scheduler records the job's finish in a Write of its own after the
+	// run's end Write; the drain returns only after it, and the store stays
+	// open until the test's cleanup.
+	row, found, err := e.sched.Get(t.Context(), investigations.RunKind, r.JobID)
+	if err != nil || !found || row.State != jobs.StateSucceeded || row.Attempts != 1 {
+		t.Errorf("job = %+v, found %v, error %v; want succeeded at attempt 1", row, found, err)
+	}
+	created := runLines(t, logs, "investigations: run created")
+	ended := runLines(t, logs, "investigations: run ended")
+	if len(created) != 1 || created[0]["run_id"] != float64(r.ID) || created[0]["state"] != "queued" {
+		t.Errorf("run created lines = %v, want one for run %d queued", created, r.ID)
+	}
+	if len(ended) != 1 || ended[0]["run_id"] != float64(r.ID) || ended[0]["state"] != "reported" ||
+		ended[0]["attempt"] != float64(1) {
+		t.Errorf("run ended lines = %v, want one for run %d reported at attempt 1", ended, r.ID)
+	}
+	if l := runLines(t, logs, warnNoInvestigator); len(l) != 0 {
+		t.Errorf("a start with an investigator warned %v", l)
+	}
+	assertLogOmits(t, logs, runLogSecrets())
+}
+
+// TestWebhookQueueFullE2E: with one run running and 20 waiting, the 22nd
+// alert, which matches no project, is still ingested (202), its run is
+// skipped with queue_full, and one queue_full notification goes to the
+// recipients of "Unassigned" (ADR 0024 §8, ADR 0001 §6).
+func TestWebhookQueueFullE2E(t *testing.T) {
+	keepDefaultLogger(t)
+	fake := newTestInvestigator(true)
+	useInvestigator(t, fake)
+	env := runsEnv(t.TempDir())
+	env["INVESTIGATION_CONCURRENCY"] = "1"
+	// Email is configured so the notification has an email send with its
+	// recipients; the SMTP port is a closed loopback one, so its send
+	// fails at once and nothing leaves the host.
+	env["SMTP_HOST"] = "127.0.0.1"
+	env["SMTP_PORT"] = strings.TrimPrefix(freeAddr(t), "127.0.0.1:")
+	env["SMTP_FROM"] = "notify@example.test"
+	e := startRunsE2E(t, env)
+	shop, err := e.projects.Create(t.Context(), projects.Core{Name: runsProject, NewRelicApps: []string{runsApp}})
+	if err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+	if _, err := e.projects.SetRecipients(t.Context(), projects.UnassignedID, []string{runsRecipient}); err != nil {
+		t.Fatalf("set the recipients of Unassigned: %v", err)
+	}
+	tok := e.newRelicToken()
+
+	e.alert(tok, "e2e-full-01", runsTitle, runsApp)
+	within(t, "the first run starting", fake.started)
+	for i := 2; i <= 21; i++ {
+		e.alert(tok, fmt.Sprintf("e2e-full-%02d", i), runsTitle, runsApp)
+	}
+	e.alert(tok, "e2e-full-22", runsTitle)
+
+	if r := e.run(1, 1); r.State != investigations.RunInvestigating {
+		t.Errorf("run of investigation 1 = %s, want investigating", r.State)
+	}
+	for id := int64(2); id <= 21; id++ {
+		if r := e.run(id, 1); r.State != investigations.RunQueued || r.JobID == 0 {
+			t.Errorf("run of investigation %d = %+v, want queued with a job", id, r)
+		}
+	}
+	skipped := e.run(22, 1)
+	if skipped.State != investigations.RunSkipped || skipped.EndReason != investigations.ReasonQueueFull ||
+		skipped.JobID != 0 || skipped.FinishedAt == nil {
+		t.Errorf("run of investigation 22 = %+v, want skipped with queue_full and no job", skipped)
+	}
+	inv, found, err := e.store.Get(t.Context(), 22)
+	if err != nil || !found || inv.ProjectID != projects.UnassignedID {
+		t.Errorf("investigation 22 = %+v, found %v, error %v; want it in Unassigned", inv, found, err)
+	}
+	if inv1, _, _ := e.store.Get(t.Context(), 1); inv1.ProjectID != shop.ID {
+		t.Errorf("investigation 1 is in project %d, want %d", inv1.ProjectID, shop.ID)
+	}
+
+	type notification struct{ kind, title, project, summary, link, recipients string }
+	rows, err := e.db.Reader().QueryContext(t.Context(),
+		`SELECT n.kind, n.title, n.project, n.summary, n.link_path, s.recipients
+		   FROM notifications n JOIN notification_sends s ON s.notification_id = n.id
+		  WHERE s.channel = 'email' ORDER BY n.id`)
+	if err != nil {
+		t.Fatalf("read notifications: %v", err)
+	}
+	var got []notification
+	for rows.Next() {
+		var n notification
+		if err := rows.Scan(&n.kind, &n.title, &n.project, &n.summary, &n.link, &n.recipients); err != nil {
+			t.Fatalf("scan notification: %v", err)
+		}
+		got = append(got, n)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		t.Fatalf("read notifications: %v", err)
+	}
+	want := notification{
+		kind:    "queue_full",
+		title:   "Not investigated: " + runsTitle,
+		project: "Unassigned",
+		summary: "The investigation queue was full (1 running, 20 waiting), so this alert was not investigated. " +
+			"Anyone can run it again from its page.",
+		link:       "/investigations/22",
+		recipients: `["` + runsRecipient + `"]`,
+	}
+	if len(got) != 1 || got[0] != want {
+		t.Errorf("notifications with an email send = %+v, want one %+v", got, want)
+	}
+	var count int
+	if err := e.db.Reader().QueryRowContext(t.Context(), "SELECT count(*) FROM notifications").Scan(&count); err != nil {
+		t.Fatalf("count notifications: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("%d notifications, want 1", count)
+	}
+
+	assertLogOmits(t, e.stopAndLogs(), runLogSecrets())
+}
+
+// TestRerunAndStopE2E: a member who is not an admin runs an investigation
+// again and stops runs through the two routes behind the /api guard (ADR
+// 0024 §9, §10, §14, ADR 0007 §6).
+func TestRerunAndStopE2E(t *testing.T) {
+	keepDefaultLogger(t)
+	fake := newTestInvestigator(true)
+	useInvestigator(t, fake)
+	env := runsEnv(t.TempDir())
+	env["INVESTIGATION_CONCURRENCY"] = "1"
+	e := startRunsE2E(t, env)
+	tok := e.newRelicToken()
+
+	// Investigation 1's run is investigating; investigation 2's waits.
+	e.alert(tok, "e2e-stop-01", runsTitle)
+	within(t, "run 1 of investigation 1 starting", fake.started)
+	e.alert(tok, "e2e-stop-02", runsTitle)
+	a1, b1 := e.run(1, 1), e.run(2, 1)
+	if a1.State != investigations.RunInvestigating || b1.State != investigations.RunQueued {
+		t.Fatalf("runs = %s and %s, want investigating and queued", a1.State, b1.State)
+	}
+
+	m := e.signedIn(stackMember)
+	const rerun1, rerun2 = "/api/investigations/1/runs", "/api/investigations/2/runs"
+	const stop1, stop2 = "/api/investigations/1/runs/1/stop", "/api/investigations/2/runs/1/stop"
+
+	for _, path := range []string{rerun1, rerun2} {
+		res, body := m.call(http.MethodPost, path, nil)
+		wantRefusal(t, "POST "+path+" while its run is active", res, body, http.StatusConflict, "duplicate")
+	}
+
+	// A queued run is stopped in the stop's Write.
+	res, body := m.call(http.MethodPost, stop2, nil)
+	wantRun(t, "POST "+stop2, res, body, b1.ID, 1, "stopped")
+	// A running run is stopped through its job's context.
+	res, body = m.call(http.MethodPost, stop1, nil)
+	wantRun(t, "POST "+stop1, res, body, a1.ID, 1, "investigating")
+	a1 = e.waitRun(1, 1, investigations.RunStopped)
+	if a1.StoppedBy != stackMember || a1.StopRequestedAt == nil || a1.EndReason != "" {
+		t.Errorf("stopped run = %+v; want stopped by %s with no reason", a1, stackMember)
+	}
+	if b1 = e.run(2, 1); b1.StoppedBy != stackMember {
+		t.Errorf("stopped queued run = %+v; want stopped by %s", b1, stackMember)
+	}
+	res, body = m.call(http.MethodPost, stop1, nil)
+	wantRefusal(t, "POST "+stop1+" on a stopped run", res, body, http.StatusConflict, "duplicate")
+
+	res, body = m.call(http.MethodPost, rerun1, nil)
+	a2 := wantRun(t, "POST "+rerun1, res, body, 0, 2, "queued")
+	within(t, "run 2 of investigation 1 starting", fake.started)
+	r2 := e.waitRun(1, 2, investigations.RunInvestigating)
+	if r2.ID != a2.Run.ID || r2.Origin != investigations.OriginRerun || r2.RequestedBy != stackMember ||
+		r2.AlertEventID != a1.AlertEventID {
+		t.Errorf("run 2 = %+v; want a rerun by %s on event %d", r2, stackMember, a1.AlertEventID)
+	}
+
+	for _, path := range []string{"/api/investigations/999/runs", "/api/investigations/01/runs",
+		"/api/investigations/1/runs/9/stop", "/api/investigations/1/runs/+1/stop"} {
+		res, body := m.call(http.MethodPost, path, nil)
+		wantRefusal(t, "POST "+path, res, body, http.StatusNotFound, "not_found")
+	}
+
+	for _, path := range []string{rerun1, stop1} {
+		for _, method := range []string{http.MethodGet, http.MethodPut} {
+			res, body := m.call(method, path, nil)
+			wantRefusal(t, method+" "+path, res, body, http.StatusMethodNotAllowed, "method_not_allowed")
+			if got := res.Header.Get("Allow"); got != http.MethodPost {
+				t.Errorf("%s %s: Allow %q, want POST", method, path, got)
+			}
+		}
+		res, body := m.do(http.MethodPost, path, nil)
+		wantRefusal(t, "POST "+path+" without CSRF", res, body, http.StatusForbidden, "csrf")
+	}
+
+	res, body = m.call(http.MethodPost, "/api/auth/signout", nil)
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("POST /api/auth/signout: status %d, body %s; want 204", res.StatusCode, body)
+	}
+	for _, path := range []string{rerun2, stop1} {
+		res, body := m.call(http.MethodPost, path, nil)
+		wantRefusal(t, "POST "+path+" signed out", res, body, http.StatusUnauthorized, "unauthenticated")
+	}
+	if r := e.run(2, 1); r.State != investigations.RunStopped {
+		t.Errorf("investigation 2's run after the refusals = %s, want stopped", r.State)
+	}
+	if _, found, _ := e.store.RunByNumber(t.Context(), 2, 2); found {
+		t.Error("a refused run again made run 2 of investigation 2")
+	}
+
+	logs := e.stopAndLogs()
+	if l := runLines(t, logs, "investigations: run again"); len(l) != 1 || l[0]["run_id"] != float64(a2.Run.ID) {
+		t.Errorf("run again lines = %v, want one for run %d", l, a2.Run.ID)
+	}
+	// The shutdown ends run 2's tool run before the scheduler's drain
+	// (inv.Serve, ADR 0021 decision 7): its attempt returns at once, keeps
+	// the run investigating (ADR 0024 §12.5) and is recorded as an ordinary
+	// failure due for a retry, not as interrupted by the drain (ADR 0006
+	// §8).
+	if r := e.run(1, 2); r.State != investigations.RunInvestigating || r.FinishedAt != nil {
+		t.Errorf("run 2 after the shutdown = %+v, want still investigating", r)
+	}
+	var retries int
+	for _, l := range runLines(t, logs, "job retry scheduled") {
+		if l["kind"] == investigations.RunKind {
+			retries++
+			if l["id"] != float64(r2.JobID) || l["attempt"] != float64(1) {
+				t.Errorf("job retry scheduled line = %v, want job %d at attempt 1", l, r2.JobID)
+			}
+		}
+	}
+	if retries != 1 {
+		t.Errorf("%d job retry scheduled lines for %s, want 1", retries, investigations.RunKind)
+	}
+	if l := runLines(t, logs, "job interrupted by shutdown"); len(l) != 0 {
+		t.Errorf("job interrupted by shutdown lines = %v, want none", l)
+	}
+	assertLogOmits(t, logs, runLogSecrets())
+}
+
+// TestServerConfigRowsE2E: GET /api/settings/server answers the model,
+// the budget and the concurrency read from the environment, waiting
+// always 20 (ADR 0024 §15).
+func TestServerConfigRowsE2E(t *testing.T) {
+	keepDefaultLogger(t)
+	env := runsEnv(t.TempDir())
+	env["INVESTIGATION_CONCURRENCY"] = "3"
+	env["INVESTIGATION_MAX_TOKENS"] = "150000"
+	env["INVESTIGATION_MAX_TURNS"] = "12"
+	env["INVESTIGATION_MAX_MINUTES"] = "7"
+	e := startRunsE2E(t, env)
+
+	res, body := e.signedIn(stackMember).call(http.MethodGet, "/api/settings/server", nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/settings/server: status %d, body %s", res.StatusCode, body)
+	}
+	var got struct {
+		Model  string `json:"model"`
+		Budget struct {
+			Tokens  int64 `json:"tokens"`
+			Turns   int   `json:"turns"`
+			Minutes int   `json:"minutes"`
+		} `json:"budget"`
+		Concurrency struct {
+			Running int `json:"running"`
+			Waiting int `json:"waiting"`
+		} `json:"concurrency"`
+	}
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("body %s: %v", body, err)
+	}
+	if got.Model != "claude-opus-5-5" || got.Budget.Tokens != 150000 || got.Budget.Turns != 12 ||
+		got.Budget.Minutes != 7 || got.Concurrency.Running != 3 || got.Concurrency.Waiting != 20 {
+		t.Errorf("GET /api/settings/server: %+v from %s; want the default model, 150000 tokens, 12 turns, "+
+			"7 minutes, 3 running and 20 waiting", got, body)
+	}
+}
+
+// seedRun stores in a new store in dir an investigation of "Unassigned"
+// with one firing event, its run 1 and that run's investigation.run job,
+// then closes the store. With investigating, the run is investigating with
+// 500 tokens, 1 turn and 1 s recorded, and its job running at attempt 1,
+// as a process that died mid-run leaves them; otherwise both are queued
+// and the job has no attempt. It returns the run.
+func seedRun(t *testing.T, dir string, investigating bool) investigations.Run {
+	t.Helper()
+	ctx := t.Context()
+	db, err := sqlite.Open(ctx, sqlite.Options{Dir: dir, Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+	store := invsqlite.NewStore(db)
+	now := time.Now()
+	var run investigations.Run
+	err = db.Write(ctx, func(ctx context.Context) error {
+		invID, eventID, err := store.Open(ctx, investigations.Investigation{
+			ProjectID: projects.UnassignedID, Source: "newrelic", DedupeKey: strings.Repeat("ab", 32),
+			Severity: investigations.SeverityHigh, Title: runsTitle, IncidentRef: "e2e-seed-0001",
+			OpenedAt: now, LastEventAt: now,
+		}, investigations.Event{
+			State: investigations.StateFiring, Severity: investigations.SeverityHigh, At: now,
+			Payload: []byte(`{"id":"e2e-seed-0001"}`),
+		})
+		if err != nil {
+			return err
+		}
+		run, err = store.InsertRun(ctx, investigations.NewRun{
+			InvestigationID: invID, AlertEventID: eventID, Origin: investigations.OriginAlert, At: now,
+		})
+		if err != nil {
+			return err
+		}
+		q, err := db.WriteTx(ctx)
+		if err != nil {
+			return err
+		}
+		state, attempts, startedAt := "queued", 0, any(nil)
+		if investigating {
+			state, attempts, startedAt = "running", 1, now.UnixMilli()
+		}
+		res, err := q.ExecContext(ctx, `INSERT INTO jobs (kind, payload, state, attempts, run_after_at,
+			created_at, started_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			investigations.RunKind, []byte(fmt.Sprintf(`{"run_id":%d}`, run.ID)), state, attempts,
+			now.UnixMilli(), now.UnixMilli(), startedAt, now.UnixMilli())
+		if err != nil {
+			return err
+		}
+		jobID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if err := store.SetJob(ctx, run.ID, jobID); err != nil {
+			return err
+		}
+		if !investigating {
+			return nil
+		}
+		if _, err := store.Start(ctx, run.ID, now); err != nil {
+			return err
+		}
+		return store.Record(ctx, run.ID, investigations.RunUpdate{
+			AddSpend: investigations.Spend{Tokens: 500, Turns: 1, Running: time.Second},
+		})
+	})
+	if err != nil {
+		t.Fatalf("seed the run: %v", err)
+	}
+	return run
+}
+
+// seededRun is what pollRun reads of a run.
+type seededRun struct {
+	state, reason string
+	tokens, turns int64
+	jobAttempts   int
+}
+
+// pollRun polls the store in dir, beside the running program, until run
+// id is in state want, failing after runWait, and returns what it read.
+func pollRun(t *testing.T, dir string, id int64, want string) seededRun {
+	t.Helper()
+	fixture, err := sql.Open("sqlite", filepath.Join(dir, sqlite.FileName)+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open fixture: %v", err)
+	}
+	defer func() { _ = fixture.Close() }()
+	// Allowed poll: the run's state is written by the program's job.
+	deadline := time.Now().Add(runWait)
+	for {
+		var r seededRun
+		err := fixture.QueryRowContext(t.Context(),
+			`SELECT r.state, COALESCE(r.end_reason, ''), r.tokens, r.turns, j.attempts
+			   FROM investigation_runs r JOIN jobs j ON j.id = r.job_id WHERE r.id = ?`, id).
+			Scan(&r.state, &r.reason, &r.tokens, &r.turns, &r.jobAttempts)
+		if err != nil {
+			t.Fatalf("read run %d: %v", id, err)
+		}
+		if r.state == want {
+			return r
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run %d: %+v after %s, want %s", id, r, runWait, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// runRunsEnv is the environment of a run() of these tests, with dir as
+// DATA_DIR.
+func runRunsEnv(t *testing.T, dir string) map[string]string {
+	env := runsEnv(dir)
+	env["LISTEN_ADDR"] = freeAddr(t)
+	return env
+}
+
+// TestRunsResetAtStart: run puts a run a dead process left investigating
+// back in the queue, its spend kept, before the scheduler's Recover
+// requeues its job, and the scheduler then runs it again to the end (ADR
+// 0024 §12.6, ADR 0006 §2–§3).
+func TestRunsResetAtStart(t *testing.T) {
+	keepDefaultLogger(t)
+	useInvestigator(t, newTestInvestigator(false))
+	dir := t.TempDir()
+	seeded := seedRun(t, dir, true)
+
+	var got seededRun
+	code, stdout, stderr := serveUntilHealthyThen(t, envOf(runRunsEnv(t, dir)), func(*http.Client) {
+		got = pollRun(t, dir, seeded.ID, "reported")
+	})
+	if code != exitOK {
+		t.Fatalf("run() = %d, want 0; stderr %s", code, stderr)
+	}
+	if want := 500 + runsTurn1.Counted() + runsTurn2.Counted(); got.tokens != want || got.turns != 3 || got.jobAttempts != 2 {
+		t.Errorf("run = %+v, want %d tokens and 3 turns kept across the restart, job at attempt 2", got, want)
+	}
+
+	logs := stdout.String()
+	lines := jsonLines(t, stdout)
+	reset := runLines(t, logs, "investigations: runs put back in the queue at start")
+	if len(reset) != 1 || reset[0]["count"] != float64(1) {
+		t.Errorf("reset lines = %v, want one with count 1", reset)
+	}
+	if req := runLines(t, logs, "jobs requeued"); len(req) != 1 || req[0]["count"] != float64(1) {
+		t.Errorf("jobs requeued lines = %v, want one with count 1", req)
+	}
+	order := []string{
+		"investigator endpoint listening",
+		"investigations: runs put back in the queue at start",
+		"jobs requeued",
+		"uploads swept",
+		"listening",
+	}
+	for i := 1; i < len(order); i++ {
+		if a, b := lineIndex(lines, order[i-1]), lineIndex(lines, order[i]); a < 0 || b < 0 || a >= b {
+			t.Errorf("line %q at %d, %q at %d; want both, in that order", order[i-1], a, order[i], b)
+		}
+	}
+	ended := runLines(t, logs, "investigations: run ended")
+	if len(ended) != 1 || ended[0]["state"] != "reported" || ended[0]["attempt"] != float64(2) {
+		t.Errorf("run ended lines = %v, want one reported at attempt 2", ended)
+	}
+	if l := runLines(t, logs, warnNoInvestigator); len(l) != 0 {
+		t.Errorf("a start with an investigator warned %v", l)
+	}
+	assertLogOmits(t, logs, runLogSecrets())
+}
+
+// TestNoInvestigatorFailsRuns: with the binary's own newInvestigatorAdapter,
+// run warns once at start, for INVESTIGATOR unset or set to a mode this
+// binary has no adapter for, and the scheduler fails a queued run with
+// investigator_off at its first attempt (ADR 0024 decision 3, §12.1).
+func TestNoInvestigatorFailsRuns(t *testing.T) {
+	for _, mode := range []string{"", "cli"} {
+		t.Run("investigator="+mode, func(t *testing.T) {
+			keepDefaultLogger(t)
+			dir := t.TempDir()
+			seeded := seedRun(t, dir, false)
+			env := runRunsEnv(t, dir)
+			if mode != "" {
+				env["INVESTIGATOR"] = mode
+			}
+
+			var got seededRun
+			code, stdout, stderr := serveUntilHealthyThen(t, envOf(env), func(*http.Client) {
+				got = pollRun(t, dir, seeded.ID, "failed")
+			})
+			if code != exitOK {
+				t.Fatalf("run() = %d, want 0; stderr %s", code, stderr)
+			}
+			if got.reason != "investigator_off" || got.tokens != 0 || got.turns != 0 || got.jobAttempts != 1 {
+				t.Errorf("run = %+v, want failed with investigator_off at attempt 1, nothing spent", got)
+			}
+			logs := stdout.String()
+			warn := runLines(t, logs, warnNoInvestigator)
+			if len(warn) != 1 || warn[0]["level"] != "WARN" {
+				t.Errorf("warning lines = %v, want one WARN", warn)
+			}
+			ended := runLines(t, logs, "investigations: run ended")
+			if len(ended) != 1 || ended[0]["end_reason"] != "investigator_off" || ended[0]["attempt"] != float64(1) {
+				t.Errorf("run ended lines = %v, want one with investigator_off at attempt 1", ended)
+			}
+			assertLogOmits(t, logs, runLogSecrets())
+		})
+	}
+}
+
+// TestRunExitsWhenRunResetFails checks that run exits with 1 when the
+// start-up reset of investigation runs fails (ADR 0024 §12.6), before the
+// scheduler's Recover and the listener, and logs it under its own message.
+func TestRunExitsWhenRunResetFails(t *testing.T) {
+	keepDefaultLogger(t)
+	dir := t.TempDir()
+	db, err := sqlite.Open(t.Context(), sqlite.Options{Dir: dir, Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+	fixture, err := sql.Open("sqlite", filepath.Join(dir, sqlite.FileName))
+	if err != nil {
+		t.Fatalf("open fixture: %v", err)
+	}
+	// The steps reference the runs, so they go first.
+	_, err = fixture.ExecContext(t.Context(), "DROP TABLE investigation_steps; DROP TABLE investigation_runs")
+	if err := errors.Join(err, fixture.Close()); err != nil {
+		t.Fatalf("drop the run tables: %v", err)
+	}
+
+	// The deadline only bounds a run that wrongly starts serving.
+	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	if code := run(ctx, nil, envOf(runRunsEnv(t, dir)), nil, &stdout, &stderr); code != exitError {
+		t.Fatalf("run() = %d, want 1 (stdout %q)", code, stdout.String())
+	}
+	lines := jsonLines(t, &stdout)
+	l, ok := findLine(lines, "investigation run reset failed")
+	if !ok || l["level"] != "ERROR" {
+		t.Fatalf("investigation run reset failed line = %v (found %v), want one at ERROR; stdout %q", l, ok, stdout.String())
+	}
+	for _, msg := range []string{"jobs requeued", "uploads swept", "listening", "store close failed"} {
+		if _, ok := findLine(lines, msg); ok {
+			t.Errorf("unexpected %q line in stdout: %q", msg, stdout.String())
+		}
+	}
+}

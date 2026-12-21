@@ -104,14 +104,17 @@ type ingestEvent struct {
 // 200 characters and 256 bytes; then, in one Write that reads "now" from
 // the clock, opens an investigation, attaches the event to the newest one
 // with the same dedupe key opened in the last 24 hours, or drops a
-// resolved event that has none. An accepted event logs one info line.
+// resolved event that has none. Opening an investigation also queues its
+// first run through Runs, when set, in the same Write; Runs.Created is
+// called after the Write commits (ADR 0024 §7). An accepted event logs one
+// info line.
 //
 // An error matching ErrInvalidPayload is permanent: the parser refused the
 // payload, or the filter refused it with secretfilter.ErrInput (then an
 // *InvalidPayloadError names "body" and the error matches ErrInput too).
 // Any other error may pass on a retry: a filter secretfilter.ErrInternal
-// (wrapped, so errors.Is finds it), a store or context error, or a service
-// not wired for src. No error holds text taken from raw, and Ingest logs
+// (wrapped, so errors.Is finds it), a store, run queue or context error, or
+// a service not wired for src. No error holds text taken from raw, and Ingest logs
 // none of them: the caller does.
 func (s *Service) Ingest(ctx context.Context, src Source, raw []byte) (Result, error) {
 	parse := s.parsers[src]
@@ -154,22 +157,29 @@ func (s *Service) Ingest(ctx context.Context, src Source, raw []byte) (Result, e
 		ref:       cutBytes(displayText(shown.IncidentID), maxIncidentRefBytes),
 		payload:   payload,
 	}
-	var res Result
+	var (
+		res Result
+		run *investigations.Run
+	)
 	err = s.tx.Write(ctx, func(ctx context.Context) error {
-		r, err := s.apply(ctx, ev)
-		res = r
+		r, queued, err := s.apply(ctx, ev)
+		res, run = r, queued
 		return err
 	})
 	if err != nil {
 		return Result{}, fmt.Errorf("monitoring: ingest %s alert: %w", src, err)
 	}
 	s.logIngested(ctx, ev, res)
+	if run != nil {
+		s.runs.Created(ctx, *run)
+	}
 	return res, nil
 }
 
 // apply runs ADR 0015 §8–§10 for ev inside the caller's Write, with its
-// ctx.
-func (s *Service) apply(ctx context.Context, ev ingestEvent) (Result, error) {
+// ctx. When it opens an investigation and runs are wired, it queues the
+// first run in the same Write (ADR 0024 §7) and returns it.
+func (s *Service) apply(ctx context.Context, ev ingestEvent) (Result, *investigations.Run, error) {
 	now := s.clock.Now()
 	event := investigations.Event{
 		State:    ev.state,
@@ -179,27 +189,27 @@ func (s *Service) apply(ctx context.Context, ev ingestEvent) (Result, error) {
 	}
 	inv, found, err := s.investigations.FindRecent(ctx, ev.key, now.Add(-dedupeWindow))
 	if err != nil {
-		return Result{}, err
+		return Result{}, nil, err
 	}
 	if found {
 		if err := s.investigations.Attach(ctx, inv.ID, event); err != nil {
-			return Result{}, err
+			return Result{}, nil, err
 		}
 		out := OutcomeAttached
 		if ev.state == StateResolved {
 			out = OutcomeResolved
 		}
-		return Result{Outcome: out, InvestigationID: inv.ID}, nil
+		return Result{Outcome: out, InvestigationID: inv.ID}, nil, nil
 	}
 	if ev.state == StateResolved {
-		return Result{Outcome: OutcomeDropped}, nil
+		return Result{Outcome: OutcomeDropped}, nil, nil
 	}
 
 	projectID, err := s.projects.MatchAlert(ctx, ev.kind, ev.resources)
 	if err != nil {
-		return Result{}, err
+		return Result{}, nil, err
 	}
-	id, err := s.investigations.Open(ctx, investigations.Investigation{
+	opened := investigations.Investigation{
 		ProjectID:   projectID,
 		Source:      string(ev.src),
 		DedupeKey:   ev.key,
@@ -208,11 +218,21 @@ func (s *Service) apply(ctx context.Context, ev ingestEvent) (Result, error) {
 		IncidentRef: ev.ref,
 		OpenedAt:    now,
 		LastEventAt: now,
-	}, event)
-	if err != nil {
-		return Result{}, err
 	}
-	return Result{Outcome: OutcomeOpened, InvestigationID: id}, nil
+	id, firstEventID, err := s.investigations.Open(ctx, opened, event)
+	if err != nil {
+		return Result{}, nil, err
+	}
+	res := Result{Outcome: OutcomeOpened, InvestigationID: id}
+	if s.runs == nil {
+		return res, nil, nil
+	}
+	opened.ID = id
+	run, err := s.runs.QueueFirstRun(ctx, opened, firstEventID)
+	if err != nil {
+		return Result{}, nil, err
+	}
+	return res, &run, nil
 }
 
 // logIngested writes the one info line of an accepted event (ADR 0015

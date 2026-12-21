@@ -118,6 +118,20 @@ type ServiceDeps struct {
 	// Parsers holds the payload parser of each source (ADR 0015 §1);
 	// NewService copies the map. Ingest fails for a source with none.
 	Parsers map[Source]Parser
+	// Runs queues the first run of each investigation Ingest opens, inside
+	// the ingest Write (ADR 0024 §1, §7); nil queues no run.
+	Runs RunQueuer
+}
+
+// RunQueuer queues the first run of an investigation Ingest opens (ADR
+// 0024 §1, §7). *investigations.RunService implements it.
+type RunQueuer interface {
+	// QueueFirstRun runs inside the ingest Write, with its ctx; an error
+	// rolls the Write back. Its error text holds no payload text.
+	QueueFirstRun(ctx context.Context, inv investigations.Investigation, firstEventID int64) (investigations.Run, error)
+	// Created logs the run's creation; Ingest calls it after the Write
+	// commits.
+	Created(ctx context.Context, r investigations.Run)
 }
 
 // Service creates, rotates and checks the webhook tokens of ADR 0002 §14
@@ -142,6 +156,8 @@ type Service struct {
 
 	investigations investigations.Repository
 	projects       AlertMatcher
+	// runs queues first runs; nil queues none.
+	runs RunQueuer
 	// parsers is NewService's copy of ServiceDeps.Parsers; it never
 	// changes, so reads need no lock.
 	parsers map[Source]Parser
@@ -195,6 +211,7 @@ func NewService(d ServiceDeps) *Service {
 
 		investigations: d.Investigations,
 		projects:       d.Projects,
+		runs:           d.Runs,
 		parsers:        maps.Clone(d.Parsers),
 		filter:         filterPayload,
 	}

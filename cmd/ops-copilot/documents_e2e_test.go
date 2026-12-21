@@ -20,6 +20,7 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge"
 	knowsqlite "github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/config"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/jobs"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/logging"
 )
@@ -54,8 +55,28 @@ type docsList struct {
 	DisplayTZ string `json:"display_tz"`
 }
 
+// knowledgeStarted builds the document library on sched and starts it as
+// run does, for a harness without a run service: knowledgeDeps, then the
+// scheduler's Recover, then knowledgeStart. The document, MCP and stack
+// harnesses use it.
+func knowledgeStarted(ctx context.Context, cfg config.Config, db *sqlite.DB, sched *jobs.Scheduler,
+	logger *slog.Logger,
+) (*knowledge.Service, error) {
+	docs, err := knowledgeDeps(cfg, db, sched, logger)
+	if err != nil {
+		return nil, err
+	}
+	if err := sched.Recover(ctx); err != nil {
+		return nil, err
+	}
+	if err := knowledgeStart(ctx, docs, logger); err != nil {
+		return nil, err
+	}
+	return docs, nil
+}
+
 // docsE2E is a signed-in browser on the whole document library: the
-// handler of the binary, knowledgeDeps and the scheduler running, with the
+// handler of the binary, knowledgeStarted and the scheduler running, with the
 // real extraction child (this test binary, through TestMain).
 type docsE2E struct {
 	*browser
@@ -87,9 +108,9 @@ func startDocsE2E(t *testing.T) *docsE2E {
 	cfg.DocumentMaxTotalBytes = 10 << 20
 
 	sched := jobs.New(sqlite.NewJobStore(db), db, jobs.Options{Logger: logger})
-	svc, err := knowledgeDeps(ctx, cfg, db, sched, logger)
+	svc, err := knowledgeStarted(ctx, cfg, db, sched, logger)
 	if err != nil {
-		t.Fatalf("knowledgeDeps: %v", err)
+		t.Fatalf("knowledgeStarted: %v", err)
 	}
 	runCtx, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
@@ -413,10 +434,10 @@ func TestDocumentSearchEndToEnd(t *testing.T) {
 	}
 }
 
-// knowledgeDeps gives a live document left extracting with no job, as the
+// knowledgeStart gives a live document left extracting with no job, as the
 // migration to indexed leaves one, a new doc.extract job before the
 // scheduler runs (ADR 0010 §5).
-func TestKnowledgeDepsRequeuesDocuments(t *testing.T) {
+func TestKnowledgeStartRequeuesDocuments(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	logger := slog.New(slog.DiscardHandler)
@@ -449,8 +470,8 @@ func TestKnowledgeDepsRequeuesDocuments(t *testing.T) {
 	cfg.DocumentMaxFileBytes = 1 << 20
 	cfg.DocumentMaxTotalBytes = 10 << 20
 	sched := jobs.New(sqlite.NewJobStore(db), db, jobs.Options{Logger: logger})
-	if _, err := knowledgeDeps(ctx, cfg, db, sched, logger); err != nil {
-		t.Fatalf("knowledgeDeps: %v", err)
+	if _, err := knowledgeStarted(ctx, cfg, db, sched, logger); err != nil {
+		t.Fatalf("knowledgeStarted: %v", err)
 	}
 
 	d, err := repo.Get(ctx, id)

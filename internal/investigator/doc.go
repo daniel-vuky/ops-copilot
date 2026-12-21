@@ -16,7 +16,8 @@
 // context ends, whichever is first (ADR 0021 decision 6). Only a run that
 // asked for a token with Run.IssueToken can be found by Runs.Lookup, and
 // only while it is open; the process keeps the token's SHA-256 hash, in
-// memory, and never the token.
+// memory, and never the token. Run.Done is closed once the run has ended, so
+// its holder notices that its token opens nothing any more.
 //
 // DocumentTools are the first tools: search_docs and get_doc over
 // docstools.Filtered (ADR 0021 decision 11). NewRelicTools are the four

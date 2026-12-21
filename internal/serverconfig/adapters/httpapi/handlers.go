@@ -15,12 +15,30 @@ const msgInternal = "internal error"
 // member (ADR 0019 decision 2, ADR 0020 decision 21). A ticket that adds a
 // row adds its member here and to the adapter test's row list.
 type serverBody struct {
-	AllowedPeople  int           `json:"allowed_people"`
-	AllowedDomains []string      `json:"allowed_domains"`
-	Admins         []string      `json:"admins"`
-	CompanyMCP     companyMCPRow `json:"company_mcp"`
-	ZeroWire       zeroWireRow   `json:"zero_wire"`
-	DisplayTZ      string        `json:"display_tz"`
+	AllowedPeople  int            `json:"allowed_people"`
+	AllowedDomains []string       `json:"allowed_domains"`
+	Admins         []string       `json:"admins"`
+	Model          string         `json:"model"`
+	Budget         budgetRow      `json:"budget"`
+	Concurrency    concurrencyRow `json:"concurrency"`
+	CompanyMCP     companyMCPRow  `json:"company_mcp"`
+	ZeroWire       zeroWireRow    `json:"zero_wire"`
+	DisplayTZ      string         `json:"display_tz"`
+}
+
+// budgetRow is the Budget per run row (ADR 0024 decision 15): the token,
+// turn and minute budgets of one investigation run.
+type budgetRow struct {
+	Tokens  int64 `json:"tokens"`
+	Turns   int   `json:"turns"`
+	Minutes int   `json:"minutes"`
+}
+
+// concurrencyRow is the Concurrency row (ADR 0024 decision 15): how many
+// runs run at once and how many may wait.
+type concurrencyRow struct {
+	Running int `json:"running"`
+	Waiting int `json:"waiting"`
 }
 
 // companyMCPRow is the Company MCP row (ADR 0023 decision 10): whether its

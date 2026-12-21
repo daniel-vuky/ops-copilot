@@ -38,6 +38,23 @@ func migrationsBefore(t *testing.T, name string) fs.FS {
 	return out
 }
 
+// latestVersion returns the version of the last embedded migration, which
+// a database opened with all of them reaches.
+func latestVersion(t *testing.T) int {
+	t.Helper()
+	entries, err := fs.ReadDir(EmbeddedMigrations(), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".sql") {
+			n++
+		}
+	}
+	return n
+}
+
 // openEmbedded opens dir with every embedded migration.
 func openEmbedded(t *testing.T, dir string) *DB {
 	t.Helper()
@@ -106,8 +123,8 @@ var cveTables = []string{"cve_scans", "cve_findings", "finding_cves", "zero_wire
 func TestCVEMigrationOnAnEmptyDatabase(t *testing.T) {
 	t.Parallel()
 	db := openEmbedded(t, t.TempDir())
-	if got := userVersion(t, db); got != 12 {
-		t.Errorf("user_version = %d, want 12", got)
+	if got, want := userVersion(t, db), latestVersion(t); got != want {
+		t.Errorf("user_version = %d, want %d", got, want)
 	}
 	for _, name := range cveTables {
 		if !hasTable(t, db, name) {
@@ -146,8 +163,8 @@ func TestCVEMigrationOnAVersion11Database(t *testing.T) {
 			t.Errorf("Close: %v", err)
 		}
 	})
-	if got := userVersion(t, db); got != 12 {
-		t.Errorf("user_version = %d, want 12", got)
+	if got, want := userVersion(t, db), latestVersion(t); got != want {
+		t.Errorf("user_version = %d, want %d", got, want)
 	}
 	for _, name := range cveTables {
 		if !hasTable(t, db, name) {

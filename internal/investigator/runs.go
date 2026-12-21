@@ -137,6 +137,15 @@ func (r *Runs) GoString() string { return r.String() }
 // Info returns what the run was opened with.
 func (r *Run) Info() RunInfo { return r.info }
 
+// Done returns a channel that is closed once the run has ended: at Close, at
+// Runs.CloseAll or when the context given to Open ends, whichever is first
+// (ADR 0021 decision 6). A run opened after CloseAll or with an ended context
+// has it closed already. It is the same channel on every call. It closes at
+// the cancel, before Close has waited for a step being recorded: a step may
+// still be being recorded when it closes; only Close having returned means
+// none is (see Close).
+func (r *Run) Done() <-chan struct{} { return r.ctx.Done() }
+
 // IssueToken returns the run's token, 43 characters, for the one client of
 // the internal endpoint that works for this run (ADR 0021 decision 6). It is
 // handed out once: a second call, or a call after the run ended, is an
