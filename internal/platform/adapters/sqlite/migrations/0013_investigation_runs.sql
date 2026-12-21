@@ -74,7 +74,7 @@ CREATE TABLE investigation_steps (
     outcome     TEXT    NOT NULL CHECK (outcome IN ('ok', 'refused', 'busy', 'cancelled', 'ended', 'dropped', 'failed')),
     answer      TEXT    NOT NULL CHECK (instr(answer, char(0)) = 0),
     duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0),
-    at          INTEGER NOT NULL
+    called_at   INTEGER NOT NULL
 ) STRICT;
 -- Serves the foreign key, the steps of a run in order and the next seq.
 CREATE UNIQUE INDEX investigation_steps_seq ON investigation_steps (run_id, seq);

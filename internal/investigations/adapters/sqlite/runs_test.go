@@ -325,7 +325,7 @@ func TestRunChecks(t *testing.T) {
 		seq++
 		cols := map[string]any{
 			"run_id": run.ID, "seq": seq, "tool": "echo", "arguments": "{}", "outcome": "ok",
-			"answer": "fine", "duration_ms": 0, "at": t0.UnixMilli(),
+			"answer": "fine", "duration_ms": 0, "called_at": t0.UnixMilli(),
 		}
 		maps.Copy(cols, edit)
 		names := slices.Sorted(maps.Keys(cols))

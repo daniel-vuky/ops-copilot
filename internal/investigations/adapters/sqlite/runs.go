@@ -163,7 +163,7 @@ func (s *Store) Record(ctx context.Context, runID int64, u investigations.RunUpd
 	}
 	for _, st := range u.Steps {
 		_, err := q.ExecContext(ctx, `INSERT INTO investigation_steps
-			(run_id, seq, tool, arguments, outcome, answer, duration_ms, at)
+			(run_id, seq, tool, arguments, outcome, answer, duration_ms, called_at)
 			SELECT ?, coalesce(max(seq), 0) + 1, ?, ?, ?, ?, ?, ?
 			FROM investigation_steps WHERE run_id = ?`,
 			runID, st.Tool, st.Arguments, st.Outcome, st.Answer, st.Duration.Milliseconds(), st.At, runID)
@@ -284,7 +284,7 @@ func (s *Store) EventPayload(ctx context.Context, eventID int64) ([]byte, bool, 
 // Steps implements investigations.RunRepository through
 // investigation_steps_seq.
 func (s *Store) Steps(ctx context.Context, runID int64) ([]investigations.StoredStep, error) {
-	rows, err := s.db.Querier(ctx).QueryContext(ctx, `SELECT tool, arguments, outcome, answer, duration_ms, at
+	rows, err := s.db.Querier(ctx).QueryContext(ctx, `SELECT tool, arguments, outcome, answer, duration_ms, called_at
 		FROM investigation_steps WHERE run_id = ? ORDER BY seq`, runID)
 	if err != nil {
 		return nil, fmt.Errorf("investigations store: steps: %w", err)
