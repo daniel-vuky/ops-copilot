@@ -609,12 +609,46 @@ func TestContainerWithoutItsName(t *testing.T) {
 		if got := h.run("update.sh"); got.code != -1 {
 			t.Fatalf("update.sh = %+v, want it killed", got)
 		}
-		want := outcome{code: 1, container: "none", image: api("two"), previous: api("one")}
-		check(t, h, h.update(want))
-		check(t, h, h.unchanged(1))
-		// What the message says to do.
-		h.setState(func(s *fakeState) { s.Container, s.Unnamed = s.Unnamed, nil })
+		// The next run finishes the update by itself.
+		mentions(t, h.update(running(api("two"), api("one"))), "removing the container "+unnamedID)
+		if left := h.state().Unnamed; left != nil {
+			t.Errorf("%v is left", left)
+		}
 		h.unchanged(0)
+	})
+	// What a kill leaves with Compose 2.32 and 5.6: the old container stopped,
+	// and the new one not started.
+	for _, status := range []string{"created", "running"} {
+		t.Run("after a pending update, beside the old one, "+status, func(t *testing.T) {
+			t.Parallel()
+			h := newRunningHost(t, good)
+			h.publish(apiTag, "two", good)
+			h.pending("start", api("two"), api("one"), started)
+			h.setState(func(s *fakeState) {
+				s.Images = append(s.Images, api("two"))
+				s.Container.Status, s.Unnamed = "exited", &container{Image: api("two"), Status: status}
+			})
+			h.update(running(api("two"), api("one")))
+			if left := h.state().Unnamed; left != nil {
+				t.Errorf("%v is left", left)
+			}
+		})
+	}
+	t.Run("after a pending update, not removed", func(t *testing.T) {
+		t.Parallel()
+		h := newRunningHost(t, good)
+		h.publish(apiTag, "two", good)
+		h.pending("start", api("two"), api("one"), started)
+		h.setState(func(s *fakeState) {
+			s.Images = append(s.Images, api("two"))
+			s.Container, s.Unnamed, s.StopFails = nil, &container{Image: api("two"), Status: "running"}, true
+		})
+		mentions(t, h.run("update.sh"), "docker rm -f "+unnamedID)
+		if ups := h.calls("docker compose up"); len(ups) != 0 || !exists(t, filepath.Join(h.dir, "state", "update")) {
+			t.Errorf("called %q, or the update is not pending any more", ups)
+		}
+		h.setState(func(s *fakeState) { s.StopFails = false })
+		h.update(running(api("two"), api("one")))
 	})
 	t.Run("after a start", func(t *testing.T) {
 		t.Parallel()

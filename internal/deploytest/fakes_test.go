@@ -597,6 +597,23 @@ func fakeDocker(c *fakeCall) int {
 			fmt.Println(ref)
 		}
 		return 0
+	case is("rm"):
+		found := s.find(last)
+		if found == nil {
+			return c.fail("Error response from daemon: No such container: %s", last)
+		}
+		if found.runs() {
+			return c.fail("Error response from daemon: cannot remove container %s: container is running", last)
+		}
+		c.update(func(s *fakeState) {
+			if last == unnamedID {
+				s.Unnamed = nil
+			} else {
+				s.Container = nil
+			}
+		})
+		fmt.Println(last)
+		return 0
 	case is("logs", "--tail", "50"):
 		found := s.find(last)
 		if found == nil {

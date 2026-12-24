@@ -327,6 +327,25 @@ find_container() {
 	return 1
 }
 
+# remove_unnamed: removes the container that a docker compose up cut off left
+# under its temporary name. Compose would start it as it is, and it would never
+# get its name. Nothing is lost with it: the data is in data/.
+remove_unnamed() {
+	local id named lost
+	named=$(list_containers 'name=^/?ops-copilot$') || return 1
+	lost=$(list_containers "${service_labels[@]}" label=com.docker.compose.oneoff=False) || return 1
+	for id in $lost; do
+		if [[ $id == "$named" ]]; then
+			continue
+		fi
+		say "removing the container $id, which an interrupted docker compose up left without its name"
+		if ! run_docker stop "$id" >/dev/null 2>&1 || ! run_docker rm "$id" >/dev/null 2>&1; then
+			say "cannot remove it. The next run tries again; to see the reason, run: docker rm -f $id"
+			return 1
+		fi
+	done
+}
+
 # host_uptime: prints how long the host is up, in hundredths of a second.
 # Unlike the time of day it never jumps.
 host_uptime() {
@@ -397,9 +416,9 @@ finish_update() {
 # start_new <dir>: starts the new image and keeps it, or goes back.
 start_new() {
 	local status=0
-	# When .env cannot be written the image is not to blame, so the update
-	# stays pending.
-	set_image "$1" "$new" || return 1
+	# When one of these fails the image is not to blame, so the update stays
+	# pending.
+	set_image "$1" "$new" && remove_unnamed || return 1
 	compose_up "$1" || status=$?
 	if ((status == 0)) && wait_healthy "$1" "$new"; then
 		keep_new "$1"
@@ -470,7 +489,7 @@ roll_back() {
 # because the update did.
 start_previous() {
 	local status=0
-	set_image "$1" "$previous" || return 1
+	set_image "$1" "$previous" && remove_unnamed || return 1
 	compose_up "$1" || status=$?
 	if ((status == 2)); then
 		say "$new $verdict, and $previous was not started: Docker Compose does not accept the files. Fix $1/ops-copilot.env or $1/compose.yaml, then run: cd $1 && docker compose up -d. To have $new tried again, delete $1/state/failed. The snapshots in $1/data/snapshots were kept"

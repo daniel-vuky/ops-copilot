@@ -325,6 +325,19 @@ func TestRollbackStopsAContainerWithoutItsName(t *testing.T) {
 			check(t, h)
 		})
 	}
+	t.Run("killed in the start of the previous image", func(t *testing.T) {
+		t.Parallel()
+		h := newDatabaseHost(t)
+		h.publish(apiTag, "bad", bad)
+		since := h.Now().Format(startedLayout)
+		h.stateFile("failed", "image="+api("bad")+"\nat="+since+"\n")
+		h.pending("restored", api("bad"), api("one"), since)
+		h.setState(func(s *fakeState) {
+			s.Container, s.Unnamed = nil, &container{Image: api("one"), Status: "running"}
+		})
+		h.update(rolledBack())
+		check(t, h)
+	})
 	t.Run("not stopped", func(t *testing.T) {
 		t.Parallel()
 		h := newDatabaseHost(t)
