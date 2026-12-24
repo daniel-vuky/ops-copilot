@@ -1,10 +1,11 @@
 import { createBrowserRouter, type RouteObject } from "react-router";
 import { CvePage } from "../cve/CvePage";
 import { FindingPage } from "../cve/FindingPage";
+import { InvestigationsPage } from "../investigations/InvestigationsPage";
 import { DocumentPage } from "../pages/DocumentPage";
 import { Knowledge } from "../pages/Knowledge";
 import { NotFound } from "../pages/NotFound";
-import { DetailPlaceholder, Placeholder } from "../pages/Placeholder";
+import { Placeholder } from "../pages/Placeholder";
 import { Projects } from "../pages/Projects";
 import { Settings } from "../pages/Settings";
 import { ErrorPanel } from "../shell/ErrorPanel";
@@ -37,12 +38,12 @@ export const routes: RouteObject[] = [
           { index: true, element: <Placeholder />, handle: handle("Operate", "Dashboard") },
           {
             path: "investigations",
-            element: <Placeholder />,
+            element: <InvestigationsPage />,
             handle: handle("Operate", "Investigations"),
           },
           {
             path: "investigations/:investigationId",
-            element: <DetailPlaceholder param="investigationId" />,
+            element: <InvestigationsPage />,
             handle: handle("Operate", "Investigation"),
           },
           { path: "cve", element: <CvePage />, handle: handle("Operate", "CVE") },

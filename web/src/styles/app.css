@@ -86,7 +86,6 @@ body { margin: 0; }
 
 /* ---------- Page placeholders ---------- */
 .oc-page .card-b { margin: 0; }
-.oc-page-id { padding-top: 0; }
 
 /* ---------- Knowledge (design/ui/Knowledge.dc.html) ---------- */
 .oc-kn { display: flex; flex-direction: column; gap: var(--space-5, 20px); }
@@ -240,3 +239,18 @@ a.cite-deleted:hover { background: var(--slate-200, #E2E8F0); }
 .diff { overflow-wrap: anywhere; }
 .d-meta { background: var(--neutral-soft, #F1F5F9); color: var(--slate-600, #475569); }
 .d-ctx:empty { min-height: 1.7em; }
+/* The list: titles and project names come from alerts and people, so long
+   ones wrap. */
+.oc-inv-list { list-style: none; margin: 0; padding: 0; }
+.oc-inv-row { align-items: flex-start; }
+.oc-inv-sev { margin-top: 2px; }
+.oc-inv-text { display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+.oc-inv-msg { margin: 0; padding: 16px 20px; }
+/* Where .cols-1-2 becomes one column, an address that names an investigation
+   shows its detail without the list, and a link back to it (ADR 0027
+   decision 10). */
+.inv-back { display: none; align-self: flex-start; color: var(--brand-blue-700, #1B4079); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
+@container (max-width: 900px) {
+  .inv-list-narrow { display: none; }
+  .inv-back { display: inline-block; }
+}
