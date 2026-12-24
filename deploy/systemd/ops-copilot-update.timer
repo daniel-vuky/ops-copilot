@@ -1,0 +1,10 @@
+# Installed by install.sh, which replaces this file on every run.
+
+[Unit]
+Description=Look for a new Ops Copilot image every 5 minutes
+
+[Timer]
+OnCalendar=*:0/5
+
+[Install]
+WantedBy=timers.target
