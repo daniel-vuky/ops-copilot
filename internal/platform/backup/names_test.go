@@ -39,6 +39,26 @@ func TestNames(t *testing.T) {
 	}
 }
 
+// TestIsName checks that IsName accepts a backup name with or without
+// TmpSuffix and nothing else.
+func TestIsName(t *testing.T) {
+	t.Parallel()
+
+	for s, want := range map[string]bool{
+		"20261219T200000Z":         true,
+		"20261219T200000Z.tmp":     true,
+		"20261219T200000Z.tmp.tmp": false,
+		"20261219T200000Z.tmpx":    false,
+		"lost+found":               false,
+		".tmp":                     false,
+		"":                         false,
+	} {
+		if got := IsName(s); got != want {
+			t.Errorf("IsName(%q) = %v, want %v", s, got, want)
+		}
+	}
+}
+
 // TestParseSnapshotName checks the pre-migration snapshot name of ADR 0005
 // decision 3 as this plan reads it: unpadded, non-negative decimals and a
 // time that round-trips through the name layout.

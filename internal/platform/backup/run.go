@@ -74,7 +74,11 @@ func (s *Service) removeLeftovers(name string, entries []Entry) (errs []error, b
 
 // ensure builds the backup name unless it is already done (ADR 0025
 // decision 3), after the free-space check of decision 7, and logs
-// "backup written" (decision 8). start is when the run began.
+// "backup written" (decision 8). start is when the run began. A done
+// backup gets backups/ synced again: the attempt that renamed it may have
+// failed on that sync. So when a previous attempt's Finish failed past the
+// rename, the retry syncs backups/ and succeeds without logging "backup
+// written", since the done path has no size or link count to log.
 func (s *Service) ensure(ctx context.Context, name string, start time.Time) error {
 	entries, err := s.files.ListBackups()
 	if err != nil {
@@ -82,6 +86,9 @@ func (s *Service) ensure(ctx context.Context, name string, start time.Time) erro
 	}
 	for _, e := range entries {
 		if e.Name == name && e.Complete {
+			if err := s.files.SyncBackups(); err != nil {
+				return fmt.Errorf("backup %s: sync backups: %w", name, err)
+			}
 			return nil
 		}
 	}

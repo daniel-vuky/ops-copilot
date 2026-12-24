@@ -183,6 +183,29 @@ func TestRunSkipsDoneBackup(t *testing.T) {
 		if got := e.logLines(t, "backup written"); len(got) != 0 {
 			t.Errorf("backup written logged for a done backup: %v", got)
 		}
+		// The done check's listing is the third; backups/ is synced right
+		// after it, in case the attempt that renamed the backup failed to.
+		if i := f.index("SyncBackups"); i < 1 || f.calls[i-1] != "ListBackups" || f.count("SyncBackups") != 1 {
+			t.Errorf("calls = %q, want one SyncBackups right after the done check", f.calls)
+		}
+	})
+	t.Run("sync fails", func(t *testing.T) {
+		t.Parallel()
+		errSync := errors.New("fake sync failure")
+		f := newFakeFiles(Entry{Name: ownName, Dir: true, Complete: true})
+		f.fail["SyncBackups"] = errSync
+		e := newEnv(t, f, clockTime)
+		err := e.svc.run(t.Context(), jobAt(period))
+		prefix := "backup " + ownName + ": sync backups: "
+		if !errors.Is(err, errSync) || !strings.HasPrefix(err.Error(), prefix) {
+			t.Errorf("run = %v, want it to start %q and wrap the fake error", err, prefix)
+		}
+		if f.has("Begin") || f.has("RemoveDir") || f.has("Retire") {
+			t.Errorf("a failed sync touched the backup: %q", f.calls)
+		}
+		if n := f.count("ListSnapshots"); n != 2 {
+			t.Errorf("retention ran %d times, want 2", n)
+		}
 	})
 	t.Run("not complete", func(t *testing.T) {
 		t.Parallel()
