@@ -1,7 +1,8 @@
 // Package sqlite stores the investigations of internal/investigations in
 // SQLite, on the investigations and alert_events tables of migration 0009
 // (ADR 0015 §2–§3), and their runs and steps on the investigation_runs and
-// investigation_steps tables of migration 0013 (ADR 0024 §5).
+// investigation_steps tables of migration 0013 (ADR 0024 §5, amended by
+// ADR 0026).
 package sqlite
 
 import (

@@ -128,7 +128,9 @@ type StoredStep struct {
 	Outcome  string
 	Answer   string
 	Duration time.Duration
-	At       time.Time
+	// At is the clock time at which the recorder received the finished
+	// call, stored as called_at (ADR 0026 §1).
+	At time.Time
 }
 
 // NewRun is a run to insert. It is always inserted queued, with no job

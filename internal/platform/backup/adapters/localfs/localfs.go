@@ -66,7 +66,11 @@ func New(dataDir string) (*Files, error) {
 
 // ListBackups creates backups/ with mode 0700 and syncs DATA_DIR when it
 // is missing, sets it to 0700 when present, refuses it unless it is a real
-// directory, and returns every entry in it.
+// directory, and returns every entry in it. A directory whose
+// ops-copilot.db cannot be checked fails the listing only when its name is
+// a backup's (backup.IsName), so retention never takes an unreadable
+// backup for incomplete; a foreign one, such as a root-owned stray
+// directory, is reported incomplete and does not stop every run.
 func (f *Files) ListBackups() ([]backup.Entry, error) {
 	dir := f.backupsDir()
 	created := false
@@ -102,7 +106,7 @@ func (f *Files) ListBackups() ([]backup.Entry, error) {
 		e := backup.Entry{Name: de.Name(), Dir: de.Type().IsDir()}
 		if e.Dir {
 			complete, err := isRegular(filepath.Join(dir, e.Name, dbName))
-			if err != nil {
+			if err != nil && backup.IsName(e.Name) {
 				return nil, err
 			}
 			e.Complete = complete
@@ -265,7 +269,10 @@ func (f *Files) Begin(name string) (string, error) {
 // Finish syncs, in this order, backups/<name>.tmp/ops-copilot.db (a
 // regular file), each uploads/<hh>/ of the backup, its uploads/ and
 // backups/<name>.tmp/; refuses when backups/<name> exists; renames
-// <name>.tmp to <name>; syncs backups/ (ADR 0025 decision 3).
+// <name>.tmp to <name>; syncs backups/ (ADR 0025 decision 3). When that
+// last sync fails, Finish returns its error with the rename done: the
+// backup is whole under <name>, and the retry's done path syncs backups/
+// again with SyncBackups.
 func (f *Files) Finish(name string) error {
 	final, err := f.backupPath(name)
 	if err != nil {
@@ -312,6 +319,12 @@ func (f *Files) Finish(name string) error {
 	if err := os.Rename(tmp, final); err != nil {
 		return fmt.Errorf("localfs: rename %s: %w", tmp, err)
 	}
+	return f.SyncBackups()
+}
+
+// SyncBackups syncs backups/, so a rename in it is on disk (ADR 0025
+// decision 3).
+func (f *Files) SyncBackups() error {
 	if err := f.syncPath(f.backupsDir()); err != nil {
 		return fmt.Errorf("localfs: sync %s: %w", f.backupsDir(), err)
 	}

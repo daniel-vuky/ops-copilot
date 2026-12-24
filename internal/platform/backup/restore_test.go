@@ -3,9 +3,11 @@ package backup_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -394,87 +396,157 @@ func storeSnapshot(t *testing.T, dir, prefix string) string {
 	return found[0]
 }
 
-// restoreByTheDoc restores backups/<name> into dataDir by steps 2 to 4 of
-// docs/restore-a-backup.md. Steps 1 and 5 (stop and start the container)
-// are the caller's close and reopen.
+// restoreByTheDoc restores backups/<name> into dataDir by running the
+// shell blocks of steps 2 to 4 of docs/restore-a-backup.md with bash -euo
+// pipefail, DATA_DIR set to dataDir and <name> replaced. Steps 1 and 5
+// (stop and start the container) are the caller's close and reopen. Every
+// line runs: the test's user already owns the database, so the doc's
+// chown --reference keeps that owner.
 func restoreByTheDoc(t *testing.T, dataDir, name string) {
 	t.Helper()
-	src := filepath.Join(dataDir, "backups", name)
-	dbPath := filepath.Join(dataDir, "ops-copilot.db")
-
-	// Step 2: remove the database's -wal and -shm files.
-	for _, p := range []string{dbPath + "-wal", dbPath + "-shm"} {
-		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			t.Fatalf("step 2: remove %s: %v", p, err)
-		}
-	}
-
-	// Step 3: copy the backup's ops-copilot.db to a temporary name in
-	// DATA_DIR with mode 0600 and rename it over the database. The owner is
-	// already the test's user, as the database it replaces.
-	tmp := filepath.Join(dataDir, "ops-copilot.db.restore")
-	copyFile(t, filepath.Join(src, "ops-copilot.db"), tmp)
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		t.Fatalf("step 3: chmod: %v", err)
-	}
-	if err := os.Rename(tmp, dbPath); err != nil {
-		t.Fatalf("step 3: rename over the database: %v", err)
-	}
-
-	// Step 4: replace uploads/ with a hard-link copy of the backup's
-	// uploads/; uploads/ and each <hh>/ are real directories with mode
-	// 0700. The binary recreates .tmp/.
-	uploads := filepath.Join(dataDir, "uploads")
-	if err := os.RemoveAll(uploads); err != nil {
-		t.Fatalf("step 4: remove uploads/: %v", err)
-	}
-	mustMkdir(t, uploads, 0o700)
-	srcUploads := filepath.Join(src, "uploads")
-	dirs, err := os.ReadDir(srcUploads)
+	b, err := os.ReadFile(restoreDoc)
 	if err != nil {
-		t.Fatalf("step 4: read backup uploads/: %v", err)
+		t.Fatalf("read restore doc: %v", err)
 	}
-	for _, d := range dirs {
-		if !d.IsDir() {
-			t.Fatalf("step 4: backup uploads/%s is not a directory", d.Name())
-		}
-		mustMkdir(t, filepath.Join(uploads, d.Name()), 0o700)
-		blobsIn, err := os.ReadDir(filepath.Join(srcUploads, d.Name()))
+	blocks, err := docShellBlocks(string(b))
+	if err != nil {
+		t.Fatalf("restore doc: %v", err)
+	}
+	for step := 2; step <= 4; step++ {
+		script, err := runbookScript(blocks, step, name)
 		if err != nil {
-			t.Fatalf("step 4: read backup uploads/%s: %v", d.Name(), err)
+			t.Fatalf("restore doc: %v", err)
 		}
-		for _, b := range blobsIn {
-			from := filepath.Join(srcUploads, d.Name(), b.Name())
-			to := filepath.Join(uploads, d.Name(), b.Name())
-			if err := os.Link(from, to); err != nil {
-				t.Fatalf("step 4: link %s: %v", b.Name(), err)
-			}
+		cmd := exec.CommandContext(t.Context(), "bash", "-euo", "pipefail", "-c", script) //nolint:gosec // G204: the repository's own runbook, checked by runbookScript, run on a t.TempDir
+		cmd.Dir = t.TempDir()
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C", "DATA_DIR=" + dataDir}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("step %d of the restore doc: %v\nscript:\n%s\noutput:\n%s", step, err, script, out)
 		}
 	}
 }
 
-// copyFile copies src to a new file dst with mode 0600 and syncs it.
-func copyFile(t *testing.T, src, dst string) {
-	t.Helper()
-	in, err := os.Open(src) //nolint:gosec // G304: test path under t.TempDir
+// runbookCommand is the shape of every line restoreByTheDoc runs: one of
+// the runbook's file commands, on a path under the data directory.
+var runbookCommand = regexp.MustCompile(`^(rm|cp|chown|chmod|mv|find) `)
+
+// runbookPlaceholder is a placeholder such as <container>.
+var runbookPlaceholder = regexp.MustCompile(`<[^>\s]+>`)
+
+// runbookScript returns the shell block of step with <name> replaced by
+// name. It refuses a missing block, a placeholder left after the
+// replacement, and any non-empty line that is not a runbook command
+// (runbookCommand) on a path written as "${DATA_DIR:?}/...", or that
+// chains or substitutes commands (; & | ` $( ), so the test never runs
+// anything else from the doc.
+func runbookScript(blocks map[int]string, step int, name string) (string, error) {
+	script := strings.ReplaceAll(blocks[step], "<name>", name)
+	if script == "" {
+		return "", fmt.Errorf("step %d has no shell block", step)
+	}
+	if p := runbookPlaceholder.FindString(script); p != "" {
+		return "", fmt.Errorf("step %d still holds the placeholder %s after <name> is replaced", step, p)
+	}
+	for _, line := range strings.Split(script, "\n") {
+		if line == "" {
+			continue
+		}
+		if !runbookCommand.MatchString(line) || !strings.Contains(line, `"${DATA_DIR:?}/`) ||
+			strings.ContainsAny(line, ";&|`") || strings.Contains(line, "$(") {
+			return "", fmt.Errorf("step %d: %q is not a runbook command on a path under \"${DATA_DIR:?}/\"", step, line)
+		}
+	}
+	return script, nil
+}
+
+// docShellBlocks returns the fenced sh blocks of doc's numbered steps, by
+// step number, each block's lines without the list indent. Inside a step
+// it refuses a second block and any fence but ```sh (```bash, a bare
+// fence), so a command added to the runbook cannot escape
+// restoreByTheDoc.
+func docShellBlocks(doc string) (map[int]string, error) {
+	item := regexp.MustCompile(`^(\d+)\. `)
+	blocks := map[int]string{}
+	step, in := 0, false
+	var cur []string
+	for _, line := range strings.Split(doc, "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case in && trimmed == "```":
+			in = false
+			if step > 0 {
+				if _, dup := blocks[step]; dup {
+					return nil, fmt.Errorf("step %d has more than one shell block", step)
+				}
+				blocks[step] = strings.Join(cur, "\n") + "\n"
+			}
+			cur = nil
+		case in:
+			cur = append(cur, trimmed)
+		case trimmed == "```sh":
+			in = true
+		case step > 0 && strings.HasPrefix(trimmed, "```"):
+			return nil, fmt.Errorf("step %d has a fence %q; write its commands in a ```sh block", step, trimmed)
+		case strings.HasPrefix(line, "#"):
+			step = 0
+		default:
+			if m := item.FindStringSubmatch(line); m != nil {
+				step, _ = strconv.Atoi(m[1])
+			}
+		}
+	}
+	return blocks, nil
+}
+
+// TestDocShellBlocksRefuses checks that docShellBlocks and runbookScript
+// refuse what restoreByTheDoc must not skip or run: a fence other than
+// ```sh in a step, a second block, and a line that is not a runbook
+// command on a path under the data directory.
+func TestDocShellBlocksRefuses(t *testing.T) {
+	t.Parallel()
+
+	const fence = "```"
+	for _, tc := range []struct {
+		name string
+		doc  string
+	}{
+		{"bash fence", "2. Step\n\n   " + fence + "bash\n   rm -f \"${DATA_DIR:?}/x\"\n   " + fence + "\n"},
+		{"bare fence", "2. Step\n\n   " + fence + "\n   rm -f \"${DATA_DIR:?}/x\"\n   " + fence + "\n"},
+		{"two blocks", "2. Step\n\n   " + fence + "sh\n   rm -f \"${DATA_DIR:?}/x\"\n   " + fence + "\n   " + fence + "sh\n   rm -f \"${DATA_DIR:?}/y\"\n   " + fence + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got, err := docShellBlocks(tc.doc); err == nil {
+				t.Errorf("docShellBlocks = %v, nil error; want an error", got)
+			}
+		})
+	}
+
+	ok := "2. Step\n\n   " + fence + "sh\n   rm -f \"${DATA_DIR:?}/backups/<name>/x\"\n   " + fence + "\n\n## After\n\n" + fence + "bash\nanything\n" + fence + "\n"
+	blocks, err := docShellBlocks(ok)
 	if err != nil {
-		t.Fatalf("step 3: open backup database: %v", err)
+		t.Fatalf("docShellBlocks(valid doc): %v", err)
 	}
-	defer func() { _ = in.Close() }()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // G304: test path under t.TempDir
-	if err != nil {
-		t.Fatalf("step 3: create %s: %v", dst, err)
+	if got, err := runbookScript(blocks, 2, "n"); err != nil || got != "rm -f \"${DATA_DIR:?}/backups/n/x\"\n" {
+		t.Errorf("runbookScript(valid step) = %q, %v", got, err)
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		t.Fatalf("step 3: copy: %v", err)
+
+	for _, line := range []string{
+		`curl -o "${DATA_DIR:?}/x" https://example.test`,
+		`rm -rf /`,
+		`rm -f "$HOME/x"`,
+		`cp -p "${DATA_DIR:?}/a" /tmp/b; rm -rf ~`,
+		`docker stop <container>`,
+		`rm -f "${DATA_DIR:?}/x" && rm -rf ~`,
+		`chmod 0600 "${DATA_DIR:?}/$(id -u)"`,
+	} {
+		blocks := map[int]string{3: line + "\n"}
+		if got, err := runbookScript(blocks, 3, "n"); err == nil {
+			t.Errorf("runbookScript(%q) = %q, nil error; want an error", line, got)
+		}
 	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		t.Fatalf("step 3: sync: %v", err)
-	}
-	if err := out.Close(); err != nil {
-		t.Fatalf("step 3: close: %v", err)
+	if _, err := runbookScript(map[int]string{}, 4, "n"); err == nil {
+		t.Error("runbookScript(no block) = nil error; want an error")
 	}
 }
 
@@ -513,6 +585,9 @@ func TestRestoreDocListsTheSteps(t *testing.T) {
 		"The binary recreates `.tmp/`.",
 		"helper container",
 		"${DATA_DIR:?}",
+		"## Before you start",
+		`cp -p "${DATA_DIR:?}/backups/<name>/ops-copilot.db"`,
+		`find "${DATA_DIR:?}/uploads" -type f -exec chmod 0600 {} +`,
 	} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("doc does not contain %q", want)

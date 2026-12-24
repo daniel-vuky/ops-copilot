@@ -157,6 +157,10 @@ func (f *fakeFiles) Finish(name string) error {
 	return nil
 }
 
+func (f *fakeFiles) SyncBackups() error {
+	return f.record("SyncBackups", "")
+}
+
 // count returns how many recorded calls equal call.
 func (f *fakeFiles) count(call string) int {
 	n := 0

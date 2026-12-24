@@ -31,6 +31,15 @@ func parseName(s string) (time.Time, bool) {
 	return t, true
 }
 
+// IsName reports whether s is a backup name, or a backup name plus
+// TmpSuffix (ADR 0025 decision 3). Adapters use it to tell the job's
+// entries under backups/ from foreign ones.
+func IsName(s string) bool {
+	s, _ = strings.CutSuffix(s, TmpSuffix)
+	_, ok := parseName(s)
+	return ok
+}
+
 // parseSnapshotName returns the time of a pre-migration snapshot name
 // pre-migration-v<from>-to-v<to>-<time>.db (ADR 0005 decision 3). ok is
 // true only when <from> and <to> are unpadded non-negative decimals and

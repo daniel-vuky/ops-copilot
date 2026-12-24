@@ -90,8 +90,14 @@ type Files interface {
 	// Finish syncs, in this order, backups/<name>.tmp/ops-copilot.db (a
 	// regular file), each uploads/<hh>/ of the backup, its uploads/ and
 	// backups/<name>.tmp/; refuses when backups/<name> exists; renames
-	// <name>.tmp to <name>; syncs backups/.
+	// <name>.tmp to <name>; syncs backups/. When that last sync fails it
+	// returns the error with the rename done, so the backup is under
+	// <name>.
 	Finish(name string) error
+	// SyncBackups syncs backups/. The done path calls it, so a backup
+	// whose Finish failed after the rename is on disk before a run counts
+	// it done.
+	SyncBackups() error
 }
 
 // Deps are what a Service is built from.

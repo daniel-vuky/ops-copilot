@@ -208,6 +208,50 @@ func TestListBackupsEntries(t *testing.T) {
 	}
 }
 
+// TestListBackupsUnreadableEntry checks that a directory the process
+// cannot search stops the listing only when its name is a backup's: a
+// foreign entry is reported incomplete, a backup-named one fails closed so
+// retention never takes it for incomplete.
+func TestListBackupsUnreadableEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		entry   string
+		wantErr bool
+	}{
+		{"foreign", "lost+found", false},
+		{"backup", testName, true},
+		{"backup tmp", testName + backup.TmpSuffix, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, dir := newReady(t)
+			d := filepath.Join(dir, backupsDirName, tc.entry)
+			mkdir(t, d, 0o700)
+			writeFile(t, filepath.Join(d, dbName), []byte("db"))
+			if err := os.Chmod(d, 0); err != nil {
+				t.Fatalf("chmod %s: %v", d, err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(d, dirMode) })
+			if _, err := os.Lstat(filepath.Join(d, dbName)); !errors.Is(err, fs.ErrPermission) {
+				t.Skipf("lstat in a mode-0 directory = %v, want a permission error (running with CAP_DAC_OVERRIDE?)", err)
+			}
+
+			got, err := f.ListBackups()
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("ListBackups = %+v, nil error; want an error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ListBackups: %v", err)
+			}
+			if want := []backup.Entry{{Name: tc.entry, Dir: true}}; !slices.Equal(got, want) {
+				t.Errorf("ListBackups = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
 func TestListSnapshots(t *testing.T) {
 	t.Run("missing", func(t *testing.T) {
 		f, _ := newFiles(t)
@@ -389,6 +433,59 @@ func TestFinishSyncOrder(t *testing.T) {
 	}
 	if !slices.Equal(synced, want) {
 		t.Errorf("synced =\n%q\nwant\n%q", synced, want)
+	}
+}
+
+// TestFinishBackupsSyncFails checks Finish's documented case: when the
+// sync of backups/ after the rename fails, Finish returns the error but
+// the backup is already under its final name, whole.
+func TestFinishBackupsSyncFails(t *testing.T) {
+	f, dir := newReady(t)
+	dbPath, err := f.Begin(testName)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	writeFile(t, dbPath, []byte("db"))
+	backupsDir := filepath.Join(dir, backupsDirName)
+	errSync := errors.New("fake sync failure")
+	f.sync = func(file *os.File) error {
+		if file.Name() == backupsDir {
+			return errSync
+		}
+		return nil
+	}
+	if err := f.Finish(testName); !errors.Is(err, errSync) {
+		t.Fatalf("Finish = %v, want the backups/ sync error", err)
+	}
+	if !exists(t, filepath.Join(backupsDir, testName, dbName)) {
+		t.Error("backup not under its final name after a failed backups/ sync")
+	}
+	if exists(t, filepath.Join(backupsDir, testName+backup.TmpSuffix)) {
+		t.Error("<name>.tmp left after the rename")
+	}
+}
+
+// TestSyncBackups checks that SyncBackups syncs backups/ and returns the
+// sync's error.
+func TestSyncBackups(t *testing.T) {
+	f, dir := newReady(t)
+	backupsDir := filepath.Join(dir, backupsDirName)
+	var synced []string
+	f.sync = func(file *os.File) error {
+		synced = append(synced, file.Name())
+		return nil
+	}
+	if err := f.SyncBackups(); err != nil {
+		t.Fatalf("SyncBackups: %v", err)
+	}
+	if want := []string{backupsDir}; !slices.Equal(synced, want) {
+		t.Errorf("synced %q, want %q", synced, want)
+	}
+
+	errSync := errors.New("fake sync failure")
+	f.sync = func(*os.File) error { return errSync }
+	if err := f.SyncBackups(); !errors.Is(err, errSync) {
+		t.Errorf("SyncBackups = %v, want the sync error", err)
 	}
 }
 
