@@ -1,10 +1,10 @@
 import { useId, type ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
-import type { InvestigationFilter } from "../api/types";
 import { useUser } from "../auth/UserContext";
 import { parsePathId } from "../cve/format";
-import { useInvestigation, useInvestigations } from "./api";
+import { useInvestigations } from "./api";
 import { investigationsPath, readFilter, readRun } from "./format";
+import { InvestigationDetail } from "./InvestigationDetail";
 import { InvestigationList } from "./InvestigationList";
 
 /**
@@ -31,7 +31,7 @@ export function InvestigationsPage() {
   const id = parsePathId(investigationId);
   let detail: ReactNode;
   if (id !== null) {
-    detail = <DetailSlot key={id} id={id} run={run} filter={filter} />;
+    detail = <InvestigationDetail key={id} id={id} run={run} filter={filter} />;
   } else if (named) {
     detail = <NotFoundCard />;
   } else {
@@ -49,19 +49,6 @@ export function InvestigationsPage() {
         {detail}
       </div>
     </div>
-  );
-}
-
-/** DetailSlotProps name the shown investigation, its run (null: the latest) and the list's filter. */
-type DetailSlotProps = { id: number; run: number | null; filter: InvestigationFilter };
-
-/** DetailSlot loads the shown investigation and stands in for its detail, which is not built yet. */
-function DetailSlot({ id, run }: DetailSlotProps) {
-  useInvestigation(id, run, true);
-  return (
-    <section className="glass glass-strong" aria-busy="true">
-      <p className="small muted oc-inv-msg">Loading the investigation…</p>
-    </section>
   );
 }
 
