@@ -256,10 +256,29 @@ a.cite-deleted:hover { background: var(--slate-200, #E2E8F0); }
 .oc-inv-status, .oc-inv-problem { flex: 1 0 100%; margin: 0; overflow-wrap: anywhere; }
 /* Empty, it leaves the layout but stays in the accessibility tree (see .oc-pj-status). */
 .oc-inv-status:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
-.oc-inv-runs { padding: 16px 0 0; border-top: 1px solid var(--oc-hair); }
+/* The header above has its own line, so this one parts the runs from the report. */
+.oc-inv-runs { padding: 16px 0 0; border-bottom: 1px solid var(--oc-hair); }
 .oc-inv-runs .sec-h { padding: 0 20px; }
 .oc-inv-run { overflow-wrap: anywhere; }
 .oc-inv-runs-note { margin: 0; padding: 8px 20px 16px; }
+/* The report of the shown run. */
+.oc-inv-body { display: flex; flex-direction: column; gap: 16px; }
+.oc-inv-finding { padding: 14px 16px; }
+.oc-inv-finding .overline { margin: 0 0 6px; }
+.oc-inv-fix-h { margin-bottom: 8px; }
+.oc-inv-fix-h .sec-h { margin: 0; }
+/* Tool calls: names, arguments and answers come from Claude and the tools, so
+   they keep their spaces, long words wrap, and a bidi override stays inside.
+   The time, the outcome and the button stay on the first line of a long call. */
+.oc-inv-step { align-items: baseline; }
+.oc-inv-call { flex-basis: 200px; min-width: 200px; white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.oc-pre { flex: 1 0 100%; min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.oc-inv-step-note { flex: 1 0 100%; margin: 0; }
+.oc-inv-omitted { margin: 8px 0 0; }
+/* The label stays "Show full result" while the result is open. */
+.oc-inv-step .btn[aria-expanded="true"] { background: var(--info-soft, #E5ECF6); border-color: var(--brand-blue, #295CA9); }
+/* The mono font would join "->", "--" and "!=": code shows its own characters. */
+.oc-pre, .oc-inv-call, .diff, .oc-text code.mono { font-variant-ligatures: none; }
 /* Where .cols-1-2 becomes one column, an address that names an investigation
    shows its detail without the list, and a link back to it (ADR 0027
    decision 10). */

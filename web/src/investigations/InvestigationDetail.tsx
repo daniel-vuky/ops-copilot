@@ -7,6 +7,7 @@ import { Actions } from "./Actions";
 import { detailPollMs, useInvestigation } from "./api";
 import { displayTitle, investigationsPath, severityPill, sourceName, statePill } from "./format";
 import { RunHistory } from "./RunHistory";
+import { RunReport } from "./RunReport";
 
 /** InvestigationDetailProps name the shown investigation, its run (null: the latest) and the list's filter. */
 export type InvestigationDetailProps = {
@@ -122,7 +123,7 @@ export function InvestigationDetail({ id, run, filter }: InvestigationDetailProp
         shown={run ?? shown.investigation.latest_run}
         displayTZ={shown.display_tz}
       />
-      {failure ?? <ShownRun detail={data} run={run} />}
+      {failure ?? <ShownRun detail={data} id={id} run={run} />}
     </DetailCard>
   );
 }
@@ -194,19 +195,21 @@ function DetailCard({ detail, headingRef, announcement, children }: DetailCardPr
 }
 
 /** ShownRunProps are the answer for the run the address names; undefined while it loads. */
-type ShownRunProps = { detail: InvestigationDetailResponse | undefined; run: number | null };
+type ShownRunProps = {
+  detail: InvestigationDetailResponse | undefined;
+  id: number;
+  run: number | null;
+};
 
-/** ShownRun is the shown run's state line, or why there is no run to show. */
-function ShownRun({ detail, run }: ShownRunProps) {
-  let text: string;
+/** ShownRun is the shown run's report, or why there is none to show. */
+function ShownRun({ detail, id, run }: ShownRunProps) {
+  let text = "This investigation has no run.";
   if (detail === undefined) {
     text = "Loading the run…";
   } else if (detail.run !== null) {
-    text = `Run ${detail.run.number}: ${statePill(detail.run.state).text}`;
+    return <RunReport detail={detail} id={id} />;
   } else if (run !== null) {
     text = `Run ${run} does not exist.`;
-  } else {
-    text = "This investigation has no run.";
   }
   return <p className="small muted oc-inv-msg">{text}</p>;
 }
