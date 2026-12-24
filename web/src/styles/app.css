@@ -235,3 +235,8 @@ body { margin: 0; }
    "deleted", which normal white space drops. */
 .cite-deleted { gap: 4px; white-space: normal; background: var(--neutral-soft, #F1F5F9); color: var(--slate-700, #2B3850); border-style: dashed; }
 a.cite-deleted:hover { background: var(--slate-200, #E2E8F0); }
+/* A diff fix (ADR 0027 decision 9). .diff hides its overflow, so a long line
+   wraps instead of being cut off, and an empty line keeps its height. */
+.diff { overflow-wrap: anywhere; }
+.d-meta { background: var(--neutral-soft, #F1F5F9); color: var(--slate-600, #475569); }
+.d-ctx:empty { min-height: 1.7em; }
