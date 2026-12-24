@@ -110,8 +110,11 @@ build-web: web-deps ## Build the frontend into web/dist/app with Vite
 # nodeLinker: hoisted or shamefullyHoist would pull .go files from npm
 # packages into ./... . Do not add a web/go.mod to fence it off either: it
 # would break the go:embed of web/dist.
+# The second line vets the darwin build of localfs (free_darwin.go), which
+# the linux toolchain never compiles otherwise.
 lint-go: .toolchain-ready ## Lint the Go code with golangci-lint
 	$(RUN) golangci-lint run ./...
+	$(RUN) env GOOS=darwin GOARCH=arm64 go vet ./internal/platform/backup/adapters/localfs/
 
 test-go: .toolchain-ready ## Run the Go tests
 	$(RUN) go test ./...

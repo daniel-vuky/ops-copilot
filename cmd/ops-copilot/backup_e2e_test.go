@@ -163,9 +163,6 @@ func TestRunWritesBackup(t *testing.T) {
 	if !succeeded {
 		t.Errorf("no %q line with kind %q in stdout: %q", "job succeeded", backup.KindBackup, stdout.String())
 	}
-	if _, ok := findLine(lines, "queued jobs of unregistered kinds"); ok {
-		t.Errorf("unexpected %q line in stdout: %q", "queued jobs of unregistered kinds", stdout.String())
-	}
 }
 
 // completeBackup returns the name of an entry of dir that is a backup

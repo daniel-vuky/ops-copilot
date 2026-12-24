@@ -16,6 +16,15 @@ docker run --rm -it -v <volume>:/data -e DATA_DIR=/data <image with a shell and 
 
 Run the commands as root (on the host, with `sudo`).
 
+## Before you start
+
+Check that the backup holds `ops-copilot.db` and that the volume has room for one more copy of it. Step 2 removes the live database's `-wal` file, which can hold its latest changes, before step 3 copies the backup; if step 3 then fails, those changes are lost and the backup is not in place.
+
+```sh
+ls -l "${DATA_DIR:?}/backups/<name>/ops-copilot.db"
+df -h "${DATA_DIR:?}"
+```
+
 ## Steps
 
 1. Stop the container. Nothing may write to `DATA_DIR` while you restore.
@@ -30,10 +39,10 @@ Run the commands as root (on the host, with `sudo`).
    rm -f "${DATA_DIR:?}/ops-copilot.db-wal" "${DATA_DIR:?}/ops-copilot.db-shm"
    ```
 
-3. Copy the backup's `ops-copilot.db` to a temporary name in `DATA_DIR`, then rename it over the database. Copy, do not move: the backup stays whole. The new file has the owner of the database it replaces and mode `0600`.
+3. Copy the backup's `ops-copilot.db` to a temporary name in `DATA_DIR`, then rename it over the database. Copy, do not move: the backup stays whole. `cp -p` keeps the backup's mode `0600` from the moment the copy is created. The new file has the owner of the database it replaces and mode `0600`.
 
    ```sh
-   cp "${DATA_DIR:?}/backups/<name>/ops-copilot.db" "${DATA_DIR:?}/ops-copilot.db.restore"
+   cp -p "${DATA_DIR:?}/backups/<name>/ops-copilot.db" "${DATA_DIR:?}/ops-copilot.db.restore"
    chown --reference="${DATA_DIR:?}/ops-copilot.db" "${DATA_DIR:?}/ops-copilot.db.restore"
    chmod 0600 "${DATA_DIR:?}/ops-copilot.db.restore"
    mv "${DATA_DIR:?}/ops-copilot.db.restore" "${DATA_DIR:?}/ops-copilot.db"
@@ -47,10 +56,11 @@ Run the commands as root (on the host, with `sudo`).
    rm -rf "${DATA_DIR:?}/uploads"
    cp -al "${DATA_DIR:?}/backups/<name>/uploads" "${DATA_DIR:?}/uploads"
    find "${DATA_DIR:?}/uploads" -type d -exec chmod 0700 {} +
+   find "${DATA_DIR:?}/uploads" -type f -exec chmod 0600 {} +
    chown -R --reference="${DATA_DIR:?}/ops-copilot.db" "${DATA_DIR:?}/uploads"
    ```
 
-   After `cp -al` the `chown -R` changes nothing, since the links already have the database's owner; it is needed after `cp -a`.
+   Each file must have mode `0600` ([ADR 0008](decisions/0008-set-conventions-for-documents.md) §1). After `cp -al` the file `chmod` and the `chown -R` change nothing, since the links already have that mode and the database's owner; they are needed after `cp -a`.
 
    The binary recreates `.tmp/`.
 
