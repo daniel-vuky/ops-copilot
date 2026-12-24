@@ -37,7 +37,9 @@ const (
 // 32,000 characters with the note of ADR 0021 §2 when cut, here or already
 // by Toolset.Call (its note is set aside first). When that filter
 // fails, the step is kept with the outcome dropped and the fixed text of
-// ADR 0021 §3; otherwise the outcome is the call's. at stamps the step.
+// ADR 0021 §3; otherwise the outcome is the call's. at, the clock time at
+// which the recorder received the finished call, stamps the step (ADR 0026
+// §1).
 func EvidenceStep(s investigator.Step, at time.Time) StoredStep {
 	args, _ := secretfilter.Cut(CleanText(s.Arguments), argumentsMaxChars)
 	step := StoredStep{

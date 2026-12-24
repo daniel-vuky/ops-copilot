@@ -9,8 +9,8 @@
 // the API key routes, the CVE findings routes, the document tools on /mcp
 // and the embedded SPA for every UI path, beside the investigator's
 // internal MCP endpoint on 127.0.0.1, the job scheduler, which also runs
-// the daily CVE scan and the investigation runs, and the refresh of the
-// company MCP's tools, until SIGINT or SIGTERM.
+// the daily CVE scan, the daily backup and the investigation runs, and the
+// refresh of the company MCP's tools, until SIGINT or SIGTERM.
 // "ops-copilot version" prints its version. "ops-copilot extract <type>
 // <max text bytes>" is the document extraction child of ADR 0008 §5.
 package main
@@ -149,9 +149,10 @@ func main() {
 // after a clean shutdown or "version", 1 for a configuration error, a store
 // that fails to open (including a schema newer than this binary), a
 // notification channel or service setup failure, a job kind registration
-// or recovery failure, an upload folder that cannot be set up or swept,
-// webhook tokens that cannot be loaded, a New Relic client that cannot be
-// set up, a company MCP client or proxy that cannot be set up, an
+// or recovery failure, a backup setup failure ("backup setup failed"), an
+// upload folder that cannot be set up or swept, webhook tokens that cannot
+// be loaded, a New Relic client that cannot be set up, a company MCP
+// client or proxy that cannot be set up, an
 // investigator endpoint that cannot be set up or listen, an investigation
 // run service that cannot be set up or reset at start, an HTTP handler
 // setup failure, a listen error, a server or shutdown error of either
@@ -160,10 +161,12 @@ func main() {
 // nor is the lack of an investigator, which logs a warning (ADR 0024
 // decision 3).
 //
-// Every job kind is registered before the scheduler's Recover (ADR 0006
-// §5): the OAuth cleanup, notify.send, cve.scan, platform.backup,
-// doc.extract, then investigation.run once the investigator's endpoint
-// exists. The run service's start-up reset comes after them and before
+// Every job kind is registered before the scheduler's Recover, as
+// jobs.Scheduler.Register and Recover require: the OAuth cleanup,
+// notify.send, cve.scan, platform.backup, doc.extract, then
+// investigation.run once the investigator's endpoint exists. The OAuth
+// cleanup, cve.scan and platform.backup are recurring kinds (ADR 0006 §5).
+// The run service's start-up reset comes after them and before
 // Recover (ADR 0024 §12.6), the document requeue and the upload sweep
 // after Recover.
 //
@@ -309,7 +312,7 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		return exitError
 	}
 	// Requeues the jobs a previous run left running; every kind is
-	// registered by now (ADR 0006 §5).
+	// registered by now, as jobs.Scheduler.Recover requires.
 	if err := sched.Recover(ctx); err != nil {
 		logStartError(ctx, logger, &startError{msg: "job recovery failed", err: err})
 		return exitError
@@ -711,9 +714,9 @@ func monitoringDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, clk c
 // notifyDeps returns the notifications service of ADR 0017 on db, with
 // sched as its queue and a Notifier for each channel cfg configures
 // (decision 2), and registers its notify.send kind on sched (decision 12).
-// Call it before sched.Recover (ADR 0006 §5), so a send a previous run left
-// queued or running is dispatched. Recipients
-// are re-checked at send time with the mail-recipient check of cfg's
+// Call it before sched.Recover (jobs.Scheduler.Register), so a send a
+// previous run left queued or running is dispatched. Recipients are
+// re-checked at send time with the mail-recipient check of cfg's
 // allowlist (decision 13). A failure is a *startError whose text is fixed
 // and never quotes a credential.
 func notifyDeps(cfg config.Config, db *sqlite.DB, clk clock.Clock, sched *jobs.Scheduler,
@@ -976,7 +979,7 @@ func logStartError(ctx context.Context, logger *slog.Logger, err error) {
 
 // knowledgeDeps builds the document library of ADR 0008 on db and sched
 // and registers its doc.extract kind on sched. Call it before sched.Recover
-// (ADR 0006 §5), and knowledgeStart after it. The text extraction runs in
+// (jobs.Scheduler.Register), and knowledgeStart after it. The text extraction runs in
 // the "extract" child of this same binary. A failure is a *startError
 // naming the step.
 func knowledgeDeps(cfg config.Config, db *sqlite.DB, sched *jobs.Scheduler, logger *slog.Logger) (*knowledge.Service, error) {
