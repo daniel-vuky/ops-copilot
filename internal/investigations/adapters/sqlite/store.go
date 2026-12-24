@@ -28,16 +28,19 @@ const investigationColumns = `id, project_id, source, dedupe_key, severity, titl
 // this is the backstop if the UPDATE still matches no row.
 var errNoInvestigation = errors.New("no such investigation")
 
-// Store implements investigations.Repository and
-// investigations.RunRepository. Writes use the write
-// transaction of the caller's Write (ADR 0005 §2); reads run in the
-// caller's Write if ctx carries one, else on the reader pool. Errors name
-// the operation only, never a value they were given.
+// Store implements investigations.Repository, investigations.RunRepository
+// and investigations.ScreenReader. Writes use the write transaction of the
+// caller's Write (ADR 0005 §2); reads run in the caller's Write if ctx
+// carries one, else on the reader pool. Errors name the operation only,
+// never a value they were given.
 type Store struct {
 	db *platformsqlite.DB
 	// observe, when set by a test, sees every statement run through read
 	// and its number of bound values.
 	observe func(query string, args int)
+	// afterHeader, when set by a test, runs in Detail right after the
+	// header row is read, inside the read transaction.
+	afterHeader func()
 }
 
 // NewStore returns an investigation repository on db.
