@@ -114,7 +114,8 @@ export function failureSentence(
     case "budget_time":
       return `Failed: time budget reached after ${formatDuration(run.spend.running_ms)}.`;
     case "filter_failed":
-      return "Failed: the report could not be checked for secrets, so it was not kept.";
+      // The alert is checked before the run starts, the report after it.
+      return "Failed: a check for secrets failed, so no report was kept.";
     case "investigator_off":
       return "Failed: no investigator is set up on this server.";
     case "investigator_failed":

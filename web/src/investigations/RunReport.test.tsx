@@ -298,6 +298,7 @@ describe("RunReport tool calls", () => {
     expect(step).not.toHaveClass("tool-bad");
     expect(step).toHaveTextContent("Finished at 09:31:40");
     expect(within(step).getByText("Finished at")).toHaveClass("sr");
+    expect(within(step).getByTitle("Finished at")).toHaveTextContent("09:31:40");
     expect(within(step).getByText("Docs")).toHaveClass("tag");
     expect(step.querySelector(".mono.grow")).toHaveTextContent(
       'search_docs {"query":"payment gateway timeout"}',

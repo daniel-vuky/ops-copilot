@@ -101,7 +101,7 @@ function ToolCall({ id, run, step, displayTZ, open, onToggle, onReplaced }: Tool
   const waiting = open && loaded === undefined && !replaced;
   return (
     <li className={bad ? "tool tool-bad oc-inv-step" : "tool oc-inv-step"}>
-      <span className="mono small muted">
+      <span className="mono small muted" title="Finished at">
         <span className="sr">Finished at </span>
         {formatClock(step.called_at, displayTZ)}
       </span>
