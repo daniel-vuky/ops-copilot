@@ -224,3 +224,14 @@ body { margin: 0; }
 .oc-cve-msg { margin: 0; padding: 10px 20px 0; }
 .oc-cve-msg p { margin: 0 0 6px; }
 .oc-cve-more { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--oc-hair); }
+
+/* ---------- Investigations (design/ui/Investigations.dc.html) ---------- */
+/* Report text comes from Claude: line breaks and spaces are kept, long words
+   wrap, and a bidi override cannot reorder what is around it (ADR 0027
+   decision 7). */
+.oc-text { white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.oc-text .cite, .oc-text code.mono { unicode-bidi: isolate; }
+/* .cite is an inline flex box: the gap shows in place of the space before
+   "deleted", which normal white space drops. */
+.cite-deleted { gap: 4px; white-space: normal; background: var(--neutral-soft, #F1F5F9); color: var(--slate-700, #2B3850); border-style: dashed; }
+a.cite-deleted:hover { background: var(--slate-200, #E2E8F0); }

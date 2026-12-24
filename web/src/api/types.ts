@@ -525,3 +525,9 @@ export type CveProjectCount = { project_id: number; open: number; new: number };
 
 /** CveProjectsResponse is the answer of GET /api/cve/projects, ordered by project id. */
 export type CveProjectsResponse = { projects: CveProjectCount[] };
+
+/**
+ * CitedDocument is a document a report cites and that has a row: the number
+ * N of "doc N", its name and whether it was deleted (ADR 0027 decision 4).
+ */
+export type CitedDocument = { id: number; name: string; deleted: boolean };
