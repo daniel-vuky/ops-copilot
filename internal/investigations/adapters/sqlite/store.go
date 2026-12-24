@@ -35,11 +35,33 @@ var errNoInvestigation = errors.New("no such investigation")
 // the operation only, never a value they were given.
 type Store struct {
 	db *platformsqlite.DB
+	// observe, when set by a test, sees every statement run through read
+	// and its number of bound values.
+	observe func(query string, args int)
 }
 
 // NewStore returns an investigation repository on db.
 func NewStore(db *platformsqlite.DB) *Store {
 	return &Store{db: db}
+}
+
+// read runs fn on one state of the database: the caller's Write when ctx
+// carries one, else one read transaction on the reader pool, whose WAL
+// snapshot no concurrent Write changes (ADR 0005 §2).
+func (s *Store) read(ctx context.Context, fn func(q platformsqlite.Querier) error) error {
+	if s.observe != nil {
+		run := fn
+		fn = func(q platformsqlite.Querier) error { return run(observed{q: q, fn: s.observe}) }
+	}
+	if q, err := s.db.WriteTx(ctx); err == nil {
+		return fn(q)
+	}
+	tx, err := s.db.Reader().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return fn(tx)
 }
 
 // FindRecent implements investigations.Repository through the index
