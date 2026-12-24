@@ -300,7 +300,7 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 	// The run service runs its attempts on the endpoint's runs and tool set,
 	// and registers the investigation.run kind, the last one (ADR 0024
 	// decision 11).
-	runs, err := runsDeps(ctx, cfg, db, clock.System{}, sched, logger, notifySvc, projSvc, inv)
+	runs, invMode, err := runsDeps(ctx, cfg, db, clock.System{}, sched, logger, notifySvc, projSvc, inv)
 	if err != nil {
 		logStartError(ctx, logger, err)
 		return exitError
@@ -364,7 +364,9 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		Notify:     notifySvc,
 		CVE:        cveSvc,
 		Runs:       runs,
-		Stopping:   stopping,
+
+		InvestigatorMode: invMode,
+		Stopping:         stopping,
 	})
 	if err != nil {
 		logger.LogAttrs(ctx, slog.LevelError, "http handler setup failed", slog.Any("error", err))
@@ -451,9 +453,14 @@ type httpDeps struct {
 	// route and answers that last fetch as null.
 	CVE *cve.Service
 	// Runs is the investigation run service (ADR 0024), built by runsDeps:
-	// it serves the run again and stop routes (decision 14). nil mounts
-	// neither.
+	// it serves the run again and stop routes (decision 14). When it is
+	// set, the Investigations screen's reads are mounted too, on DB (ADR
+	// 0027 decisions 3 to 5). nil mounts none of them.
 	Runs *investigations.RunService
+	// InvestigatorMode is the mode runsDeps returned with Runs: cli, api
+	// or off. The Investigations screen shows it (ADR 0027 decision 11);
+	// "" is shown as off.
+	InvestigatorMode string
 	// Stopping is closed when the server starts to shut down, so drains
 	// of refused /api bodies stop at once (ADR 0009 §3); nil means never.
 	Stopping <-chan struct{}
@@ -473,17 +480,21 @@ type httpDeps struct {
 // single guard (ADR 0007 §6), itself behind the body policy of ADR 0009:
 // documents, projects, declared stacks, the webhooks admin API, the
 // notifications API, the CVE findings, the run again and stop routes of
-// investigation runs (ADR 0024 decision 14), API keys and MCP connections,
-// each when its service is set, and the read-only server configuration view
-// built from d.Config (ADR 0019), always, with the Zero Wire row's last
-// fetch from d.CVE. The policy's drain limit is the largest /api body
-// bound (ADR 0009 §3, ADR 0016 decision 7): the larger of d.Knowledge's
+// investigation runs (ADR 0024 decision 14) with the Investigations
+// screen's GET /api/investigations, GET /api/investigations/{id} and GET
+// /api/investigations/{id}/runs/{number}/steps/{seq} (ADR 0027 decisions 3
+// to 5), API keys and MCP connections, each when its service is set, and
+// the read-only server configuration view built from d.Config (ADR 0019),
+// always, with the Zero Wire row's last fetch from d.CVE. The policy's
+// drain limit is the largest /api body bound (ADR 0009 §3, ADR 0016
+// decision 7): the larger of d.Knowledge's
 // MaxBodyBytes (knowledge.BodySlack without a library) and d.Stacks'
 // MaxBodyBytes, the upload bounds, which are above the 64 KiB of the
 // project, webhook and notification test routes, the 4 KiB of a hand entry,
 // of a key create and of a CVE ignore (ADR 0020 decision 16), and the run
-// routes, which read no body (ADR 0024 decisions 9 and 10), so a later
-// /api route with a larger bound must raise it here.
+// routes and the screen's three GET routes, which read no body (ADR 0024
+// decisions 9 and 10, ADR 0027 decision 2), so a later /api route with a
+// larger bound must raise it here.
 // Sessions live in d.DB; the login cookie is sealed with a key made here,
 // so one handler is built per process (ADR 0007 §3). It fails only when
 // that key cannot be made.
@@ -542,6 +553,12 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 			logger = slog.Default()
 		}
 		invhttp.Register(signIn, d.Runs, logger)
+		invhttp.RegisterScreen(signIn, invsqlite.NewStore(d.DB), invhttp.ScreenSettings{
+			Mode:      d.InvestigatorMode,
+			Model:     d.Config.Model,
+			Budget:    runBudget(d.Config),
+			DisplayTZ: d.Config.DisplayTZ,
+		}, logger)
 	}
 	serverconfighttp.Register(signIn, serverconfig.FromConfig(d.Config, investigations.MaxWaitingRuns), zwStatus, d.Config.DisplayTZ)
 	api := httpserver.BodyLimits{
