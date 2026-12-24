@@ -33,6 +33,7 @@ Local changes:
 - `add-adr` recommends `Proposed` as the status of a new ADR (CLAUDE.md Rule 2: an ADR is `Proposed` until its Fable review is done).
 - `evals/` folders and `docker-compose-patterns/agents/` removed (authoring and test data, not used at runtime).
 - `allowed-tools` removed from the five `golang-*` skills. Upstream pre-approves `Bash(git:*)`, `WebFetch`, `Agent` and others while the skill is active; removing it keeps the session's normal permission prompts.
+- "Thinking mode" line (reason as thoroughly as possible, `ultrathink`) removed from `golang-security` and `golang-testing` on 2026-12-24: on current models the effort level sets the depth, not a prompt line.
 
 Not carried over from `opts-copilot`:
 - `pgvector-semantic-search`: ADR 0001 replaces Postgres + pgvector with SQLite FTS5.

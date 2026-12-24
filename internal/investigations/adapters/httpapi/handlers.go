@@ -25,6 +25,13 @@ const (
 	msgInternal              = "internal error"
 )
 
+// Messages of the fault lines: one for the POST routes, one for the reads
+// of the screen.
+const (
+	msgRunFault  = "investigations: run request failed"
+	msgReadFault = "investigations: read request failed"
+)
+
 // handlers serves the investigation runs API over one Runs.
 type handlers struct {
 	runs Runs
@@ -62,7 +69,7 @@ func (hs *handlers) rerun(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, investigations.ErrConflict):
 		httpserver.WriteJSONError(w, http.StatusConflict, "duplicate", msgRunActive)
 	case err != nil:
-		hs.fault(w, r, "rerun", err, slog.Int64("investigation_id", id))
+		fault(w, r, hs.log, msgRunFault, "rerun", err, slog.Int64("investigation_id", id))
 	default:
 		writeRun(w, run)
 	}
@@ -88,7 +95,7 @@ func (hs *handlers) stop(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, investigations.ErrConflict):
 		httpserver.WriteJSONError(w, http.StatusConflict, "duplicate", msgRunEnded)
 	case err != nil:
-		hs.fault(w, r, "stop", err, slog.Int64("investigation_id", id), slog.Int64("number", number))
+		fault(w, r, hs.log, msgRunFault, "stop", err, slog.Int64("investigation_id", id), slog.Int64("number", number))
 	default:
 		writeRun(w, run)
 	}
@@ -117,12 +124,13 @@ func pathID(raw string, bitSize int) (int64, bool) {
 	return id, true
 }
 
-// fault logs a failed request with op, ids, the request id and what err
-// is, and answers 500 internal with no detail. Of err only its class and
-// the type of its root cause are logged, as ADR 0021 decision 5 logs a
-// fault: its text may hold an adapter's (ADR 0024 §16), and nothing from
-// the request but the parsed ids is written (ADR 0013 §9).
-func (hs *handlers) fault(w http.ResponseWriter, r *http.Request, op string, err error, ids ...slog.Attr) {
+// fault logs a failed request to log as msg, one of the fixed fault
+// messages, with op, ids, the request id and what err is, and answers 500
+// internal with no detail. Of err only its class and the type of its root
+// cause are logged, as ADR 0021 decision 5 logs a fault: its text may hold
+// an adapter's (ADR 0024 §16), and nothing from the request but the parsed
+// ids is written (ADR 0013 §9).
+func fault(w http.ResponseWriter, r *http.Request, log *slog.Logger, msg, op string, err error, ids ...slog.Attr) {
 	ctx := r.Context()
 	attrs := make([]slog.Attr, 0, len(ids)+4)
 	attrs = append(attrs, slog.String("op", op))
@@ -131,7 +139,7 @@ func (hs *handlers) fault(w http.ResponseWriter, r *http.Request, op string, err
 	if reqID := logging.RequestID(ctx); reqID != "" {
 		attrs = append(attrs, slog.String("request_id", reqID))
 	}
-	hs.log.LogAttrs(ctx, faultLevel(ctx), "investigations: run request failed", attrs...)
+	log.LogAttrs(ctx, faultLevel(ctx), msg, attrs...)
 	httpserver.WriteJSONError(w, http.StatusInternalServerError, "internal", msgInternal)
 }
 

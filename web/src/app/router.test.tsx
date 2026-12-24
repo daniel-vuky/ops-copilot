@@ -38,13 +38,9 @@ function crumb(container: HTMLElement) {
 }
 
 describe("routes", () => {
-  const table: [path: string, section: string, title: string, id?: string][] = [
-    ["/", "Operate", "Dashboard"],
-    ["/investigations", "Operate", "Investigations"],
-    ["/investigations/42", "Operate", "Investigation", "42"],
-  ];
+  const table: [path: string, section: string, title: string][] = [["/", "Operate", "Dashboard"]];
 
-  it.each(table)("%s renders %s / %s in the shell", (path, section, title, id) => {
+  it.each(table)("%s renders %s / %s in the shell", (path, section, title) => {
     const { container } = renderAt(path);
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(title);
@@ -53,9 +49,24 @@ describe("routes", () => {
     expect(document.title).toBe(`${title} · Ops Copilot`);
     expect(screen.getByRole("navigation", { name: "Main navigation" })).toBeInTheDocument();
     expect(screen.getByText("This screen is not built yet.")).toBeInTheDocument();
-    if (id !== undefined) {
-      expect(screen.getByText(id)).toBeInTheDocument();
-    }
+  });
+
+  it.each([
+    ["/investigations", "Investigations", ["/api/investigations"]],
+    ["/investigations/42", "Investigation", ["/api/investigations", "/api/investigations/42"]],
+  ])("%s renders the Investigations screen in the shell", (path, title, requests) => {
+    const calls = mockFetch(() => never());
+    const { container } = renderAt(path);
+
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(title);
+    expect(crumb(container)?.textContent).toBe("Operate");
+    expect(document.title).toBe(`${title} · Ops Copilot`);
+    expect(screen.getByRole("navigation", { name: "Main navigation" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { level: 2, name: "Queue and history" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
+    expect(calls.map((c) => c.url).sort()).toEqual(requests);
   });
 
   it("/cve renders the CVE screen in the shell", () => {

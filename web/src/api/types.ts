@@ -525,3 +525,129 @@ export type CveProjectCount = { project_id: number; open: number; new: number };
 
 /** CveProjectsResponse is the answer of GET /api/cve/projects, ordered by project id. */
 export type CveProjectsResponse = { projects: CveProjectCount[] };
+
+/**
+ * CitedDocument is a document a report cites and that has a row: the number
+ * N of "doc N", its name and whether it was deleted (ADR 0027 decision 4).
+ */
+export type CitedDocument = { id: number; name: string; deleted: boolean };
+
+/** InvestigationFilter is which investigations the list holds, by their latest run. */
+export type InvestigationFilter = "all" | "open" | "failed";
+
+/** InvestigationRunState is where a run stands (ADR 0024 §5). */
+export type InvestigationRunState =
+  | "queued"
+  | "investigating"
+  | "reported"
+  | "failed"
+  | "stopped"
+  | "skipped";
+
+/** InvestigationSummary is an investigation of the list (ADR 0027 decision 3). */
+export type InvestigationSummary = {
+  id: number;
+  severity: string;
+  /** title may be empty. */
+  title: string;
+  source: string;
+  project_id: number;
+  project: string;
+  opened_at: string;
+  /** state is the latest run's state; null when there is no run. */
+  state: InvestigationRunState | null;
+  latest_run: number | null;
+};
+
+/** InvestigationsResponse is one page of GET /api/investigations. */
+export type InvestigationsResponse = {
+  display_tz: string;
+  /** counts cover every investigation, whatever the filter. */
+  counts: { all: number; open: number; failed: number };
+  /** total is the count for the filter. */
+  total: number;
+  investigations: InvestigationSummary[];
+};
+
+/** InvestigationRunSummary is a run of the run history (ADR 0027 decision 4). */
+export type InvestigationRunSummary = {
+  number: number;
+  origin: "alert" | "rerun";
+  requested_by: string | null;
+  state: InvestigationRunState;
+  end_reason: string | null;
+  stopped_by: string | null;
+  stop_requested_at: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+};
+
+/**
+ * InvestigationStepPreview is a finished tool call of the selected run.
+ * arguments and answer are cut; arguments_more and answer_more say that more
+ * follows.
+ */
+export type InvestigationStepPreview = {
+  /** id is the step's own number, never reused; seq starts again with each attempt. */
+  id: number;
+  seq: number;
+  tool: string;
+  source: "docs" | "newrelic" | "company" | "other";
+  arguments: string;
+  arguments_more: boolean;
+  outcome: string;
+  answer: string;
+  answer_more: boolean;
+  duration_ms: number;
+  /** called_at is when the finished call was recorded (ADR 0026 §1). */
+  called_at: string;
+};
+
+/** InvestigationStep is a step with its whole arguments and answer (ADR 0027 decision 5). */
+export type InvestigationStep = Omit<InvestigationStepPreview, "arguments_more" | "answer_more">;
+
+/** InvestigationRunDetail is the selected run: its spend, report and steps. */
+export type InvestigationRunDetail = InvestigationRunSummary & {
+  spend: { tokens: number; turns: number; running_ms: number };
+  /** report is provisional while the run is not final; an unset part is null. */
+  report: {
+    summary: string | null;
+    finding: string | null;
+    fix: string | null;
+    fix_kind: "text" | "diff" | null;
+  };
+  /** steps_omitted counts the later calls that were not kept. */
+  steps_omitted: number;
+  steps: InvestigationStepPreview[];
+};
+
+/** InvestigationDetailResponse is the answer of GET /api/investigations/{id}. */
+export type InvestigationDetailResponse = {
+  display_tz: string;
+  /** investigator and budget are the server's current settings, not the run's (ADR 0027 decision 11). */
+  investigator: { mode: "cli" | "api" | "off"; model: string };
+  budget: { tokens: number; turns: number; minutes: number };
+  investigation: InvestigationSummary & {
+    /** incident_ref may be empty. */
+    incident_ref: string;
+    last_event_at: string;
+    alert_resolved_at: string | null;
+    more_alerts: number;
+  };
+  /** runs are the newest runs, newest first; runs_total counts them all. */
+  runs: InvestigationRunSummary[];
+  runs_total: number;
+  /** run is null when the investigation has no run or ?run= names none. */
+  run: InvestigationRunDetail | null;
+  /** documents are the ones the selected run's report cites. */
+  documents: CitedDocument[];
+};
+
+/** InvestigationStepResponse is the answer of GET /api/investigations/{id}/runs/{number}/steps/{seq}. */
+export type InvestigationStepResponse = { display_tz: string; step: InvestigationStep };
+
+/** InvestigationRunAccepted is the answer of a stop or a rerun; run.id is the run's own id. */
+export type InvestigationRunAccepted = {
+  run: { id: number; number: number; state: InvestigationRunState };
+};

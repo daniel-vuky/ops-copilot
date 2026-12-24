@@ -29,6 +29,26 @@ var newInvestigatorAdapter = func(config.Config) investigations.Investigator { r
 // investigator_off (ADR 0024 decision 3).
 const msgNoInvestigator = "investigations: no investigator; runs fail with investigator_off"
 
+// investigatorMode is the investigator mode the Investigations screen shows
+// (ADR 0027 decision 11): mode, which is INVESTIGATOR, when this binary has
+// an adapter for it, else off.
+func investigatorMode(mode string, hasAdapter bool) string {
+	if hasAdapter && mode != "" {
+		return mode
+	}
+	return "off"
+}
+
+// runBudget is the budget of one run under cfg (ADR 0024 decision 4), as
+// the run service enforces it and the Investigations screen shows it.
+func runBudget(cfg config.Config) investigations.Budget {
+	return investigations.Budget{
+		Tokens: cfg.InvestigationMaxTokens,
+		Turns:  int64(cfg.InvestigationMaxTurns),
+		Time:   time.Duration(cfg.InvestigationMaxMinutes) * time.Minute,
+	}
+}
+
 // runsDeps returns the run service of ADR 0024 on db, with sched as its
 // queue, notifySvc for the queue_full notification (decision 8), projSvc
 // for that notification's project and recipients (runProjects), and inv's
@@ -36,6 +56,10 @@ const msgNoInvestigator = "investigations: no investigator; runs fail with inves
 // newInvestigatorAdapter(cfg); with none it logs one warning, which names
 // only the mode, and the service fails each run with investigator_off. Its
 // model, budget and concurrency are cfg's (decision 4).
+//
+// It also returns the investigatorMode of that one adapter choice, for
+// httpDeps.InvestigatorMode, so the screen never shows a mode the runs do
+// not have.
 //
 // It registers the investigation.run kind on sched (decision 11). Call it
 // after startInvestigator, then call the service's ResetAtStart before
@@ -45,7 +69,7 @@ const msgNoInvestigator = "investigations: no investigator; runs fail with inves
 // the attempts (ADR 0006 §8). A failure is a *startError.
 func runsDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, clk clock.Clock, sched *jobs.Scheduler,
 	logger *slog.Logger, notifySvc *notify.Service, projSvc *projects.Service, inv *investigatorEndpoint,
-) (*investigations.RunService, error) {
+) (*investigations.RunService, string, error) {
 	store := invsqlite.NewStore(db)
 	adapter := newInvestigatorAdapter(cfg)
 	svc, err := investigations.NewRunService(investigations.RunServiceDeps{
@@ -61,18 +85,14 @@ func runsDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, clk clock.C
 		ToolRuns:       inv.Runs,
 		Tools:          inv.Toolset,
 		Model:          cfg.Model,
-		Budget: investigations.Budget{
-			Tokens: cfg.InvestigationMaxTokens,
-			Turns:  int64(cfg.InvestigationMaxTurns),
-			Time:   time.Duration(cfg.InvestigationMaxMinutes) * time.Minute,
-		},
-		Concurrency: cfg.InvestigationConcurrency,
+		Budget:         runBudget(cfg),
+		Concurrency:    cfg.InvestigationConcurrency,
 	})
 	if err != nil {
-		return nil, &startError{msg: "investigation run service setup failed", err: err}
+		return nil, "", &startError{msg: "investigation run service setup failed", err: err}
 	}
 	if err := sched.Register(svc.Kind()); err != nil {
-		return nil, &startError{msg: "job kind registration failed", err: err}
+		return nil, "", &startError{msg: "job kind registration failed", err: err}
 	}
 	if adapter == nil {
 		mode := cfg.Investigator
@@ -81,7 +101,7 @@ func runsDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, clk clock.C
 		}
 		logger.LogAttrs(ctx, slog.LevelWarn, msgNoInvestigator, slog.String("investigator", mode))
 	}
-	return svc, nil
+	return svc, investigatorMode(cfg.Investigator, adapter != nil), nil
 }
 
 // runProjects adapts projects.Service.Get to investigations.ProjectNames,

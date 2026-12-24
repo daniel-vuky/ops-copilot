@@ -28,18 +28,43 @@ const investigationColumns = `id, project_id, source, dedupe_key, severity, titl
 // this is the backstop if the UPDATE still matches no row.
 var errNoInvestigation = errors.New("no such investigation")
 
-// Store implements investigations.Repository and
-// investigations.RunRepository. Writes use the write
-// transaction of the caller's Write (ADR 0005 §2); reads run in the
-// caller's Write if ctx carries one, else on the reader pool. Errors name
-// the operation only, never a value they were given.
+// Store implements investigations.Repository, investigations.RunRepository
+// and investigations.ScreenReader. Writes use the write transaction of the
+// caller's Write (ADR 0005 §2); reads run in the caller's Write if ctx
+// carries one, else on the reader pool. Errors name the operation only,
+// never a value they were given.
 type Store struct {
 	db *platformsqlite.DB
+	// observe, when set by a test, sees every statement run through read
+	// and its number of bound values.
+	observe func(query string, args int)
+	// afterHeader, when set by a test, runs in Detail right after the
+	// header row is read, inside the read transaction.
+	afterHeader func()
 }
 
 // NewStore returns an investigation repository on db.
 func NewStore(db *platformsqlite.DB) *Store {
 	return &Store{db: db}
+}
+
+// read runs fn on one state of the database: the caller's Write when ctx
+// carries one, else one read transaction on the reader pool, whose WAL
+// snapshot no concurrent Write changes (ADR 0005 §2).
+func (s *Store) read(ctx context.Context, fn func(q platformsqlite.Querier) error) error {
+	if s.observe != nil {
+		run := fn
+		fn = func(q platformsqlite.Querier) error { return run(observed{q: q, fn: s.observe}) }
+	}
+	if q, err := s.db.WriteTx(ctx); err == nil {
+		return fn(q)
+	}
+	tx, err := s.db.Reader().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return fn(tx)
 }
 
 // FindRecent implements investigations.Repository through the index

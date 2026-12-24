@@ -14,6 +14,9 @@
 // filter, which turn the final or latest text into a stored report or
 // partial finding (§13).
 //
+// For the Investigations screen it holds the read model and its read port,
+// ScreenReader (ADR 0027 decision 1).
+//
 // It is a domain package (ADR 0001 §1): besides the standard library it
 // may import only internal/investigator, internal/secretfilter,
 // internal/notify, internal/platform/jobs, internal/platform/store and

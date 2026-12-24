@@ -49,15 +49,15 @@ gh pr create --base main --assignee daniel-vuky \
 
 | Area label | Covers (ADR and decision numbers) |
 |---|---|
-| `area:auth` | Allowlist, roles, Google sign-in, OAuth 2.1 server, API keys, webhook tokens (0002: 1–11, 13–14; 0007; 0011; 0012: 3, 5–9; 0013: 8–9; 0014: 4, 8–9) |
+| `area:auth` | Allowlist, roles, Google sign-in, OAuth 2.1 server, API keys, webhook tokens (0002: 1–11, 13–14; 0004: 1; 0007; 0011; 0012: 3, 5–9; 0013: 8–9; 0014: 4, 8–9) |
 | `area:mcp` | Public `/mcp` docs tools (0002: 12; 0014: 1–7, 10) and the investigator's internal MCP endpoint (0003: 2–3; 0021: 1–8, 11–13; 0023: 3, 5) |
 | `area:knowledge` | Document upload, extraction, FTS5 search (0001: 9; 0008; 0010; 0014: 6; 0021: 10) |
-| `area:monitoring` | Projects, severity, webhook ingest and dedupe (0001: 7, 8, 10; 0012: 1–4; 0015: 1–12) |
-| `area:cve` | OSV scanning and stacks, Zero Wire enrichment (0001: 11; 0016: 1–9, 11–15; 0018: 1–10, 12–13; 0020: 1–17, 20, 23) |
-| `area:investigation` | Investigator modes, cli lockdown, secret filter, reports, budgets, runs, New Relic tools (0003; 0012: 10–13; 0013: 1–7; 0021: 9; 0022: 1–7; 0023: 1, 4, 6–9; 0024: 1–3, 5–14, 16–17; 0026: 1–3) |
+| `area:monitoring` | Projects, severity, webhook ingest and dedupe (0001: 7, 8, 10; 0004: 2–3; 0012: 1–4; 0015: 1–12) |
+| `area:cve` | OSV scanning and stacks, Zero Wire enrichment (0001: 11; 0004: 4–5; 0016: 1–9, 11–15; 0018: 1–10, 12–13; 0020: 1–17, 20, 23) |
+| `area:investigation` | Investigator modes, cli lockdown, secret filter, reports, budgets, runs, New Relic tools (0003; 0004: 6; 0012: 10–13; 0013: 1–7; 0021: 9; 0022: 1–7; 0023: 1, 4, 6–9; 0024: 1–3, 5–14, 16–17; 0026: 1–3; 0027: 1–5) |
 | `area:notify` | SMTP and Google Chat, sanitiser, sends (0001: 12; 0017: 1–18; 0020: 13) |
-| `area:ui` | React SPA (0001: 13; 0012: 14–15; 0014: 11; 0015: 13; 0016: 16; 0017: 19; 0018: 11; 0019: 5; 0020: 18–19, 21; 0023: 10; 0024: 15) |
-| `area:platform` | Binary shape, HTTP, SQLite, backups, retention, scheduler, server configuration view (0001: 1–6; 0016: 10; 0019: 1–4; 0020: 1, 22; 0022: 8; 0023: 2; 0024: 4; 0025: 1–9) |
+| `area:ui` | React SPA (0001: 13; 0012: 14–15; 0014: 11; 0015: 13; 0016: 16; 0017: 19; 0018: 11; 0019: 5; 0020: 18–19, 21; 0023: 10; 0024: 15; 0027: 6–19) |
+| `area:platform` | Binary shape, HTTP, SQLite, backups, retention, scheduler, server configuration view (0001: 1–6; 0004: 7; 0005; 0006; 0009; 0016: 10; 0019: 1–4; 0020: 1, 22; 0022: 8; 0023: 2; 0024: 4; 0025: 1–9) |
 | `area:delivery` | Toolchain, images, CI, install and updater (0001: 14–15) |
 | `adr` | Adds or changes an ADR (with `documentation`) |
 

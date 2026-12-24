@@ -129,8 +129,8 @@ func runsEnv(dir string) map[string]string {
 // notifications, the projects, the document library, the investigator's
 // endpoint, the run service with its kind, the start-up reset, the
 // scheduler's Recover, the library's start, the webhook tokens and the
-// public port with the two run routes, served beside the endpoint and the
-// scheduler (runTogether), in run's order.
+// public port with the run and screen routes, served beside the endpoint
+// and the scheduler (runTogether), in run's order.
 type runsE2E struct {
 	*stackE2E
 	cfg      config.Config
@@ -183,7 +183,7 @@ func startRunsE2E(t *testing.T, env map[string]string) *runsE2E {
 		t.Fatalf("startInvestigator: %v", err)
 	}
 	t.Cleanup(func() { _ = inv.Close() })
-	runs, err := runsDeps(ctx, cfg, db, clk, sched, logger, notifySvc, projSvc, inv)
+	runs, invMode, err := runsDeps(ctx, cfg, db, clk, sched, logger, notifySvc, projSvc, inv)
 	if err != nil {
 		t.Fatalf("runsDeps: %v", err)
 	}
@@ -217,7 +217,9 @@ func startRunsE2E(t *testing.T, env map[string]string) *runsE2E {
 		Monitoring: hooks,
 		Notify:     notifySvc,
 		Runs:       runs,
-		Stopping:   stopping,
+
+		InvestigatorMode: invMode,
+		Stopping:         stopping,
 	})
 	if err != nil {
 		t.Fatalf("newHTTPHandler: %v", err)
