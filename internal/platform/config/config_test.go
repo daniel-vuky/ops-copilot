@@ -439,6 +439,14 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 				"WEBHOOK_PAYLOAD_RETENTION_DAYS: ", "TOKEN_RETENTION_DAYS: ",
 			},
 		},
+		{
+			name: "retention after the investigation limits",
+			env: map[string]string{
+				"INVESTIGATION_MAX_MINUTES":    "61",
+				"INVESTIGATION_RETENTION_DAYS": "3651",
+			},
+			prefixes: []string{"INVESTIGATION_MAX_MINUTES: ", "INVESTIGATION_RETENTION_DAYS: "},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

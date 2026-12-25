@@ -26,7 +26,8 @@ func periodStart(now time.Time, every, offset time.Duration) time.Time {
 // DailyOffset returns the offset from the Unix epoch, in [0, 24h), of a 24 h
 // period that starts at start after midnight in loc, with loc's UTC offset
 // at now (ADR 0006 §5). For Asia/Ho_Chi_Minh a start of 3 h gives 20 h and
-// one of 6 h gives 23 h; for UTC the offset is start itself.
+// one of 6 h gives 23 h; for UTC the offset is start itself. loc must not be
+// nil.
 func DailyOffset(now time.Time, loc *time.Location, start time.Duration) time.Duration {
 	_, secs := now.In(loc).Zone()
 	off := (start - time.Duration(secs)*time.Second) % day
