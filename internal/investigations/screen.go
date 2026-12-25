@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"time"
+
+	"github.com/daniel-vuky/ops-copilot/internal/notify"
 )
 
 // The bounds of the Investigations screen's reads (ADR 0027 decisions 3
@@ -112,6 +114,34 @@ type StepView struct {
 	CalledAt time.Time
 }
 
+// SendView is one send of a delivery, on one channel (ADR 0030 §7).
+type SendView struct {
+	Channel notify.Channel
+	// Recipients are the addresses it was queued for, none for Chat, and
+	// Skipped those its latest attempt left out.
+	Recipients []string
+	Skipped    []notify.Skipped
+	State      notify.State
+	Attempts   int
+	UpdatedAt  time.Time
+}
+
+// DeliveryView is the latest delivery of a run's report (ADR 0030 §7), the
+// zero value for a final run that has none. ChannelDeliveries turns it into
+// the state of each channel.
+type DeliveryView struct {
+	// RequestedBy is the member who resent the report and RequestedAt when;
+	// "" and nil for the automatic send and for no delivery.
+	RequestedBy string
+	RequestedAt *time.Time
+	// Sends has at most one send per channel. It is empty with no delivery
+	// and once the delivery's notification is deleted (ADR 0030 §5).
+	Sends []SendView
+	// ProjectRecipients are the project's current recipients, in their
+	// saved order. They are read only while the run is open.
+	ProjectRecipients []string
+}
+
 // RunView is the selected run of a Detail (ADR 0027 decision 4).
 type RunView struct {
 	RunSummary
@@ -120,7 +150,8 @@ type RunView struct {
 	Report       Report
 	StepsOmitted int
 	// Steps are previews, in seq order.
-	Steps []StepView
+	Steps    []StepView
+	Delivery DeliveryView
 }
 
 // DocRef is a document a report cites (ADR 0027 decision 4). A deleted
@@ -147,6 +178,10 @@ type Detail struct {
 	// RunsTotal counts every run.
 	Runs      []RunSummary
 	RunsTotal int64
+	// ResendRun is the number of the latest finished run, the one a member
+	// can resend (ADR 0030 §6), whichever run is selected; 0 when there is
+	// none.
+	ResendRun int
 	// Run is the selected run, or nil when there is none.
 	Run *RunView
 	// Documents are the documents DocRefs finds in the selected run's
