@@ -22,7 +22,8 @@ const (
 )
 
 // The error codes an authorization request redirects with (RFC 6749
-// §4.1.2.1, ADR 0011 §5.4).
+// §4.1.2.1, ADR 0011 §5.4) when its client has completed an authorization
+// (ADR 0034 §1).
 const (
 	errUnsupportedResponseType = "unsupported_response_type"
 	errInvalidRequest          = "invalid_request"
@@ -30,9 +31,9 @@ const (
 )
 
 // PageKind names a page the server shows instead of redirecting to the
-// client: a request that cannot be trusted with a redirect (ADR 0011 §5),
-// or one that is no longer pending (ADR 0011 §4). The HTTP adapter renders
-// each with its own template (ADR 0011 §8).
+// client: a request that cannot be trusted with a redirect (ADR 0011 §5,
+// ADR 0034 §1), or one that is no longer pending (ADR 0011 §4). The HTTP
+// adapter renders each with its own template (ADR 0011 §8).
 type PageKind string
 
 // The pages of ADR 0011 §4 and §5.
@@ -41,9 +42,10 @@ const (
 	// the client was deleted before the person answered (ADR 0011 §7).
 	PageUnknownApp PageKind = "unknown_app"
 	// PageCannotComplete is "This request can't be completed": the query
-	// or state is too large or malformed, or redirect_uri is missing or
-	// unregistered, so no redirect to the client can be trusted. A failure
-	// to read the store shows it too.
+	// or state is too large or malformed, redirect_uri is missing or
+	// unregistered, or a later check fails for a client that has never
+	// completed an authorization, so no redirect to the client can be
+	// trusted. A failure to read the store shows it too.
 	PageCannotComplete PageKind = "cannot_complete"
 	// PageExpired is "This request has expired": the request id is unknown,
 	// older than 10 minutes, already answered, or lost to a restart.
@@ -88,13 +90,16 @@ func (Pending) isAuthorizeOutcome()    {}
 //     shows PageCannotComplete.
 //  3. A redirect_uri that is missing, sent twice, over 2,048 bytes or not
 //     matching a registered URI (MatchRedirect) shows PageCannotComplete.
-//  4. From here on an error redirects to the redirect_uri sent with error,
-//     state (when sent, not empty) and iss (RFC 9207): unsupported_response_type
-//     unless response_type is exactly "code"; invalid_request unless
-//     code_challenge is 43 base64url characters and code_challenge_method
-//     is S256, or when resource is sent and is not PUBLIC_URL + "/mcp";
-//     invalid_scope for any scope but docs:read. Each of these sent twice
-//     fails its own check.
+//  4. From here on an error of a client that has completed an authorization
+//     redirects to the redirect_uri sent with error, state (when sent, not
+//     empty) and iss (RFC 9207). Any other client's error shows
+//     PageCannotComplete: anyone can register a client, and this origin must
+//     not send browsers to a stranger's site (ADR 0034 §1). The errors are
+//     unsupported_response_type unless response_type is exactly "code";
+//     invalid_request unless code_challenge is 43 base64url characters and
+//     code_challenge_method is S256, or when resource is sent and is not
+//     PUBLIC_URL + "/mcp"; invalid_scope for any scope but docs:read. Each
+//     of these sent twice fails its own check.
 //
 // An absent resource is taken as PUBLIC_URL + "/mcp", and an absent or
 // empty scope as docs:read. An empty state counts as none. A request
@@ -150,8 +155,12 @@ func (s *Service) Authorize(ctx context.Context, rawQuery string) AuthorizeOutco
 	}
 	redirect := redirects[0]
 
-	// 4. Errors the client is told about.
+	// 4. Errors the client is told about, once a person on the allowlist has
+	// connected it (ADR 0034 §1).
 	fail := func(code string) AuthorizeOutcome {
+		if client.CompletedAt == nil {
+			return cannot
+		}
 		params := url.Values{"error": {code}, "iss": {s.publicURL}}
 		if hasState {
 			params.Set("state", state)

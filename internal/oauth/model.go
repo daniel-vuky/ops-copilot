@@ -44,7 +44,10 @@ type Client struct {
 	CreatedAt    time.Time
 	// CompletedAt is set by the client's first successful code exchange
 	// (ADR 0011 §11). A client without it counts towards the cap and is
-	// deleted by cleanup after 24 hours (ADR 0011 §9 and §10).
+	// deleted by cleanup after 24 hours (ADR 0011 §9 and §10). It is never
+	// cleared, and it is what lets Authorize redirect errors to the client:
+	// it must keep meaning that a person on the allowlist connected this
+	// client (ADR 0034 §1).
 	CompletedAt *time.Time
 }
 

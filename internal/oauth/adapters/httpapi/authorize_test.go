@@ -1,6 +1,8 @@
 package httpapi_test
 
 import (
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -150,26 +152,29 @@ func TestAuthorizePages(t *testing.T) {
 	}
 }
 
-// Once the client and redirect are trusted, errors go back to the client
-// with error, state and iss (ADR 0011 §5.4).
+// badRequests are authorization requests with a registered redirect_uri
+// that fail a later check, with the error code of each (ADR 0011 §5.4).
+var badRequests = []struct {
+	name  string
+	edit  func(q url.Values)
+	error string
+}{
+	{"response_type token", func(q url.Values) { q.Set("response_type", "token") }, "unsupported_response_type"},
+	{"plain challenge", func(q url.Values) { q.Set("code_challenge_method", "plain") }, "invalid_request"},
+	{"other resource", func(q url.Values) { q.Set("resource", "https://other.example.test/mcp") }, "invalid_request"},
+	{"other scope", func(q url.Values) { q.Set("scope", "docs:write") }, "invalid_scope"},
+}
+
+// Errors go back to a client that has completed an authorization, with
+// error, state and iss (ADR 0011 §5.4, ADR 0034 §1).
 func TestAuthorizeRedirectsErrors(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name  string
-		edit  func(q url.Values)
-		error string
-	}{
-		{"response_type token", func(q url.Values) { q.Set("response_type", "token") }, "unsupported_response_type"},
-		{"plain challenge", func(q url.Values) { q.Set("code_challenge_method", "plain") }, "invalid_request"},
-		{"other resource", func(q url.Values) { q.Set("resource", "https://other.example.test/mcp") }, "invalid_request"},
-		{"other scope", func(q url.Values) { q.Set("scope", "docs:write") }, "invalid_scope"},
-	}
-	for _, tt := range tests {
+	for _, tt := range badRequests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			e := newEnv(t)
-			q := authorizeQuery(e.client(loopbackCB), loopbackCB)
+			q := authorizeQuery(e.completedClient(loopbackCB), loopbackCB)
 			tt.edit(q)
 
 			resp := e.do(get(authorizePath + "?" + q.Encode()))
@@ -189,6 +194,52 @@ func TestAuthorizeRedirectsErrors(t *testing.T) {
 				t.Errorf("redirect query = %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+// A client that has never completed an authorization gets no error
+// redirect: the browser stays on a page that tells nothing of the client,
+// whatever its redirect URI and whether or not the person is signed in
+// (ADR 0034 §1).
+func TestAuthorizeErrorsOfUnprovenClientShowPage(t *testing.T) {
+	t.Parallel()
+
+	for _, redirect := range []string{remoteCB, loopbackCB} {
+		for _, signedIn := range []bool{false, true} {
+			for _, tt := range badRequests {
+				t.Run(fmt.Sprintf("%s to %s signed in %v", tt.name, redirect, signedIn), func(t *testing.T) {
+					t.Parallel()
+					e := newEnv(t)
+					clientID := e.client(redirect)
+					q := authorizeQuery(clientID, redirect)
+					tt.edit(q)
+					req := get(authorizePath + "?" + q.Encode())
+					if signedIn {
+						req.AddCookie(sessionC(e.session(memberEmail)))
+					}
+
+					resp := e.do(req)
+					if loc := resp.Header.Values("Location"); len(loc) != 0 {
+						t.Errorf("Location = %q, want none", loc)
+					}
+					assertNoCookies(t, resp)
+					body := bodyOf(t, resp)
+					u, err := url.Parse(redirect)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, s := range []string{u.Host, clientName, testState, clientID} {
+						if strings.Contains(body, s) {
+							t.Errorf("the page holds %q", s)
+						}
+					}
+					resp.Body = io.NopCloser(strings.NewReader(body))
+					if href := assertPage(t, resp, http.StatusBadRequest, headCant); href != "/" {
+						t.Errorf("the page's button goes to %q, want /", href)
+					}
+				})
+			}
+		}
 	}
 }
 

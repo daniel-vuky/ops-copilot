@@ -44,6 +44,16 @@ func registerPublic(t *testing.T, e *env, name string, uris ...string) string {
 	return resp.ClientID
 }
 
+// completeClient marks clientID as a client that has completed an
+// authorization, as its first code exchange does (ADR 0011 §11).
+func completeClient(t *testing.T, e *env, clientID string) {
+	t.Helper()
+	row := e.client(t, clientID).RowID
+	e.write(t, func(ctx context.Context) error {
+		return e.store.MarkCompleted(ctx, row, e.clock.Now())
+	})
+}
+
 // goodQuery returns the parameters of a valid authorization request of
 // clientID.
 func goodQuery(clientID string) url.Values {
@@ -78,9 +88,15 @@ type want struct {
 	pending bool
 }
 
+// TestAuthorizeOrder checks the outcome of each request for a client that
+// has completed an authorization, whose want.err is a redirect, and for one
+// that never has, which gets the page "This request can't be completed" in
+// its place (ADR 0011 §5, ADR 0034 §1).
 func TestAuthorizeOrder(t *testing.T) {
 	e := newEnv(t)
 	id := registerPublic(t, e, "Test app", authRedirect, authLoopback)
+	completeClient(t, e, id)
+	unproven := registerPublic(t, e, "New app", authRedirect, authLoopback)
 	registerPublic(t, e, "Other app", authOtherClients)
 
 	set := func(k, v string) func(url.Values) { return func(q url.Values) { q.Set(k, v) } }
@@ -203,18 +219,31 @@ func TestAuthorizeOrder(t *testing.T) {
 		{name: "repeated scope", mods: []func(url.Values){add("scope", "docs:read")}, want: want{err: "invalid_scope"}},
 		{name: "empty scope taken as absent", mods: []func(url.Values){set("scope", "")}, want: want{pending: true}},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			q := goodQuery(id)
-			for _, m := range tt.mods {
-				m(q)
+	for _, client := range []struct {
+		name, id  string
+		completed bool
+	}{
+		{"completed client", id, true},
+		{"never completed client", unproven, false},
+	} {
+		t.Run(client.name, func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					q := goodQuery(client.id)
+					for _, m := range tt.mods {
+						m(q)
+					}
+					raw := q.Encode()
+					if tt.raw != nil {
+						raw = tt.raw(q)
+					}
+					w := tt.want
+					if w.err != "" && !client.completed {
+						w = want{page: oauth.PageCannotComplete}
+					}
+					checkOutcome(t, e.svc.Authorize(t.Context(), raw), w, q)
+				})
 			}
-			raw := q.Encode()
-			if tt.raw != nil {
-				raw = tt.raw(q)
-			}
-			got := e.svc.Authorize(t.Context(), raw)
-			checkOutcome(t, got, tt.want, q)
 		})
 	}
 }
@@ -273,6 +302,7 @@ func checkOutcome(t *testing.T, got oauth.AuthorizeOutcome, w want, q url.Values
 func TestAuthorizeErrorRedirectKeepsQueryAndState(t *testing.T) {
 	e := newEnv(t)
 	id := registerPublic(t, e, "Test app", authRedirect)
+	completeClient(t, e, id)
 	q := goodQuery(id)
 	q.Set("scope", "admin")
 	r, ok := e.svc.Authorize(t.Context(), q.Encode()).(oauth.RedirectTo)
@@ -287,6 +317,55 @@ func TestAuthorizeErrorRedirectKeepsQueryAndState(t *testing.T) {
 	if r.URL != want {
 		t.Errorf("redirect = %q, want %q", r.URL, want)
 	}
+}
+
+// A client gets error redirects only once it has completed an
+// authorization, for an https redirect URI and for a loopback one on any
+// port; another client's completion does not count (ADR 0034 §1).
+func TestAuthorizeErrorBeforeCompletion(t *testing.T) {
+	e := newEnv(t)
+	id := registerPublic(t, e, "Test app", authRedirect, authLoopback)
+	other := registerPublic(t, e, "New app", authRedirect, authLoopback)
+	badScope := func(clientID, redirect string) url.Values {
+		q := goodQuery(clientID)
+		q.Set("redirect_uri", redirect)
+		q.Set("scope", "admin")
+		return q
+	}
+	check := func(clientID string, w want) {
+		t.Helper()
+		for _, redirect := range []string{authRedirect, "http://127.0.0.1:4321/callback"} {
+			q := badScope(clientID, redirect)
+			checkOutcome(t, e.svc.Authorize(t.Context(), q.Encode()), w, q)
+		}
+	}
+	page, redirected := want{page: oauth.PageCannotComplete}, want{err: "invalid_scope"}
+
+	check(id, page)
+	check(other, page)
+	if n := oauth.PendingLen(e.svc); n != 0 {
+		t.Errorf("%d requests are pending after refused ones, want 0", n)
+	}
+	completeClient(t, e, id)
+	check(id, redirected)
+	check(other, page)
+}
+
+// Revoking a client's only connection does not take its error redirects
+// away: completed_at stays (ADR 0034 §1). The client completes through a
+// real code exchange here.
+func TestAuthorizeErrorAfterRevocation(t *testing.T) {
+	e := newEnv(t)
+	id, tokens := connect(t, e)
+	if terr := e.svc.Revoke(t.Context(), tokens.RefreshToken, public(id)); terr != nil {
+		t.Fatalf("Revoke: %+v", terr)
+	}
+	if n := e.count(t, "SELECT count(*) FROM oauth_connections WHERE revoked_at IS NULL"); n != 0 {
+		t.Fatalf("%d live connections after the revocation, want 0", n)
+	}
+	q := goodQuery(id)
+	q.Set("scope", "admin")
+	checkOutcome(t, e.svc.Authorize(t.Context(), q.Encode()), want{err: "invalid_scope"}, q)
 }
 
 func TestAuthorizePending(t *testing.T) {
