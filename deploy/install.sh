@@ -34,7 +34,7 @@ readonly -a scripts=(update.sh snapshots.sh) units=("$service" "$timer")
 # Every command the three scripts use.
 readonly -a commands=(
 	bash cat chmod chown cp curl date df dirname docker env flock head id mkdir
-	mktemp mv rm setpriv sleep stat sync systemctl tr uname
+	mktemp mv rm setpriv sleep stat sync systemctl test tr uname
 )
 
 die() {
@@ -278,6 +278,13 @@ write_files() {
 	say "$did compose.yaml and the scripts in $1, and the units in $2"
 }
 
+# check_reach <dir>: a rollback runs snapshots.sh as the container's user. When
+# this user cannot get into the directory, no database could be restored.
+check_reach() {
+	env -i PATH="$PATH" setpriv --reuid=65532 --regid=65532 --clear-groups --no-new-privs \
+		test -x "$1/snapshots.sh" >/dev/null 2>&1
+}
+
 # --- Start ------------------------------------------------------------------
 
 # read_missing <file>: sets missing to the names of the required variables
@@ -350,6 +357,10 @@ main() {
 		stopped='the files were replaced, but no update was run, and the timer stays as it was'
 	fi
 	write_files "$dir" "$unit_dir"
+	if ! check_reach "$dir"; then
+		say "$stopped. The user 65532, as whom the container runs, cannot run $dir/snapshots.sh, so a failed update could not be undone. Let all users pass every directory above it (chmod o+x), on a file system without noexec, then run: $again"
+		exit 1
+	fi
 
 	read_missing "$dir/ops-copilot.env"
 	if [[ -n $missing ]]; then

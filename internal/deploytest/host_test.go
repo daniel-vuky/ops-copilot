@@ -32,7 +32,7 @@ var installedScripts = []string{"snapshots.sh", "update.sh"}
 // for flock, on any host with bash and coreutils.
 var realTools = []string{
 	"bash", "cat", "chmod", "cp", "dirname", "env", "flock", "head", "mkdir",
-	"mktemp", "mv", "rm", "stat", "sync", "tr",
+	"mktemp", "mv", "rm", "stat", "sync", "test", "tr",
 }
 
 // host is a temporary host for the scripts of deploy/. Its directory holds

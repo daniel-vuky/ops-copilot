@@ -392,15 +392,19 @@ snapshots() {
 		"$2/snapshots.sh" "$1" "$2/data" "$started"
 }
 
-# show_log: prints the last lines the container logged.
+# show_log: prints the last lines the container logged, marked so that none
+# reads like a message of this script.
 show_log() {
+	local line
 	read_container || return 0
 	if [[ -z $container_status ]]; then
 		say 'there is no container, so there is no log'
 		return 0
 	fi
 	say "the last lines of the container's log ($container_image, $container_status):"
-	run_docker logs --tail 50 "${container_ids[0]}" >&2 || say 'cannot read the log'
+	run_docker logs --tail 50 "${container_ids[0]}" 2>&1 | while IFS= read -r line || [[ -n $line ]]; do
+		printf 'container: %s\n' "$line" >&2
+	done || say 'cannot read the log'
 }
 
 # finish_update <dir>: finishes the pending update from its phase on. Succeeds

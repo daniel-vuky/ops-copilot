@@ -70,6 +70,9 @@ type fakeState struct {
 	ComposeVersion string
 	// SecurityOptions are those docker info prints.
 	SecurityOptions []string
+	// Unreachable makes the install directory one that uid 65532 cannot get
+	// into, because of a directory above it.
+	Unreachable bool
 	// PlantAtChown maps symlinks to their targets. The chown of the directory
 	// a symlink is in makes it first, in place of what is there: whoever owns
 	// the directory uses the last moment.
@@ -371,6 +374,9 @@ func fakeSetpriv(c *fakeCall) int {
 				s.Faults = append(s.Faults, "the database is restored while a container uses it: "+c.line())
 			}
 		})
+	}
+	if c.read().Unreachable {
+		return c.fail("setpriv: failed to execute %s: Permission denied", command[0])
 	}
 	path, err := exec.LookPath(command[0])
 	if err != nil {

@@ -603,6 +603,28 @@ func TestInstallConfigRefused(t *testing.T) {
 	}
 }
 
+// TestInstallOutOfReach: a rollback runs snapshots.sh as the container's user,
+// so a directory this user cannot get into is refused at once, and not found
+// out by the first rollback, with the container stopped.
+func TestInstallOutOfReach(t *testing.T) {
+	t.Parallel()
+	for name, settings := range map[string]string{"configured": configured, "without settings": ""} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newInstallHost(t)
+			if settings != "" {
+				h = newConfiguredHost(t, settings)
+			}
+			h.setState(func(s *fakeState) { s.Unreachable = true })
+			mentions(t, h.install(1), "65532", h.dir, "install.sh --dir "+h.dir)
+			h.notStarted()
+
+			h.setState(func(s *fakeState) { s.Unreachable = false })
+			h.install(0)
+		})
+	}
+}
+
 func TestInstallChecks(t *testing.T) {
 	t.Parallel()
 	type test struct {

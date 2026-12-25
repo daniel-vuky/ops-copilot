@@ -138,7 +138,7 @@ func TestRollbackWithoutMigration(t *testing.T) {
 				t.Errorf("%d requests, want 31", len(requests))
 			}
 			for _, want := range []string{
-				"log on stdout of " + api("bad"), "log on stderr of " + api("bad"), h.dir + "/state/failed",
+				"container: log on stdout of " + api("bad"), "container: log on stderr of " + api("bad"), h.dir + "/state/failed",
 			} {
 				if !strings.Contains(got.stderr, want) {
 					t.Errorf("stderr lacks %q:\n%s", want, got.stderr)

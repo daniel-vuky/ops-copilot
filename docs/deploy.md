@@ -48,7 +48,7 @@ These hosts are **not supported**:
 - arm64 and every other architecture: there are no images for them;
 - hosts without systemd: nothing would start the updater.
 
-`install.sh` checks for these before it writes anything.
+`install.sh` checks for these before it writes anything. Hosts that enforce SELinux are not supported either, and it does not check for that: the unit and the container may be denied access to the install directory.
 
 ## Install
 
@@ -66,7 +66,7 @@ These hosts are **not supported**:
    /root/ops-copilot/deploy/install.sh
    ```
 
-   To install somewhere else, add `--dir /srv/ops-copilot`, and give the same `--dir` on every later run.
+   To install somewhere else, add `--dir /srv/ops-copilot`, and give the same `--dir` on every later run. Every directory above it must let all users pass (`chmod o+x`), so a home directory does not do.
 
 3. **Fill in `/opt/ops-copilot/ops-copilot.env`.** The file explains each variable. These are required:
 
@@ -342,7 +342,7 @@ If you had put an older database in `data/`, those copies may be the only good o
 
 ### A new image failed
 
-The updater went back by itself. The journal shows the last lines of the failed container's log and then `back on` the previous image. More users of the host may read the journal than Docker's logs. It has:
+The updater went back by itself. The journal shows the last lines of the failed container's log and then `back on` the previous image. The lines of the container start with `container:`. More users of the host may read the journal than Docker's logs. It has:
 
 - stopped the new image;
 - if that image had begun to change the database, put back the copy made just before. **Everything written since that copy is lost**: alerts, investigations, settings. The journal then says `restored`, and `what was written since then is gone`;
