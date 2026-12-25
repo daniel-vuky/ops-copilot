@@ -132,13 +132,13 @@ func runsEnv(dir string) map[string]string {
 
 // runsE2E is the whole server as run wires it, with the fake Google
 // provider in place of Google: the configuration read by config.Load, the
-// store, the scheduler with every kind run registers but the CVE scan, the
-// notifications, the projects, the document library, the investigator's
-// endpoint, the run service with its kind, the start-up reset, the
-// scheduler's Recover, the library's start, the webhook tokens and the
-// public port with the run and screen routes, served beside the endpoint,
-// the scheduler and the investigator's start-up check (runTogether), in run's
-// order.
+// store, the scheduler with every kind run registers but cve.scan,
+// platform.backup and platform.retention, the notifications, the projects,
+// the document library, the investigator's endpoint, the run service with
+// its kind, the start-up reset, the scheduler's Recover, the library's
+// start, the webhook tokens and the public port with the run and screen
+// routes, served beside the endpoint, the scheduler and the investigator's
+// start-up check (runTogether), in run's order.
 type runsE2E struct {
 	*stackE2E
 	cfg      config.Config

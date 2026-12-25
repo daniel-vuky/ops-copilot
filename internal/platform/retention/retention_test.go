@@ -157,6 +157,11 @@ func TestNewRefuses(t *testing.T) {
 		"zero batch":     func(d *Deps) { d.Rules[1].Batch = 0 },
 		"negative batch": func(d *Deps) { d.Rules[1].Batch = -1 },
 		"nil delete":     func(d *Deps) { d.Rules[1].Delete = nil },
+		// The keys the log line has beside the rules' names.
+		"name duration_ms": func(d *Deps) { d.Rules[1].Name = "duration_ms" },
+		"name time":        func(d *Deps) { d.Rules[1].Name = "time" },
+		"name level":       func(d *Deps) { d.Rules[1].Name = "level" },
+		"name msg":         func(d *Deps) { d.Rules[1].Name = "msg" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -329,19 +334,55 @@ func TestStopsWhenTheContextEnds(t *testing.T) {
 	}
 }
 
-// TestContextEndsAfterTheLastBatch: an attempt that left nothing to do
-// succeeds, although its context ended meanwhile.
+// TestContextEndsAfterTheLastBatch: an attempt that cut nothing off does not
+// report the end of its context: it succeeds, or returns the error of the
+// rule that failed before.
 func TestContextEndsAfterTheLastBatch(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	only := &fakeRule{counts: []int{3}, then: func() error { cancel(); return nil }}
-	e := newEnv(t, &fakeTx{}, only.rule("only"))
-	if err := e.run(ctx); err != nil {
-		t.Errorf("run = %v, want nil", err)
+	for _, tt := range []struct {
+		name  string
+		cause error // of the first rule
+		want  string
+	}{
+		{"every rule succeeded", nil, ""},
+		{"an earlier rule failed", errors.New("synthetic delete failure"), "retention: first: synthetic delete failure"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			first := &fakeRule{then: func() error { return tt.cause }}
+			last := &fakeRule{counts: []int{3}, then: func() error { cancel(); return nil }}
+			e := newEnv(t, &fakeTx{}, first.rule("first"), last.rule("last"))
+
+			got := ""
+			if err := e.run(ctx); err != nil {
+				got = err.Error()
+			}
+			if got != tt.want {
+				t.Errorf("run = %q, want %q", got, tt.want)
+			}
+			e.wantLine(t, `"last":3`)
+		})
 	}
-	e.wantLine(t, `"only":3`)
+}
+
+// TestNewCopiesTheRules: a change of the caller's list after New does not
+// reach the job.
+func TestNewCopiesTheRules(t *testing.T) {
+	t.Parallel()
+
+	given, other := &fakeRule{}, &fakeRule{}
+	rules := []Rule{given.rule("first")}
+	e := newEnv(t, &fakeTx{}, rules...)
+	rules[0] = other.rule("other")
+	if err := e.run(t.Context()); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(given.calls) != 1 || len(other.calls) != 0 {
+		t.Errorf("calls = %d of the given rule, %d of the other; want 1 and 0", len(given.calls), len(other.calls))
+	}
 }
 
 // TestDeleteErrorLeavesTheWrite: the function given to Tx.Write returns the

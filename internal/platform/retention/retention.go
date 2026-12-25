@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/daniel-vuky/ops-copilot/internal/platform/clock"
@@ -22,9 +23,16 @@ const (
 	startHour = 2 * time.Hour
 )
 
+// durationKey is the log line's attribute beside the counts (ADR 0032 §9).
+const durationKey = "duration_ms"
+
+// reservedNames are the keys the log line has beside the rules' names.
+var reservedNames = []string{durationKey, slog.TimeKey, slog.LevelKey, slog.MessageKey}
+
 // Rule says which rows go, when, and how many at a time (ADR 0032 §1).
 type Rule struct {
-	// Name names the rule in the log line and in errors; unique in a list.
+	// Name names the rule in errors and is the key of its count in the log
+	// line: unique in a list, and none of duration_ms, time, level and msg.
 	Name string
 	// Keep is how long a row is kept; positive.
 	Keep time.Duration
@@ -61,9 +69,9 @@ type Service struct {
 }
 
 // New returns a Service on d. It refuses a missing Tx or Location, an empty
-// list of rules and a rule that is not complete or whose name is taken. The
-// daily start's offset is fixed from Location's UTC offset at d.Clock.Now()
-// (ADR 0032 §2, ADR 0006 §5).
+// list of rules and a rule that is not complete or whose name is taken or
+// reserved. The daily start's offset is fixed from Location's UTC offset at
+// d.Clock.Now() (ADR 0032 §2, ADR 0006 §5).
 func New(d Deps) (*Service, error) {
 	switch {
 	case len(d.Rules) == 0:
@@ -78,6 +86,8 @@ func New(d Deps) (*Service, error) {
 		switch {
 		case r.Name == "":
 			return nil, fmt.Errorf("retention: rule %d has no name", i)
+		case slices.Contains(reservedNames, r.Name):
+			return nil, fmt.Errorf("retention: %s is not a name for a rule: the log line uses it", r.Name)
 		case names[r.Name]:
 			return nil, fmt.Errorf("retention: two rules named %s", r.Name)
 		case r.Keep <= 0:
@@ -96,7 +106,7 @@ func New(d Deps) (*Service, error) {
 		d.Logger = slog.Default()
 	}
 	return &Service{
-		rules:  d.Rules,
+		rules:  slices.Clone(d.Rules),
 		tx:     d.Tx,
 		clock:  d.Clock,
 		offset: jobs.DailyOffset(d.Clock.Now(), d.Location, startHour),
@@ -121,16 +131,16 @@ func (s *Service) Kind() jobs.Kind {
 // run is the platform.retention handler. It applies the rules in order,
 // with one "now" for all of them. A rule that fails does not stop the later
 // ones; the end of ctx does, and is then an error of the attempt, unless
-// nothing was left to do (ADR 0032 §4 and §8). What was deleted is logged
-// before the errors are returned (§9). A repeated attempt finds only what is
-// left (ADR 0006 §1).
+// every rule had run to its end (ADR 0032 §4 and §8). What was deleted is
+// logged before the errors are returned (§9). A repeated attempt finds only
+// what is left (ADR 0006 §1).
 func (s *Service) run(ctx context.Context, _ jobs.Job) error {
 	now := s.clock.Now()
 	start := time.Now()
 
 	var counts []slog.Attr
 	var errs []error
-	finished := 0
+	ended := 0 // rules the end of ctx did not cut off, failed ones included
 	for _, r := range s.rules {
 		if ctx.Err() != nil {
 			break
@@ -141,17 +151,18 @@ func (s *Service) run(ctx context.Context, _ jobs.Job) error {
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("retention: %s: %w", r.Name, err))
-			continue
 		}
-		finished++
+		if err == nil || ctx.Err() == nil {
+			ended++
+		}
 	}
 
 	if len(counts) > 0 {
 		s.log.LogAttrs(ctx, slog.LevelInfo, "retention: deleted",
-			append(counts, slog.Int64("duration_ms", time.Since(start).Milliseconds()))...)
+			append(counts, slog.Int64(durationKey, time.Since(start).Milliseconds()))...)
 	}
 	err := errors.Join(errs...)
-	if ctxErr := ctx.Err(); ctxErr != nil && finished < len(s.rules) && !errors.Is(err, ctxErr) {
+	if ctxErr := ctx.Err(); ctxErr != nil && ended < len(s.rules) && !errors.Is(err, ctxErr) {
 		err = errors.Join(err, fmt.Errorf("retention: stopped: %w", ctxErr))
 	}
 	return err
