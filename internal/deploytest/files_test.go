@@ -238,6 +238,11 @@ func TestEnvTemplateHoldsNoValueToFill(t *testing.T) {
 		t.Error("the template must say that MCPGODEBUG stays unset")
 	}
 
+	_, proxy, _ := strings.Cut(readDeployFile(t, ".env.example"), "# --- Outbound proxy")
+	if !strings.Contains(proxy, "Claude CLI") || !strings.Contains(proxy, "INVESTIGATOR=cli") {
+		t.Error("the proxy section must say that the Claude CLI does not use the proxy, so INVESTIGATOR=cli needs a direct route")
+	}
+
 	for _, name := range append([]string{"COMPANY_MCP_URL", "NEW_RELIC_ACCOUNT_ID"}, secretVars...) {
 		if e, ok := entries[name]; !ok || e.value != "" {
 			t.Errorf("%s must be listed with no value", name)
@@ -303,9 +308,12 @@ func TestComposeFile(t *testing.T) {
 		"DATA_DIR: /data",
 		`LISTEN_ADDR: ":8080"`,
 		"ports:\n- \"${OPS_COPILOT_BIND:-127.0.0.1:8080}:8080\"",
-		// ./data:/data in the long form, the only one that can stop Docker
-		// from making a data/ owned by root.
-		"volumes:\n- type: bind\nsource: ./data\ntarget: /data\nbind:\ncreate_host_path: false",
+		"read_only: true",
+		// ./data:/data and ./claude:/home/ops-copilot/.claude in the long
+		// form, the only one that can stop Docker from making a directory
+		// owned by root. Nothing follows them, so there is no third mount.
+		"volumes:\n- type: bind\nsource: ./data\ntarget: /data\nbind:\ncreate_host_path: false\n" +
+			"- type: bind\nsource: ./claude\ntarget: /home/ops-copilot/.claude\nbind:\ncreate_host_path: false\ncap_drop:",
 		"cap_drop:\n- ALL",
 		"security_opt:\n- no-new-privileges:true",
 		"driver: json-file\noptions:\nmax-size: 10m\nmax-file: \"5\"",
@@ -314,7 +322,7 @@ func TestComposeFile(t *testing.T) {
 			t.Errorf("compose.yaml lacks:\n%s", want)
 		}
 	}
-	for _, bad := range []string{"stop_grace_period", "cap_add", "privileged:"} {
+	for _, bad := range []string{"stop_grace_period", "cap_add", "privileged:", "tmpfs", "init:"} {
 		if strings.Contains(settings, bad) {
 			t.Errorf("compose.yaml must not set %s", bad)
 		}

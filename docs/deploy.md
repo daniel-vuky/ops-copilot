@@ -1,6 +1,6 @@
 # Install and run Ops Copilot on a host
 
-These notes take you from an empty Linux host to a running Ops Copilot, and out of each state the updater can stop in. The reasons behind the design are in [ADR 0028](decisions/0028-set-conventions-for-the-host-install-and-the-updater.md).
+These notes take you from an empty Linux host to a running Ops Copilot, and out of each state the updater can stop in. The reasons behind the design are in [ADR 0028](decisions/0028-set-conventions-for-the-host-install-and-the-updater.md) and, for the Claude CLI, in [ADR 0029](decisions/0029-set-conventions-for-the-cli-investigator-and-the-read-only-root.md).
 
 - [What you get](#what-you-get)
 - [What the host needs](#what-the-host-needs)
@@ -30,6 +30,7 @@ Everything is in `/opt/ops-copilot`:
 | `compose.override.yaml` | Your own changes to the container, if you need any. You make this file |
 | `compose.yaml`, `update.sh`, `snapshots.sh` | Replaced by every run of `install.sh`. Do not edit them |
 | `data/` | The database, the uploads, the daily backups and the snapshots |
+| `claude/` | The credential of the Claude CLI, **a secret**, see [below](#sign-the-claude-cli-in). Empty unless you use `cli` mode. Never delete the directory itself, see [below](#run-installsh-again) |
 | `state/` | The notes the updater keeps for itself, see [below](#the-files-in-state) |
 
 The units `ops-copilot-update.timer` and `ops-copilot-update.service` are in `/etc/systemd/system`. `install.sh` replaces them too.
@@ -44,7 +45,7 @@ The units `ops-copilot-update.timer` and `ops-copilot-update.service` are in `/e
 
 These hosts are **not supported**:
 
-- rootless Docker, or Docker with `userns-remap`: the files in `data/` would belong to the wrong user;
+- rootless Docker, or Docker with `userns-remap`: the files in `data/` and `claude/` would belong to the wrong user;
 - arm64 and every other architecture: there are no images for them;
 - hosts without systemd: nothing would start the updater.
 
@@ -96,7 +97,9 @@ If step 4 fails, see [The first install failed](#the-first-install-failed).
 
 ### Run install.sh again
 
-You can run it at any time. It never changes `ops-copilot.env`, `.env`, `compose.override.yaml` or what is in `data/`.
+You can run it at any time. It never changes `ops-copilot.env`, `.env`, `compose.override.yaml` or what is in `data/` and `claude/`. When one of these two directories is missing, it makes it.
+
+Never delete `claude/` itself, also not in `api` mode: the container does not start without it, neither at a restart nor at an update. If it is gone, run `install.sh` again. To remove only the credential, see [Sign the Claude CLI in](#sign-the-claude-cli-in).
 
 Changes to `compose.yaml`, the scripts or the units reach the host only this way, because the updater replaces the image and nothing else. When a release says so:
 
@@ -236,9 +239,63 @@ systemctl start ops-copilot-update.service
 
 Between `api` and empty the image stays the same, so there `docker compose up -d` is the right command.
 
+In `cli` mode the Claude CLI investigates the alerts. It needs three things: a container made from the current `compose.yaml`, a sign-in, and a direct route to the internet (see [the next section](#a-proxy-for-outgoing-traffic)).
+
+**On a host installed before `claude/` existed**, [run `install.sh` again](#run-installsh-again), and when it ended with `done`, run `cd /opt/ops-copilot && docker compose up -d`. Do this before you sign in, and only once the image of the release that brings `claude/` is published. An older image would otherwise stay on a read-only root, where deleting or indexing a larger document fails.
+
+The updater replaces only the image, so without `install.sh` the new image runs with the old `compose.yaml`: in `cli` mode the check below then fails with the reason `root_writable`, and no alert is investigated. Everything else works.
+
+#### Sign the Claude CLI in
+
+Do this once, when the container runs in `cli` mode. The command prints a link and then asks for a code. Open the link in a browser on your own machine, sign in, and paste the code it shows:
+
+```sh
+docker exec -it ops-copilot env -i HOME=/home/ops-copilot PATH=/usr/local/bin:/usr/bin:/bin CLAUDE_CONFIG_DIR=/home/ops-copilot/.claude TMPDIR=/home/ops-copilot/.claude claude auth login
+```
+
+Copy the whole line. `env -i` keeps the secrets of `ops-copilot.env` from the CLI.
+
+No restart is needed: the next investigation uses the new credential. If an investigation ends while you sign in, the sign-in can fail; then run the command again. Run it again also when the admins get the message `The Claude CLI must sign in again`.
+
+The credential lies **unencrypted** in `/opt/ops-copilot/claude/`. Root and the container's user, uid 65532, can read it. It is not in the backups.
+
+To remove it, empty the directory and keep the directory itself. Investigations then fail until you sign in again:
+
+```sh
+find /opt/ops-copilot/claude -mindepth 1 -delete
+```
+
+#### Check the investigator
+
+At every start in `cli` mode the program checks the Claude CLI. This can take a little more than a minute, and only investigations wait for it. This shows how it ended:
+
+```sh
+docker logs ops-copilot 2>&1 | grep -E 'investigator (ready|disabled)' | tail -n 1
+```
+
+The log also holds the lines of earlier starts of the same container, so the last line counts. Until the check has ended, that is still the line of the start before.
+
+- `investigator ready`: the check passed. It does not say that the CLI is signed in: only the first investigation shows that. With `LOG_LEVEL` at `warn` or `error` this line is not logged.
+- `investigator disabled`: the check failed, or an investigation found a fault later. The line holds the `reason`. When email or Google Chat is set up, the admins also get the message `Investigations are disabled`. Until the next start whose check passes, alerts still arrive, but each investigation fails with `the investigator is off or disabled on this server`.
+
+To see every start whose check passed, but not whether the investigator was disabled since:
+
+```sh
+docker logs ops-copilot 2>&1 | grep 'investigator ready'
+```
+
+| `reason` | Meaning | What to do |
+|---|---|---|
+| `lock_broken` | The CLI did not keep to the read-only tools, or is not the pinned version. An investigation can find this too, long after the start | Do not work around it. The line `the lock of the Claude CLI is broken` in the log says of what `kind` it is: `tool`, `server`, `version` or `order`. It needs a corrected image, which the updater installs by itself when there is one |
+| `runs_as_root` | The program runs as root | Remove the `user` setting from `compose.override.yaml`, then run `docker compose up -d` |
+| `root_writable` | The root file system of the container is writable: the container was made from an old `compose.yaml`, or `compose.override.yaml` changes `read_only` | Run `install.sh` again, then `docker compose up -d`, as described above |
+| `cli_not_started` | The CLI did not start, or did not reach the internal tools of Ops Copilot | Run `install.sh` again, which also corrects the owner of `claude/`. Then run `docker restart ops-copilot`, which checks again |
+
 ### A proxy for outgoing traffic
 
 `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` in `ops-copilot.env` are for the container only. Images are pulled by Docker itself, which has its own proxy settings.
+
+The Claude CLI does not get these variables, because they can hold a password. So `cli` mode needs a direct route to the internet: on a host that has only a proxy, it does not work.
 
 ## What the updater does
 
@@ -452,13 +509,13 @@ Every day the program writes a backup to `/opt/ops-copilot/data/backups/` and ke
 rsync -aH --exclude='*.tmp' /opt/ops-copilot/data/backups/ backup.example.org:/srv/ops-copilot-backups/
 ```
 
-The copies hold your documents and alerts, so protect them as you protect the host. Nothing deletes old copies there. `ops-copilot.env` is not in a backup: keep a copy of it where you keep other secrets.
+The copies hold your documents and alerts, so protect them as you protect the host. Nothing deletes old copies there. `ops-copilot.env` is not in a backup: keep a copy of it where you keep other secrets. `claude/` is not in a backup either, and needs no copy: on a new host, [sign the Claude CLI in](#sign-the-claude-cli-in) again.
 
 To restore one, follow [Restore a backup](restore-a-backup.md).
 
 ## Remove the install
 
-The last command deletes the database, the uploads **and the backups**. It cannot be undone, so copy what you want to keep first. Run the lines one by one. Before the last one, `docker ps --all --filter name=ops-copilot` must list nothing: if `docker compose down` failed, remove what it lists with `docker rm -f`.
+The last command deletes the database, the uploads, the credential in `claude/` **and the backups**. It cannot be undone, so copy what you want to keep first. Run the lines one by one. Before the last one, `docker ps --all --filter name=ops-copilot` must list nothing: if `docker compose down` failed, remove what it lists with `docker rm -f`.
 
 ```sh
 systemctl disable --now ops-copilot-update.timer

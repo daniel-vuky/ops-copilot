@@ -140,6 +140,7 @@ func TestInstallWritesTheFiles(t *testing.T) {
 		"state/lock":      {0o600, ""},
 		"":                {0o755 | os.ModeDir, ""},
 		"data":            {0o700 | os.ModeDir, ""},
+		"claude":          {0o700 | os.ModeDir, ""},
 		"state":           {0o700 | os.ModeDir, ""},
 		"../units/ops-copilot-update.timer": {
 			0o644, readDeployFile(t, "systemd/ops-copilot-update.timer"),
@@ -160,7 +161,7 @@ func TestInstallWritesTheFiles(t *testing.T) {
 			t.Errorf("%s =\n%s\nwant\n%s", path, h.content(path), want.content)
 		}
 	}
-	for dir, want := range map[string]int{h.dir: 7, h.units(): 2, h.data(): 0} {
+	for dir, want := range map[string]int{h.dir: 8, h.units(): 2, h.data(): 0, h.claude(): 0} {
 		if entries, err := os.ReadDir(dir); err != nil || len(entries) != want {
 			t.Errorf("%s holds %v, %v; want %d entries", dir, entries, err, want)
 		}
@@ -169,7 +170,7 @@ func TestInstallWritesTheFiles(t *testing.T) {
 		t.Errorf("the settings of .env are %q", got)
 	}
 
-	want := append(h.takeover(), "chown 65532:65532 -- "+h.data())
+	want := append(h.takeover(), "chown 65532:65532 -- "+h.data(), "chown 65532:65532 -- "+h.claude())
 	if calls := h.calls("chown "); !slices.Equal(calls, want) {
 		t.Errorf("called %q, want %q", calls, want)
 	}
@@ -223,13 +224,16 @@ func TestInstallAgainKeepsAdminFiles(t *testing.T) {
 	writeFile(t, dbPath(h), "database")
 	mkdir(t, snapshotDir(h), 0o755)
 	writeFile(t, inSnapshots(h, "x"), "snapshot")
+	writeFile(t, filepath.Join(h.claude(), ".credentials.json"), "made-up")
+	mkdir(t, filepath.Join(h.claude(), "run-0123456789abcdef"), 0o755)
+	symlink(t, "/etc/passwd", filepath.Join(h.claude(), "link"))
 	h.stateFile("failed", "image="+api("bad")+"\nat=20261128T110000Z\n")
 	if err := os.Chmod(filepath.Join(h.dir, ".env"), 0o640); err != nil { //nolint:gosec // G302: a mode install.sh must keep
 		t.Fatal(err)
 	}
 	kept := func() string {
 		var b strings.Builder
-		for _, name := range []string{"ops-copilot.env", ".env", "compose.override.yaml", "data", "state"} {
+		for _, name := range []string{"ops-copilot.env", ".env", "compose.override.yaml", "data", "claude", "state"} {
 			b.WriteString(tree(t, filepath.Join(h.dir, name)))
 		}
 		return b.String()
@@ -291,6 +295,52 @@ func TestInstallAgainKeepsAdminFiles(t *testing.T) {
 	mentions(t, h.install(0), foreign)
 }
 
+// TestInstallUpgradesOlderInstall: a host installed before claude/ existed
+// has none, and the new compose.yaml does not start without it. So a rerun
+// makes it before it replaces that file.
+func TestInstallUpgradesOlderInstall(t *testing.T) {
+	t.Parallel()
+	const up = "docker compose up -d"
+	// upgrade runs install.sh on an older install, and arrange before it.
+	upgrade := func(t *testing.T, arrange func(h *host)) *host {
+		t.Helper()
+		h := newConfiguredHost(t, configured)
+		h.install(0)
+		if err := os.Remove(h.claude()); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(h.dir, "compose.yaml"), "older\n")
+		arrange(h)
+		h.record("mkdir", "mv")
+		h.setState(func(s *fakeState) { s.Calls = nil })
+		mentions(t, h.install(0), up)
+
+		if fi, err := os.Lstat(h.claude()); err != nil || fi.Mode() != 0o700|os.ModeDir {
+			t.Errorf("claude/: %v, %v; want a directory with mode 0700", fi, err)
+		}
+		if h.content("compose.yaml") != readDeployFile(t, "compose.yaml") {
+			t.Error("compose.yaml was not replaced")
+		}
+		checkOrder(t, h.state().Calls, "mkdir -m 0700 -- "+h.claude(), "chown 65532:65532 -- "+h.claude(), " "+filepath.Join(h.dir, "compose.yaml"))
+		return h
+	}
+
+	t.Run("with a new image", func(t *testing.T) {
+		t.Parallel()
+		h := upgrade(t, func(h *host) { h.publish(apiTag, "two", good) })
+		checkOrder(t, h.state().Calls, "chown 65532:65532 -- "+h.claude(), up)
+	})
+	// Then the container still has the old file, and the message above says
+	// how to apply the new one.
+	t.Run("with the same image", func(t *testing.T) {
+		t.Parallel()
+		h := upgrade(t, func(*host) {})
+		if calls := h.calls(up); len(calls) != 0 {
+			t.Errorf("called %q", calls)
+		}
+	})
+}
+
 // TestInstallTakesOver: the directory belonged to someone else, who may use
 // the last moment before it is root's.
 func TestInstallTakesOver(t *testing.T) {
@@ -302,6 +352,7 @@ func TestInstallTakesOver(t *testing.T) {
 		h = newInstallHost(t)
 		mkdir(t, h.dir, 0o777)
 		mkdir(t, h.data(), 0o755)
+		mkdir(t, h.claude(), 0o755)
 		mkdir(t, filepath.Join(h.dir, "state"), 0o755)
 		outside = filepath.Join(filepath.Dir(h.dir), "outside")
 		mkdir(t, outside, 0o755)
@@ -314,7 +365,7 @@ func TestInstallTakesOver(t *testing.T) {
 		h, _ := newForeignHost(t)
 		h.record("flock")
 		h.install(0)
-		for path, want := range map[string]os.FileMode{h.dir: 0o755, filepath.Join(h.dir, "state"): 0o700, h.data(): 0o700} {
+		for path, want := range map[string]os.FileMode{h.dir: 0o755, filepath.Join(h.dir, "state"): 0o700, h.data(): 0o700, h.claude(): 0o700} {
 			if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != want {
 				t.Errorf("%s: %v, %v; want the mode %v", path, fi.Mode(), err, want)
 			}
@@ -322,7 +373,7 @@ func TestInstallTakesOver(t *testing.T) {
 		calls := slices.DeleteFunc(h.state().Calls, func(c string) bool {
 			return !strings.HasPrefix(c, "chown ") && !strings.HasPrefix(c, "flock ")
 		})
-		if want := append(h.takeover(), "flock -n 9", "chown 65532:65532 -- "+h.data()); !slices.Equal(calls, want) {
+		if want := append(h.takeover(), "flock -n 9", "chown 65532:65532 -- "+h.data(), "chown 65532:65532 -- "+h.claude()); !slices.Equal(calls, want) {
 			t.Errorf("called %q, want %q", calls, want)
 		}
 	})
@@ -366,7 +417,7 @@ func TestInstallTakesOver(t *testing.T) {
 	}
 
 	for name, target := range map[string]string{
-		"data": "", "state": "", "state/lock": "lock", "state/update": "lock", "state/failed": "lock", "state/previous": "lock",
+		"data": "", "claude": "", "state": "", "state/lock": "lock", "state/update": "lock", "state/failed": "lock", "state/previous": "lock",
 	} {
 		t.Run(name+" becomes a symlink", func(t *testing.T) {
 			t.Parallel()
@@ -380,7 +431,7 @@ func TestInstallTakesOver(t *testing.T) {
 				t.Errorf("outside changed from\n%s\nto\n%s", before, after)
 			}
 			want := h.takeover()
-			if name == "data" || name == "state" {
+			if !strings.Contains(name, "/") {
 				want = want[:1]
 			}
 			if calls := h.calls("chown "); !slices.Equal(calls, want) {
@@ -427,9 +478,10 @@ func TestInstallKilled(t *testing.T) {
 			writeFile(t, filepath.Join(h.dir, "compose.yaml"), "older\n")
 			writeFile(t, filepath.Join(h.dir, "compose.override.yaml"), "services: {}\n")
 			writeFile(t, dbPath(h), "database")
+			writeFile(t, filepath.Join(h.claude(), ".credentials.json"), "made-up")
 			h.setState(func(s *fakeState) { s.Calls, s.TimerEnabled = nil, false })
 			return h
-		}, []string{"ops-copilot.env", ".env", "compose.override.yaml", "data"}},
+		}, []string{"ops-copilot.env", ".env", "compose.override.yaml", "data", "claude"}},
 	} {
 		// admins returns what no run may change: all but the line of the image.
 		admins := func(h *host) string {
@@ -512,7 +564,7 @@ func TestInstallConfigured(t *testing.T) {
 		// An admin's shell must not change what is checked.
 		h.env = []string{"CDPATH=/tmp", "COMPOSE_IMAGE=x", "DOCKER_HOST=tcp://192.0.2.1:2375", "HOME=/home/ana", "OPS_COPILOT_IMAGE=x"}
 		got := h.install(0)
-		mentions(t, got, "running the first update now")
+		mentions(t, got, "running the first update now", "next: let the proxy in front connect to 127.0.0.1:8080")
 		// The service ran update.sh for real, so the lock was free.
 		want := running(cli("two"), "")
 		if o := h.after(got); o != want {
@@ -669,6 +721,14 @@ func TestInstallChecks(t *testing.T) {
 			mkdir(h.t, h.dir, 0o755)
 			symlink(h.t, h.units(), h.data())
 		}, "data"},
+		{"claude is a symlink", func(h *host) {
+			mkdir(h.t, h.dir, 0o755)
+			symlink(h.t, h.units(), h.claude())
+		}, "claude"},
+		{"claude is a file", func(h *host) {
+			mkdir(h.t, h.dir, 0o755)
+			writeFile(h.t, h.claude(), "")
+		}, "claude"},
 		{"state is a symlink", func(h *host) {
 			mkdir(h.t, h.dir, 0o755)
 			symlink(h.t, h.units(), filepath.Join(h.dir, "state"))
@@ -699,6 +759,10 @@ func TestInstallChecks(t *testing.T) {
 		{"a restored data directory", func(h *host) {
 			mkdir(h.t, h.dir, 0o700)
 			mkdir(h.t, h.data(), 0o755)
+		}, ""},
+		{"a claude directory made beforehand", func(h *host) {
+			mkdir(h.t, h.dir, 0o700)
+			mkdir(h.t, h.claude(), 0o755)
 		}, ""},
 	}
 	// Every command the three scripts use. Without bash or env no script

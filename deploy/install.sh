@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Prepares a host for Ops Copilot, or brings the files of an installed host up
-# to date (ADR 0028 decisions 1, 2, 5 and 10). Run it as root from a checkout
-# of the repository. It can be run again at any time.
+# to date (ADR 0028 decisions 1, 2, 5 and 10, ADR 0029 decision 9). Run it as
+# root from a checkout of the repository. It can be run again at any time.
 #
 # It checks the host before it writes anything. Then it replaces compose.yaml,
 # update.sh, snapshots.sh and the systemd units, and makes ops-copilot.env,
-# .env and data/ when they are missing. It never changes the two files or what
-# is in data/ after that. Once ops-copilot.env is filled in, it enables the
-# timer and runs the first update.
+# .env, data/ and claude/ when they are missing. It never changes the two files
+# or what is in the two directories after that. Once ops-copilot.env is filled
+# in, it enables the timer and runs the first update.
 #
 # Exit status: 0 done, also when ops-copilot.env is still to be filled in;
 # 1 refused or failed (the reason is on stderr); 2 wrong usage.
@@ -83,7 +83,7 @@ check_docker() {
 		die "Docker does not answer; see 'systemctl status docker'"
 	fi
 	if [[ $info =~ name=(rootless|userns)([],\ ]|$) ]]; then
-		die 'Docker runs rootless or with userns-remap, which is not supported: the files in data/ would belong to another user'
+		die 'Docker runs rootless or with userns-remap, which is not supported: the files in data/ and claude/ would belong to another user'
 	fi
 
 	version=$(COMPOSE_IMAGE='' compose / version --short 2>/dev/null) || version=''
@@ -99,22 +99,22 @@ check_docker() {
 
 # holds_only_ours <dir>: true when an install can start in the directory: it
 # is empty but for state/ and what an admin may put there first: data/, from
-# a backup, and compose.override.yaml.
+# a backup, claude/ and compose.override.yaml.
 holds_only_ours() (
 	shopt -s nullglob dotglob
 	for path in "$1"/*; do
 		case ${path##*/} in
-		data | state | compose.override.yaml) ;;
+		data | claude | state | compose.override.yaml) ;;
 		*) exit 1 ;;
 		esac
 	done
 )
 
-# check_inside <dir>: fails when data/, state/ or a file of state/ is a
-# symlink or of another type, because root is about to change or write them.
+# check_inside <dir>: fails when data/, claude/, state/ or a file of state/ is
+# a symlink or of another type, because root is about to change or write them.
 check_inside() {
 	local name
-	for name in data state; do
+	for name in data claude state; do
 		if exists "$1/$name" && [[ -L $1/$name || ! -d $1/$name ]]; then
 			die "$1/$name must be a directory, and not a symlink"
 		fi
@@ -251,9 +251,12 @@ write_files() {
 	rm -f -- "$1"/{ops-copilot.env,.env,compose.yaml,update.sh,snapshots.sh}.tmp.?????? "$2/$service".tmp.?????? "$2/$timer".tmp.?????? ||
 		die 'cannot remove an old temporary file'
 
-	# Only the directory itself: the container can plant a symlink in it.
-	[[ -d $1/data ]] || mkdir -m 0700 -- "$1/data" || die "cannot make $1/data"
-	set_owner "$1/data" 65532:65532 0700
+	# Only the directories themselves: the container can plant a symlink in
+	# them. They come before compose.yaml, which does not start without them.
+	for name in data claude; do
+		[[ -d $1/$name ]] || mkdir -m 0700 -- "$1/$name" || die "cannot make $1/$name"
+		set_owner "$1/$name" 65532:65532 0700
+	done
 
 	if exists "$1/ops-copilot.env"; then
 		warn_exposed "$1/ops-copilot.env"

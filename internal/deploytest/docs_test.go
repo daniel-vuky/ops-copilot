@@ -1,10 +1,13 @@
 package deploytest
 
 import (
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/daniel-vuky/ops-copilot/internal/investigations"
 )
 
 // deployNotes and restoreNotes are read by an admin during an incident. Their
@@ -65,6 +68,64 @@ func TestDeployNotes(t *testing.T) {
 		}
 		if !strings.Contains(scripts, message) {
 			t.Errorf("no script says %q, which docs/deploy.md explains", message)
+		}
+	}
+}
+
+// notesSection returns the text below a heading of the notes, up to the next
+// heading of its level or a higher one.
+func notesSection(t *testing.T, notes, heading string) string {
+	t.Helper()
+	_, text, found := strings.Cut(notes, "\n"+heading+"\n")
+	if !found {
+		t.Fatalf("docs/deploy.md has no heading %q", heading)
+	}
+	level := strings.Count(strings.SplitN(heading, " ", 2)[0], "#")
+	next := regexp.MustCompile(fmt.Sprintf(`(?m)^#{1,%d} `, level)).FindStringIndex(text)
+	if next != nil {
+		text = text[:next[0]]
+	}
+	return text
+}
+
+// TestDeployNotesOnTheClaudeCLI checks what the notes say about cli mode and
+// claude/ (ADR 0029 decisions 3, 6, 9 and 10), each in the section where the
+// admin looks for it.
+func TestDeployNotesOnTheClaudeCLI(t *testing.T) {
+	notes := readNotes(t, deployNotes)
+	for _, tt := range []struct {
+		heading string
+		want    []string
+	}{
+		{"## What you get", []string{"`claude/`", "Never delete the directory"}},
+		{"### Run install.sh again", []string{"`claude/`", "Never delete `claude/` itself", "`api` mode", "docker compose up -d"}},
+		{"### Switch the investigator mode", []string{
+			// Without env -i the CLI would get every secret of the server.
+			"\ndocker exec -it ops-copilot env -i HOME=/home/ops-copilot PATH=/usr/local/bin:/usr/bin:/bin CLAUDE_CONFIG_DIR=/home/ops-copilot/.claude TMPDIR=/home/ops-copilot/.claude claude auth login\n",
+			"\ndocker logs ops-copilot 2>&1 | grep 'investigator ready'\n",
+			"`claude/`",
+			"investigator disabled",
+			"`" + string(investigations.CheckLockBroken) + "`",
+			"`" + string(investigations.CheckRunsAsRoot) + "`",
+			"`" + string(investigations.CheckRootWritable) + "`",
+			"`" + string(investigations.CheckNotStarted) + "`",
+			"unencrypted",
+			// It empties the directory, dot files included, and keeps it: the
+			// container does not start without it.
+			"\nfind /opt/ops-copilot/claude -mindepth 1 -delete\n",
+			"the last line counts",
+			"install.sh",
+			"docker compose up -d",
+		}},
+		{"### A proxy for outgoing traffic", []string{"Claude CLI", "`cli`"}},
+		{"## Backups", []string{"`claude/`"}},
+		{"## Remove the install", []string{"`claude/`"}},
+	} {
+		section := notesSection(t, notes, tt.heading)
+		for _, want := range tt.want {
+			if !strings.Contains(section, want) {
+				t.Errorf("the section %q does not mention %q", tt.heading, want)
+			}
 		}
 	}
 }
