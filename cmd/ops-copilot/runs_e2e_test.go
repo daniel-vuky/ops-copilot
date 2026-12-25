@@ -12,12 +12,16 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/daniel-vuky/ops-copilot/internal/investigations"
+	"github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/claudecli"
 	invsqlite "github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
@@ -103,7 +107,9 @@ func (f *testInvestigator) Investigate(ctx context.Context, req investigations.R
 // ends.
 func useInvestigator(t *testing.T, inv investigations.Investigator) {
 	t.Helper()
-	newInvestigatorAdapter = func(config.Config) investigations.Investigator { return inv }
+	newInvestigatorAdapter = func(config.Config, string, *slog.Logger) (investigations.Investigator, error) {
+		return inv, nil
+	}
 	t.Cleanup(func() { newInvestigatorAdapter = realNewInvestigatorAdapter })
 }
 
@@ -129,14 +135,16 @@ func runsEnv(dir string) map[string]string {
 // notifications, the projects, the document library, the investigator's
 // endpoint, the run service with its kind, the start-up reset, the
 // scheduler's Recover, the library's start, the webhook tokens and the
-// public port with the run and screen routes, served beside the endpoint
-// and the scheduler (runTogether), in run's order.
+// public port with the run and screen routes, served beside the endpoint,
+// the scheduler and the investigator's start-up check (runTogether), in run's
+// order.
 type runsE2E struct {
 	*stackE2E
 	cfg      config.Config
 	db       *sqlite.DB
 	store    *invsqlite.Store
 	sched    *jobs.Scheduler
+	runs     *investigations.RunService
 	projects *projects.Service
 }
 
@@ -236,7 +244,7 @@ func startRunsE2E(t *testing.T, env map[string]string) *runsE2E {
 		serve := func(ctx context.Context) error {
 			return serveSignalling(ctx, stopping, func(ctx context.Context) error { return srv.Run(ctx, ln) })
 		}
-		done <- runTogether(runCtx, serve, inv.Serve, sched.Run)
+		done <- runTogether(runCtx, serve, inv.Serve, sched.Run, runs.CheckInvestigator)
 	}()
 
 	tr := &http.Transport{}
@@ -260,7 +268,9 @@ func startRunsE2E(t *testing.T, env map[string]string) *runsE2E {
 			t.Logf("log:\n%s", logs.String())
 		}
 	})
-	return &runsE2E{stackE2E: s, cfg: cfg, db: db, store: invsqlite.NewStore(db), sched: sched, projects: projSvc}
+	return &runsE2E{
+		stackE2E: s, cfg: cfg, db: db, store: invsqlite.NewStore(db), sched: sched, runs: runs, projects: projSvc,
+	}
 }
 
 // newRelicToken creates the New Relic webhook URL as the admin and
@@ -396,14 +406,31 @@ func runLogSecrets() map[string]string {
 	}
 }
 
-// TestNewInvestigatorAdapterIsNil checks that this binary has no adapter
-// for either mode, so investigations are off whatever INVESTIGATOR says
-// (ADR 0024 decision 3).
-func TestNewInvestigatorAdapterIsNil(t *testing.T) {
-	for _, mode := range []string{"", "cli", "api"} {
-		if inv := realNewInvestigatorAdapter(config.Config{Investigator: mode}); inv != nil {
-			t.Errorf("newInvestigatorAdapter(%q) = %v, want nil", mode, inv)
+// TestNewInvestigatorAdapter checks the binary's own choice of the adapter:
+// the Claude CLI for cli, an untyped nil for the modes without one, so that
+// investigations are off (ADR 0024 decision 3), and an untyped nil with the
+// error when the adapter refuses its options. The options are the endpoint
+// and the logger only: DeepEqual finds any other, a func included.
+func TestNewInvestigatorAdapter(t *testing.T) {
+	const endpoint = "http://127.0.0.1:1/mcp"
+	logger := slog.New(slog.DiscardHandler)
+	inv, err := realNewInvestigatorAdapter(config.Config{Investigator: "cli"}, endpoint, logger)
+	if _, ok := inv.(*claudecli.Adapter); !ok || err != nil {
+		t.Errorf("newInvestigatorAdapter(cli) = %T, %v; want a *claudecli.Adapter", inv, err)
+	}
+	if !reflect.DeepEqual(cliOptions(endpoint, logger), claudecli.Options{Endpoint: endpoint, Logger: logger}) {
+		t.Error("cliOptions sets more than the endpoint and the logger, or not these")
+	}
+	for _, mode := range []string{"", "api"} {
+		if inv, err := realNewInvestigatorAdapter(config.Config{Investigator: mode}, endpoint, logger); inv != nil || err != nil {
+			t.Errorf("newInvestigatorAdapter(%q) = %T, %v; want an untyped nil", mode, inv, err)
 		}
+	}
+	if inv, err := realNewInvestigatorAdapter(config.Config{Investigator: "cli"}, "", logger); inv != nil || err == nil {
+		t.Errorf("newInvestigatorAdapter(cli) without an endpoint = %T, %v; want an untyped nil and an error", inv, err)
+	}
+	if inv, err := realNewInvestigatorAdapter(config.Config{Investigator: "cli"}, endpoint, nil); inv != nil || err == nil {
+		t.Errorf("newInvestigatorAdapter(cli) without a logger = %T, %v; want an untyped nil and an error", inv, err)
 	}
 }
 
@@ -923,7 +950,7 @@ func TestRunsResetAtStart(t *testing.T) {
 // binary has no adapter for, and the scheduler fails a queued run with
 // investigator_off at its first attempt (ADR 0024 decision 3, §12.1).
 func TestNoInvestigatorFailsRuns(t *testing.T) {
-	for _, mode := range []string{"", "cli"} {
+	for _, mode := range []string{"", "api"} {
 		t.Run("investigator="+mode, func(t *testing.T) {
 			keepDefaultLogger(t)
 			dir := t.TempDir()
@@ -997,4 +1024,304 @@ func TestRunExitsWhenRunResetFails(t *testing.T) {
 			t.Errorf("unexpected %q line in stdout: %q", msg, stdout.String())
 		}
 	}
+}
+
+// TestRunChecksInvestigator: run starts the investigator's check beside the
+// server, and a run that waited for it is then played (ADR 0029 decisions 6
+// and 7).
+func TestRunChecksInvestigator(t *testing.T) {
+	keepDefaultLogger(t)
+	claude := useFakeClaude(t)
+	dir := t.TempDir()
+	seeded := seedRun(t, dir, false)
+	env := cliEnv(t, dir)
+	env["LISTEN_ADDR"] = freeAddr(t)
+
+	code, stdout, stderr := serveUntilHealthyThen(t, envOf(env), func(*http.Client) {
+		pollRun(t, dir, seeded.ID, "reported")
+	})
+	if code != exitOK {
+		t.Fatalf("run() = %d, want 0; stderr %s", code, stderr)
+	}
+	logs := stdout.String()
+	if l := runLines(t, logs, "investigations: investigator ready"); len(l) != 1 {
+		t.Errorf("investigator ready lines = %v, want one", l)
+	}
+	if n := len(claude.starts()); n != 2 {
+		t.Errorf("the CLI was started %d times, want once for the check and once for the run", n)
+	}
+	claude.wantNoSecrets(logs)
+	assertLogOmits(t, logs, runLogSecrets())
+}
+
+// TestRunStopsDuringCheck: the end of run's context, which is what a signal
+// does, during the start-up check ends the CLI and run at once. A check cut
+// off like that changes nothing and tells nobody (ADR 0029 decision 7).
+func TestRunStopsDuringCheck(t *testing.T) {
+	keepDefaultLogger(t)
+	claude := useFakeClaude(t)
+	claude.write(claudeHoldFile, "") // never released
+	dir := t.TempDir()
+	env := cliEnv(t, dir)
+	env["LISTEN_ADDR"] = freeAddr(t)
+
+	var ended time.Time
+	code, stdout, stderr := serveUntilHealthyThen(t, envOf(env), func(*http.Client) {
+		waitFor(t, "the start of the CLI", func() bool { return len(claude.starts()) == 1 })
+		ended = time.Now()
+	})
+	// Far less than the limit of a try and the life of the fake.
+	if took := time.Since(ended); code != exitOK || took > 5*time.Second {
+		t.Errorf("run() = %d, %s after its context ended; want 0 within 5s; stderr %s", code, took, stderr)
+	}
+	logs := stdout.String()
+	for _, msg := range []string{"investigations: investigator ready", "investigations: investigator disabled"} {
+		if l := runLines(t, logs, msg); len(l) != 0 {
+			t.Errorf("a check cut off logged %v", l)
+		}
+	}
+	starts := claude.starts()
+	if len(starts) != 1 {
+		t.Fatalf("the CLI was started %d times, want once", len(starts))
+	}
+	if err := syscall.Kill(starts[0].PID, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Errorf("signal 0 to the CLI after run returned: %v, want no such process", err)
+	}
+
+	fixture, err := sql.Open("sqlite", filepath.Join(dir, sqlite.FileName))
+	if err != nil {
+		t.Fatalf("open fixture: %v", err)
+	}
+	defer func() { _ = fixture.Close() }()
+	var notices int
+	if err := fixture.QueryRowContext(t.Context(), "SELECT count(*) FROM notifications").Scan(&notices); err != nil {
+		t.Fatalf("count notifications: %v", err)
+	}
+	if notices != 0 {
+		t.Errorf("%d notifications, want none", notices)
+	}
+}
+
+// TestRunExitsWhenAdapterFails checks that run exits with 1, before it opens
+// the public listener, when the investigator adapter cannot be made.
+func TestRunExitsWhenAdapterFails(t *testing.T) {
+	keepDefaultLogger(t)
+	newInvestigatorAdapter = func(config.Config, string, *slog.Logger) (investigations.Investigator, error) {
+		return nil, errors.New("no adapter")
+	}
+	t.Cleanup(func() { newInvestigatorAdapter = realNewInvestigatorAdapter })
+
+	// The deadline only bounds a run that wrongly starts serving.
+	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	if code := run(ctx, nil, envOf(runRunsEnv(t, t.TempDir())), nil, &stdout, &stderr); code != exitError {
+		t.Fatalf("run() = %d, want 1 (stdout %q)", code, stdout.String())
+	}
+	lines := jsonLines(t, &stdout)
+	if l, ok := findLine(lines, "investigator setup failed"); !ok || l["level"] != "ERROR" {
+		t.Errorf("investigator setup failed line = %v (found %v), want one at ERROR", l, ok)
+	}
+	if _, ok := findLine(lines, "listening"); ok {
+		t.Error("run opened the public listener without its investigator adapter")
+	}
+}
+
+// watchHealth asks /healthz again and again, and fails the test for every
+// answer that is not 200 "ok". The function it returns ends that, and fails
+// when there was no answer at all.
+func (e *runsE2E) watchHealth() (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	answers := make(chan int, 1)
+	go func() {
+		n := 0
+		defer func() { answers <- n }()
+		for ctx.Err() == nil {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+e.addr+"/healthz", nil)
+			if err != nil {
+				e.t.Errorf("GET /healthz: %v", err)
+				return
+			}
+			res, err := e.client.Do(req)
+			if err != nil {
+				if ctx.Err() == nil {
+					e.t.Errorf("GET /healthz: %v", err)
+				}
+				return
+			}
+			body, err := io.ReadAll(res.Body)
+			_ = res.Body.Close()
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil || res.StatusCode != http.StatusOK || string(body) != "ok" {
+				e.t.Errorf("GET /healthz: status %d, body %q, %v; want 200 ok", res.StatusCode, body, err)
+				return
+			}
+			n++
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			cancel()
+			if n := <-answers; n == 0 {
+				e.t.Error("GET /healthz was never answered ok")
+			}
+		})
+	}
+	// Also when the test fails before it calls stop; this runs before the
+	// cleanup that stops the server.
+	e.t.Cleanup(stop)
+	return stop
+}
+
+// queuedNotice is a stored notification with the recipients of its email.
+type queuedNotice struct{ kind, title, summary, link, project, severity, recipients string }
+
+// notices returns every stored notification, in order.
+func (e *runsE2E) notices() []queuedNotice {
+	e.t.Helper()
+	rows, err := e.db.Reader().QueryContext(context.Background(),
+		`SELECT n.kind, n.title, n.summary, COALESCE(n.link_path, ''), COALESCE(n.project, ''),
+		        COALESCE(n.severity, ''), COALESCE(s.recipients, '')
+		   FROM notifications n
+		   LEFT JOIN notification_sends s ON s.notification_id = n.id AND s.channel = 'email'
+		  ORDER BY n.id`)
+	if err != nil {
+		e.t.Fatalf("read notifications: %v", err)
+	}
+	var out []queuedNotice
+	for rows.Next() {
+		var n queuedNotice
+		if err := rows.Scan(&n.kind, &n.title, &n.summary, &n.link, &n.project, &n.severity, &n.recipients); err != nil {
+			e.t.Fatalf("scan notification: %v", err)
+		}
+		out = append(out, n)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		e.t.Fatalf("read notifications: %v", err)
+	}
+	return out
+}
+
+// TestCLIRunEndToEnd: with INVESTIGATOR=cli an alert is investigated by the
+// Claude CLI, a fake here, over the real endpoint: its answer is the report,
+// its tool call a step, its usage the spend (ADR 0029 decisions 2 to 6).
+func TestCLIRunEndToEnd(t *testing.T) {
+	keepDefaultLogger(t)
+	claude := useFakeClaude(t)
+	e := startRunsE2E(t, cliEnv(t, t.TempDir()))
+	stopHealth := e.watchHealth()
+
+	e.alert(e.newRelicToken(), "e2e-cli-0001", runsTitle)
+	r := e.waitRun(1, 1, investigations.RunReported)
+	wantReport := investigations.Report{Summary: runsSummary, Finding: runsFinding, Fix: runsFix, FixKind: investigations.FixText}
+	if r.Report != wantReport {
+		t.Errorf("report = %+v, want %+v", r.Report, wantReport)
+	}
+	if r.Spend.Tokens != runsTurn1.Counted() || r.Spend.Turns != 1 {
+		t.Errorf("spend = %+v, want %d tokens and 1 turn", r.Spend, runsTurn1.Counted())
+	}
+	steps, err := e.store.Steps(t.Context(), r.ID)
+	if err != nil || len(steps) != 1 || steps[0].Tool != "search_docs" || steps[0].Outcome != "ok" {
+		t.Errorf("steps = %+v, %v; want one ok search_docs step", steps, err)
+	}
+	if got := e.runs.InvestigatorState(); got != investigations.InvestigatorReady {
+		t.Errorf("investigator = %s, want ready", got)
+	}
+	d := readScreen[screenDetail](t, e.signedIn(stackMember), "/api/investigations/1")
+	if d.Investigator.Mode != "cli" {
+		t.Errorf("investigator.mode = %q, want cli", d.Investigator.Mode)
+	}
+	if n := e.notices(); len(n) != 0 {
+		t.Errorf("notifications = %+v, want none", n)
+	}
+	stopHealth()
+	logs := e.stopAndLogs()
+
+	// The first start is the check's, the second the run's.
+	starts := claude.starts()
+	if len(starts) != 2 || strings.Contains(starts[0].Prompt, runsTitle) || !strings.Contains(starts[1].Prompt, runsTitle) {
+		t.Errorf("starts of the CLI = %+v; want the check's, then the run's with the alert", starts)
+	}
+	if l := runLines(t, logs, "investigations: investigator ready"); len(l) != 1 {
+		t.Errorf("investigator ready lines = %v, want one", l)
+	}
+	if l := runLines(t, logs, warnNoInvestigator); len(l) != 0 {
+		t.Errorf("a start with an investigator warned %v", l)
+	}
+	wantNoErrorLine(t, logs)
+	claude.wantNoSecrets(logs)
+	assertLogOmits(t, logs, runLogSecrets())
+}
+
+// TestCLICheckFailsEndToEnd: a CLI that lists a tool of its own breaks the
+// lock, so the check disables the investigator: every run fails with
+// investigator_off, the admins are told once, and the server goes on, with
+// the mode cli on the Investigations screen (ADR 0029 decisions 6 to 8).
+func TestCLICheckFailsEndToEnd(t *testing.T) {
+	keepDefaultLogger(t)
+	claude := useFakeClaude(t)
+	claude.write(claudeExtraFile, "Read")
+	claude.write(claudeHoldFile, "")
+	e := startRunsE2E(t, cliEnv(t, t.TempDir()))
+	stopHealth := e.watchHealth()
+
+	// While the check goes on, alerts are taken and their runs wait.
+	waitFor(t, "the start of the CLI", func() bool { return len(claude.starts()) == 1 })
+	tok := e.newRelicToken()
+	e.alert(tok, "e2e-cli-0002", runsTitle)
+	if got, r := e.runs.InvestigatorState(), e.run(1, 1); got != investigations.InvestigatorChecking ||
+		r.State != investigations.RunQueued {
+		t.Errorf("during the check: investigator %s, run %s; want checking and queued", got, r.State)
+	}
+
+	claude.release()
+	r := e.waitRun(1, 1, investigations.RunFailed)
+	if r.EndReason != investigations.ReasonInvestigatorOff || r.Spend.Tokens != 0 || r.Spend.Turns != 0 {
+		t.Errorf("run = %+v, want failed with investigator_off, nothing spent", r)
+	}
+	if got := e.runs.InvestigatorState(); got != investigations.InvestigatorDisabled {
+		t.Errorf("investigator = %s, want disabled", got)
+	}
+	// The notice is queued in a Write of its own, which the run does not wait
+	// for.
+	waitFor(t, "the notice to the admins", func() bool { return len(e.notices()) > 0 })
+	e.alert(tok, "e2e-cli-0003", runsTitle)
+	if r := e.waitRun(2, 1, investigations.RunFailed); r.EndReason != investigations.ReasonInvestigatorOff {
+		t.Errorf("the next run = %+v, want failed with investigator_off", r)
+	}
+
+	d := readScreen[screenDetail](t, e.signedIn(stackMember), "/api/investigations/1")
+	if d.Investigator.Mode != "cli" || d.Run == nil || d.Run.EndReason != "investigator_off" {
+		t.Errorf("the screen shows %+v and run %+v, want the mode cli and investigator_off", d.Investigator, d.Run)
+	}
+	stopHealth()
+	logs := e.stopAndLogs()
+
+	want := queuedNotice{
+		kind:  "admin",
+		title: "Investigations are disabled",
+		summary: "Alerts are still received, but not investigated, until Ops Copilot restarts and its check of the " +
+			"Claude CLI passes. Reason: the CLI did not keep to the read-only tools, or is not the pinned version.",
+		link:       "/settings",
+		recipients: `["` + stackAdmin + `"]`,
+	}
+	if got := e.notices(); len(got) != 1 || got[0] != want {
+		t.Errorf("notifications = %+v, want one %+v", got, want)
+	}
+	disabled := runLines(t, logs, "investigations: investigator disabled")
+	if len(disabled) != 1 || disabled[0]["level"] != "WARN" || disabled[0]["reason"] != "lock_broken" {
+		t.Errorf("investigator disabled lines = %v, want one WARN with lock_broken", disabled)
+	}
+	if l := runLines(t, logs, warnNoInvestigator); len(l) != 0 {
+		t.Errorf("a start with an investigator warned %v", l)
+	}
+	if n := len(claude.starts()); n != 1 {
+		t.Errorf("the CLI was started %d times, want once, for the check", n)
+	}
+	claude.wantNoSecrets(logs)
+	assertLogOmits(t, logs, runLogSecrets())
 }

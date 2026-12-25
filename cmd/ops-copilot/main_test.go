@@ -56,12 +56,16 @@ func init() {
 
 // TestMain makes the test binary the extraction child when it is started as
 // "<test binary> extract <type> <max text bytes>", as the parent starts
-// os.Executable(). It returns before m.Run, so no test runs in the child.
+// os.Executable(), and the fake Claude CLI when it is started as "claude"
+// (useFakeClaude). It returns before m.Run, so no test runs in the child.
 // Before the tests it replaces newCVESources with fakeCVESources,
 // newNewRelicAPI with fakeNewRelicAPI and newCompanyMCP with fakeCompanyMCP, so
 // no test, run()-based ones included, reaches OSV, the Zero Wire feed, New
 // Relic or a company MCP.
 func TestMain(m *testing.M) {
+	if isFakeClaude() {
+		os.Exit(playFakeClaude())
+	}
 	if len(os.Args) > 1 && os.Args[1] == "extract" {
 		os.Exit(run(context.Background(), os.Args[1:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
 	}

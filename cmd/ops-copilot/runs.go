@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/daniel-vuky/ops-copilot/internal/investigations"
+	"github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/claudecli"
 	invsqlite "github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/notify"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
@@ -16,13 +17,30 @@ import (
 )
 
 // newInvestigatorAdapter returns the investigator adapter of cfg's
-// INVESTIGATOR mode, or nil when this binary has none for it. "None" must be
-// an untyped nil interface, never a nil pointer of an adapter type, which
-// would defeat runsDeps' warning and the run service's nil check (as
-// newNewRelicAPI returns nil, not its typed nil client). No adapter is in
-// this binary yet (UC-22 brings cli, UC-26 api), so it is always nil and
-// investigations are off (ADR 0024 decision 3). Tests replace it.
-var newInvestigatorAdapter = func(config.Config) investigations.Investigator { return nil }
+// INVESTIGATOR mode: for cli the Claude CLI on the internal MCP endpoint at
+// endpoint (ADR 0029 decision 1), and for any other nil, since this binary
+// has none for it (UC-26 brings api) and investigations are off (ADR 0024
+// decision 3). "None" is an untyped nil interface, never a nil pointer of an
+// adapter type, which would defeat runsDeps' warning and the run service's
+// nil check (as newNewRelicAPI returns nil, not its typed nil client).
+// Building the adapter starts nothing. Tests replace it.
+var newInvestigatorAdapter = func(cfg config.Config, endpoint string, logger *slog.Logger) (investigations.Investigator, error) {
+	if cfg.Investigator != "cli" {
+		return nil, nil
+	}
+	adapter, err := claudecli.New(cliOptions(endpoint, logger))
+	if err != nil {
+		return nil, err // not adapter, which is a typed nil
+	}
+	return adapter, nil
+}
+
+// cliOptions returns the options of the binary's Claude CLI adapter. It sets
+// no other: the rest are for tests, and one of them could switch off a part of
+// the start-up check (ADR 0029 decisions 1 and 6).
+func cliOptions(endpoint string, logger *slog.Logger) claudecli.Options {
+	return claudecli.Options{Endpoint: endpoint, Logger: logger}
+}
 
 // msgNoInvestigator is the start's one warning when there is no
 // investigator: each run then fails at its first attempt with
@@ -50,12 +68,13 @@ func runBudget(cfg config.Config) investigations.Budget {
 }
 
 // runsDeps returns the run service of ADR 0024 on db, with sched as its
-// queue, notifySvc for the queue_full notification (decision 8), projSvc
-// for that notification's project and recipients (runProjects), and inv's
-// runs and tool set for the attempts (decision 12.3). Its investigator is
-// newInvestigatorAdapter(cfg); with none it logs one warning, which names
-// only the mode, and the service fails each run with investigator_off. Its
-// model, budget and concurrency are cfg's (decision 4).
+// queue, notifySvc for the queue_full notification (decision 8) and the
+// notices to cfg's admins (ADR 0029 decision 8), projSvc for the queue_full
+// notification's project and recipients (runProjects), and inv's runs and
+// tool set for the attempts (decision 12.3). Its investigator is
+// newInvestigatorAdapter's for cfg and inv's URL; with none it logs one
+// warning, which names only the mode, and the service fails each run with
+// investigator_off. Its model, budget and concurrency are cfg's (decision 4).
 //
 // It also returns the investigatorMode of that one adapter choice, for
 // httpDeps.InvestigatorMode, so the screen never shows a mode the runs do
@@ -63,21 +82,27 @@ func runBudget(cfg config.Config) investigations.Budget {
 //
 // It registers the investigation.run kind on sched (decision 11). Call it
 // after startInvestigator, then call the service's ResetAtStart before
-// sched.Recover (decision 12.6), and give the service to monitoringDeps
-// and newHTTPHandler. The service needs no shutdown step: inv.Serve ends
-// every run first (ADR 0021 decision 7), then the scheduler's drain ends
-// the attempts (ADR 0006 §8). A failure is a *startError.
+// sched.Recover (decision 12.6), give the service to monitoringDeps and
+// newHTTPHandler, and run its CheckInvestigator beside inv.Serve: until that
+// check ends, the runs wait (ADR 0029 decision 7). The service needs no
+// shutdown step: inv.Serve ends every run first (ADR 0021 decision 7), then
+// the scheduler's drain ends the attempts (ADR 0006 §8). A failure is a
+// *startError.
 func runsDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, clk clock.Clock, sched *jobs.Scheduler,
 	logger *slog.Logger, notifySvc *notify.Service, projSvc *projects.Service, inv *investigatorEndpoint,
 ) (*investigations.RunService, string, error) {
 	store := invsqlite.NewStore(db)
-	adapter := newInvestigatorAdapter(cfg)
+	adapter, err := newInvestigatorAdapter(cfg, inv.URL, logger)
+	if err != nil {
+		return nil, "", &startError{msg: "investigator setup failed", err: err}
+	}
 	svc, err := investigations.NewRunService(investigations.RunServiceDeps{
 		Investigations: store,
 		Runs:           store,
 		Tx:             db,
 		Jobs:           sched,
 		Notify:         notifySvc,
+		Admins:         cfg.AdminEmails,
 		Projects:       runProjects{svc: projSvc},
 		Clock:          clk,
 		Logger:         logger,
