@@ -1,9 +1,9 @@
 # Ops Copilot developer entry point (ADR 0001 §14).
 #
-# Every Go and Node command runs inside the pinned toolchain image, so the host
-# needs only Docker, make and git. Recipes and the docker wrapper use make's
-# default /bin/sh (POSIX only, no bash features). Works with GNU make 3.81
-# (macOS default). Run make from the main checkout, not a git worktree.
+# Every Go, Node and lint command runs inside the pinned toolchain image, so
+# the host needs only Docker, make and git. Recipes and the docker wrapper use
+# make's default /bin/sh (POSIX only, no bash features). Works with GNU make
+# 3.81 (macOS default). Run make from the main checkout, not a git worktree.
 
 .DEFAULT_GOAL := help
 
@@ -49,7 +49,12 @@ IMAGE_TAG ?= local
 VERSION ?= $(shell git rev-parse HEAD)$(if $(shell git status --porcelain),-dirty)
 CLAUDE_VERSION ?= $(shell sed -n 's|.*"@anthropic-ai/claude-code": *"\([^"]*\)".*|\1|p' build/image/claude-cli/package.json)
 
-.PHONY: help toolchain .toolchain-ready shell check lint test build web-deps lint-web test-web build-web lint-go test-go build-go verify-ui clean images smoke-images print-image print-run
+# Every shell script of the repository (ADR 0028 decision 11): tracked or new,
+# not ignored. The loop drops a script that is deleted from the worktree but
+# still in the index. `=` (expanded on use), so other targets do not run git.
+SHELL_SCRIPTS = $(shell git ls-files --cached --others --exclude-standard '*.sh' | while IFS= read -r f; do if test -f "$$f"; then printf '%s\n' "$$f"; fi; done)
+
+.PHONY: help toolchain .toolchain-ready shell check lint test build web-deps lint-web test-web build-web lint-sh lint-go test-go build-go verify-ui clean images smoke-images print-image print-run
 
 help: ## Show this help
 	@echo 'Usage: make <target>'
@@ -75,8 +80,9 @@ check: ## Run lint, test and build, stopping at the first failure
 	$(MAKE) test
 	$(MAKE) build
 
-lint: ## Lint the frontend, then the Go code
+lint: ## Lint the frontend, then the shell scripts, then the Go code
 	$(MAKE) lint-web
+	$(MAKE) lint-sh
 	$(MAKE) lint-go
 
 test: ## Run the frontend tests, then the Go tests
@@ -103,6 +109,16 @@ test-web: web-deps ## Run the frontend tests (Vitest)
 # would block or the immutable asset cache would serve stale.
 build-web: web-deps ## Build the frontend into web/dist/app with Vite
 	$(RUN) pnpm -C web run build
+
+# One call over all scripts, from the repository root, so -x can follow a
+# `# shellcheck source=<path from the root>` directive into a sourced script.
+# The first line refuses a file name git would quote (the list would drop it)
+# or the host shell would interpret, before the list is expanded into a recipe
+# line. An empty list fails: it means git could not list the files.
+lint-sh: .toolchain-ready ## Lint the shell scripts with shellcheck
+	@if git ls-files --cached --others --exclude-standard '*.sh' | LC_ALL=C grep '[^A-Za-z0-9._/-]' >&2; then echo 'lint-sh: the script name above may hold only A-Z a-z 0-9 . _ / and -' >&2; exit 1; fi
+	@test -n "$(SHELL_SCRIPTS)" || { echo 'lint-sh: found no shell script (not a git checkout?)' >&2; exit 1; }
+	$(RUN) shellcheck -x -- $(SHELL_SCRIPTS)
 
 # Go's ./... skips web/node_modules only because pnpm's isolated linker puts
 # the real packages under .pnpm (a dot-dir, which Go ignores) and the

@@ -1,0 +1,54 @@
+# Ops Copilot: one container on one host.
+#
+# install.sh replaces this file on every run, so do not edit it on the host.
+# Put your own changes in compose.override.yaml beside it: Compose reads that
+# file too, and install.sh never touches it.
+#
+# The configuration of Ops Copilot is in ops-copilot.env. The two values
+# filled in below come from .env: OPS_COPILOT_IMAGE, which update.sh writes,
+# and OPS_COPILOT_BIND.
+
+name: ops-copilot
+
+services:
+  ops-copilot:
+    # The fixed name keeps a second container from starting on the same data.
+    container_name: ops-copilot
+    image: ${OPS_COPILOT_IMAGE:?run update.sh first}
+    restart: unless-stopped
+
+    # raw: a quote, $ or # in a value reaches the program unchanged.
+    env_file:
+      - path: ops-copilot.env
+        format: raw
+    # Fixed here, because the mount and the port below depend on them. They
+    # win over the same names in ops-copilot.env.
+    environment:
+      DATA_DIR: /data
+      LISTEN_ADDR: ":8080"
+
+    # Reachable from this host only, unless OPS_COPILOT_BIND says otherwise.
+    # The proxy in front of it holds the TLS certificate.
+    ports:
+      - "${OPS_COPILOT_BIND:-127.0.0.1:8080}:8080"
+
+    # install.sh makes data/ for the container's user. When it is missing the
+    # start fails, instead of Docker making one that belongs to root.
+    volumes:
+      - type: bind
+        source: ./data
+        target: /data
+        bind:
+          create_host_path: false
+
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    # At most 50 MB of logs.
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"

@@ -1,0 +1,15 @@
+# Installed by install.sh, which replaces this file on every run and writes
+# the install directory in place of its placeholder.
+
+[Unit]
+Description=Update Ops Copilot to the newest image
+Requires=docker.service
+Wants=network-online.target
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@DIR@/update.sh
+# A pull that hangs must not block later runs. The next run finishes an update
+# that was cut off.
+TimeoutStartSec=15min

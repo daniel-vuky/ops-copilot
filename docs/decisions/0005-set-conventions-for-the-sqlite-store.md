@@ -4,7 +4,7 @@ Date: 2026-11-28
 
 ## Status
 
-Accepted
+Amended by [0028](0028-set-conventions-for-the-host-install-and-the-updater.md)
 
 Amends [0001](0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) §3, §4 and §15, and clarifies 0001 §2.
 
