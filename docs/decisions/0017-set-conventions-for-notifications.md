@@ -4,7 +4,7 @@ Date: 2026-12-10
 
 ## Status
 
-Accepted
+Amended by [0032](0032-set-conventions-for-retention.md)
 
 Clarifies [0001](0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) §12 (the variables, the adapters' outbound calls, what a send records) and [0003](0003-investigate-through-a-locked-down-tool-surface.md) §6 (what "a URL that is not on `PUBLIC_URL`" is, how email and the Chat card are rendered). Applies [0006](0006-set-conventions-for-the-job-scheduler.md) §1–§4 and §7 and [0012](0012-set-conventions-for-projects-webhook-urls-and-the-secret-filter.md) §3 and §13 to sends.
 
