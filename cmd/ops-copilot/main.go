@@ -890,12 +890,12 @@ func (p cveProjects) NameAndRecipients(ctx context.Context, id int64) (string, [
 }
 
 // projectReadError is a failed project read of the CVE service or, an
-// unknown project included, of the run service's queue_full notification
-// (runProjects). It becomes the scan job's error ("cve: read project:
-// ...") and a 500's log line, or rolls the ingest Write back, so its text
-// is a fixed phrase with the project id only, never a name, a recipient or
-// an email; Unwrap keeps the cause for errors.Is, such as a cancelled
-// context.
+// unknown project included, of the run service's queue_full and report
+// notifications (runProjects). It becomes the scan job's error ("cve: read
+// project: ...") and a 500's log line, or rolls back the ingest Write or
+// the Write that ends a run (ADR 0030 §4), so its text is a fixed phrase
+// with the project id only, never a name, a recipient or an email; Unwrap
+// keeps the cause for errors.Is, such as a cancelled context.
 type projectReadError struct {
 	id  int64
 	err error
@@ -911,7 +911,8 @@ func (e *projectReadError) Unwrap() error { return e.err }
 // 0017 decision 2): SMTP when SMTP_HOST is set, its EHLO name the host of
 // PUBLIC_URL (decision 6); Google Chat when GOOGLE_CHAT_WEBHOOK_URL is set,
 // built only from the validated config.Secret. Their errors are fixed text.
-func newNotifiers(cfg config.Config) ([]notify.Notifier, error) {
+// Tests replace it.
+var newNotifiers = func(cfg config.Config) ([]notify.Notifier, error) {
 	var out []notify.Notifier
 	if cfg.EmailConfigured() {
 		helo, err := heloName(cfg.PublicURL)
