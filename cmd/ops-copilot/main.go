@@ -7,11 +7,12 @@
 // webhook routes, the hook routes that ingest alerts into investigations and
 // queue their first run, the run again, stop and resend routes of
 // investigation runs, the API key routes, the CVE findings routes, the
-// document tools on /mcp and the embedded SPA for every UI path, beside the
-// investigator's internal MCP endpoint on 127.0.0.1, the job scheduler,
-// which also runs the daily CVE scan, the daily backup and the investigation
-// runs, the start-up check of the investigator, and the refresh of the
-// company MCP's tools, until SIGINT or SIGTERM.
+// status and dashboard routes the SPA polls, the document tools on /mcp and
+// the embedded SPA for every UI path, beside the investigator's internal MCP
+// endpoint on 127.0.0.1, the job scheduler, which also runs the daily CVE
+// scan, the daily backup and the investigation runs, the start-up check of
+// the investigator, and the refresh of the company MCP's tools, until SIGINT
+// or SIGTERM.
 // "ops-copilot version" prints its version. "ops-copilot extract <type>
 // <max text bytes>" is the document extraction child of ADR 0008 §5.
 package main
@@ -41,6 +42,7 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/auth/adapters/google"
 	"github.com/daniel-vuky/ops-copilot/internal/auth/adapters/httpapi"
 	authsqlite "github.com/daniel-vuky/ops-copilot/internal/auth/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/companymcp"
 	"github.com/daniel-vuky/ops-copilot/internal/cve"
 	"github.com/daniel-vuky/ops-copilot/internal/cve/adapters/cvss"
 	cvehttp "github.com/daniel-vuky/ops-copilot/internal/cve/adapters/httpapi"
@@ -73,6 +75,8 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/oauth"
 	oauthhttp "github.com/daniel-vuky/ops-copilot/internal/oauth/adapters/httpapi"
 	oauthsqlite "github.com/daniel-vuky/ops-copilot/internal/oauth/adapters/sqlite"
+	"github.com/daniel-vuky/ops-copilot/internal/overview"
+	overviewhttp "github.com/daniel-vuky/ops-copilot/internal/overview/adapters/httpapi"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/backup"
@@ -368,6 +372,8 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		Notify:     notifySvc,
 		CVE:        cveSvc,
 		Runs:       runs,
+		Scheduler:  sched,
+		Company:    company,
 
 		InvestigatorMode: invMode,
 		Stopping:         stopping,
@@ -464,10 +470,20 @@ type httpDeps struct {
 	// screen's reads are mounted too, on DB (ADR 0027 decisions 3 to 5),
 	// and show the channels of Notify. nil mounts none of them.
 	Runs *investigations.RunService
+	// Scheduler is the job scheduler, whose Recover has returned: the
+	// overview shows its state and last run (ADR 0031 decision 12).
+	//
+	// The overview's routes, GET /api/status and GET /api/dashboard, are
+	// mounted when Runs, CVE, Knowledge, Monitoring, Notify and Scheduler
+	// are all set.
+	Scheduler *jobs.Scheduler
+	// Company is the proxy to the company MCP, whose state the overview
+	// shows (ADR 0031 decision 3); nil is not configured and shown as off.
+	Company *companymcp.Proxy
 	// InvestigatorMode is the mode runsDeps returned with Runs: cli, api
-	// or off. The Investigations screen (ADR 0027 decision 11) and the
-	// server configuration view (ADR 0029 decision 13) show it; "" is shown
-	// as off.
+	// or off. The Investigations screen (ADR 0027 decision 11), the server
+	// configuration view (ADR 0029 decision 13) and the overview (ADR 0031
+	// decision 1) show it; "" is shown as off.
 	InvestigatorMode string
 	// Stopping is closed when the server starts to shut down, so drains
 	// of refused /api bodies stop at once (ADR 0009 §3); nil means never.
@@ -492,18 +508,20 @@ type httpDeps struct {
 // with the Investigations screen's GET /api/investigations, GET
 // /api/investigations/{id} and GET
 // /api/investigations/{id}/runs/{number}/steps/{seq} (ADR 0027 decisions 3
-// to 5), API keys and MCP connections, each when its service is set, and
-// the read-only server configuration view built from d.Config (ADR 0019),
-// always, with the Zero Wire row's last fetch from d.CVE. The policy's
-// drain limit is the largest /api body bound (ADR 0009 §3, ADR 0016
-// decision 7): the larger of d.Knowledge's
-// MaxBodyBytes (knowledge.BodySlack without a library) and d.Stacks'
-// MaxBodyBytes, the upload bounds, which are above the 64 KiB of the
+// to 5), API keys and MCP connections, each when its service is set, the
+// overview's GET /api/status and GET /api/dashboard (ADR 0031 decisions 3
+// and 4) when every service they read is set, and the read-only server
+// configuration view built from d.Config (ADR 0019), always, with the Zero
+// Wire row's last fetch from d.CVE. The policy's drain limit is the largest
+// /api body bound (ADR 0009 §3, ADR 0016 decision 7): the larger of
+// d.Knowledge's MaxBodyBytes (knowledge.BodySlack without a library) and
+// d.Stacks' MaxBodyBytes, the upload bounds, which are above the 64 KiB of the
 // project, webhook and notification test routes, the 4 KiB of a hand entry,
 // of a key create and of a CVE ignore (ADR 0020 decision 16), and the run
-// routes and the screen's three GET routes, which read no body (ADR 0024
-// decisions 9 and 10, ADR 0027 decision 2, ADR 0030 decision 6), so a
-// later /api route with a larger bound must raise it here.
+// routes, the screen's three GET routes and the overview's two, which read
+// no body (ADR 0024 decisions 9 and 10, ADR 0027 decision 2, ADR 0030
+// decision 6, ADR 0031 decision 2), so a later /api route with a larger
+// bound must raise it here.
 // Sessions live in d.DB; the login cookie is sealed with a key made here,
 // so one handler is built per process (ADR 0007 §3). It fails only when
 // that key cannot be made.
@@ -554,13 +572,13 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 		cvehttp.Register(signIn, d.CVE, d.Config.DisplayTZ)
 		zwStatus = d.CVE
 	}
+	// The process logger, whose handler redacts /hooks/ paths, takes the
+	// fault lines of the run, screen and overview routes (ADR 0013).
+	logger := d.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	if d.Runs != nil {
-		// The process logger, whose handler redacts /hooks/ paths, takes
-		// the routes' fault lines (ADR 0013).
-		logger := d.Logger
-		if logger == nil {
-			logger = slog.Default()
-		}
 		invhttp.Register(signIn, d.Runs, logger)
 		var channels []notify.ChannelTarget
 		if d.Notify != nil {
@@ -573,6 +591,25 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 			DisplayTZ: d.Config.DisplayTZ,
 			Channels:  channels,
 		}, logger)
+	}
+	if d.Runs != nil && d.CVE != nil && d.Knowledge != nil && d.Monitoring != nil && d.Notify != nil && d.Scheduler != nil {
+		overviewhttp.Register(signIn, overview.New(overview.Deps{
+			Investigations: invsqlite.NewStore(d.DB),
+			Investigator:   d.Runs,
+			CVE:            d.CVE,
+			Documents:      d.Knowledge,
+			Webhooks:       d.Monitoring,
+			Channels:       d.Notify,
+			Scheduler:      d.Scheduler,
+			Company:        d.Company, // a nil proxy says off
+			Clock:          d.Clock,
+			Settings: overview.Settings{
+				Mode:        d.InvestigatorMode,
+				Budget:      runBudget(d.Config),
+				Concurrency: d.Config.InvestigationConcurrency,
+				DisplayTZ:   d.Config.DisplayTZ,
+			},
+		}), logger)
 	}
 	// The row's mode is the one the runs have, never INVESTIGATOR (ADR 0029
 	// decision 13).

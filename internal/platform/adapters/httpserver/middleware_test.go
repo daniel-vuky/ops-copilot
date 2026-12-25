@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -126,6 +127,113 @@ func TestAccessLogLevel(t *testing.T) {
 			}
 			if lines[0]["level"] != tt.wantLevel {
 				t.Errorf("level = %v, want %s", lines[0]["level"], tt.wantLevel)
+			}
+		})
+	}
+}
+
+// TestAccessLogLevelOfPolledRoutes: only a 200 from exactly GET /api/status
+// or GET /api/dashboard is a debug line; every other answer, and every other
+// route, is an info line (ADR 0031 decision 2).
+func TestAccessLogLevelOfPolledRoutes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		method, target string
+		// guarded is the status the guard answers with before the route is
+		// matched; 0 lets the request through.
+		guarded int
+		// status is what the route answers; 0 writes nothing.
+		status     int
+		wantStatus int
+		wantRoute  string
+		wantLevel  string
+	}{
+		{"status ok", "GET", "/api/status", 0, 200, 200, "GET /api/status", "DEBUG"},
+		{"dashboard ok", "GET", "/api/dashboard", 0, 200, 200, "GET /api/dashboard", "DEBUG"},
+		{"status without a written header", "GET", "/api/status", 0, 0, 200, "GET /api/status", "DEBUG"},
+		{"status head", "HEAD", "/api/status", 0, 200, 200, "GET /api/status", "DEBUG"},
+		{"status unauthenticated", "GET", "/api/status", 401, 200, 401, "/api/", "INFO"},
+		{"dashboard unauthenticated", "GET", "/api/dashboard", 401, 200, 401, "/api/", "INFO"},
+		{"status refused by the route", "GET", "/api/status?x=1", 0, 400, 400, "GET /api/status", "INFO"},
+		{"status failed", "GET", "/api/status", 0, 500, 500, "GET /api/status", "INFO"},
+		{"dashboard failed", "GET", "/api/dashboard", 0, 500, 500, "GET /api/dashboard", "INFO"},
+		{"another success", "GET", "/api/dashboard", 0, 204, 204, "GET /api/dashboard", "INFO"},
+		{"below status", "GET", "/api/status/x", 0, 200, 404, "/api/", "INFO"},
+		{"below dashboard", "GET", "/api/dashboard/x", 0, 200, 404, "/api/", "INFO"},
+		{"another method", "POST", "/api/status", 0, 200, 200, "POST /api/status", "INFO"},
+		{"a wider pattern", "GET", "/api/wide/status", 0, 200, 200, "GET /api/wide/{rest...}", "INFO"},
+		{"another route", "GET", "/api/me", 0, 200, 200, "GET /api/me", "INFO"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			answer := func(w http.ResponseWriter, _ *http.Request) {
+				if tt.status != 0 {
+					w.WriteHeader(tt.status)
+				}
+			}
+			mux := http.NewServeMux()
+			for _, p := range []string{
+				"GET /api/status", "GET /api/dashboard", "POST /api/status", "GET /api/wide/{rest...}", "GET /api/me",
+			} {
+				mux.HandleFunc(p, answer)
+			}
+			mux.HandleFunc("/api/", notFound)
+			api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.guarded != 0 {
+					w.WriteHeader(tt.guarded)
+					return
+				}
+				mux.ServeHTTP(w, r)
+			})
+			var buf bytes.Buffer
+			r := NewRouter(logging.New(&buf, slog.LevelDebug), nil, nil, api, nil)
+			serve(r, tt.method, tt.target, nil)
+
+			lines := accessLines(logLines(t, &buf))
+			if len(lines) != 1 {
+				t.Fatalf("got %d access-log lines, want 1: %v", len(lines), lines)
+			}
+			l := lines[0]
+			if l["level"] != tt.wantLevel || l["status"] != float64(tt.wantStatus) || l["route"] != tt.wantRoute {
+				t.Errorf("access line = %v, want %s with status %d and route %q", l, tt.wantLevel, tt.wantStatus, tt.wantRoute)
+			}
+		})
+	}
+}
+
+// TestAccessLogLevelOfAbortedPolls: a 200 that a panic cut off is an info
+// line on the polled routes too.
+func TestAccessLogLevelOfAbortedPolls(t *testing.T) {
+	t.Parallel()
+
+	for _, pattern := range []string{"GET /healthz", "GET /api/status", "GET /api/dashboard"} {
+		t.Run(pattern, func(t *testing.T) {
+			t.Parallel()
+
+			mux := http.NewServeMux()
+			mux.HandleFunc(pattern, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				panic(http.ErrAbortHandler)
+			})
+			var buf bytes.Buffer
+			// accessLog alone: the router owns /healthz.
+			h := requestID(logging.New(&buf, slog.LevelDebug), accessLog(mux))
+			func() {
+				defer func() { _ = recover() }()
+				serve(h, http.MethodGet, strings.TrimPrefix(pattern, "GET "), nil)
+			}()
+
+			lines := accessLines(logLines(t, &buf))
+			if len(lines) != 1 {
+				t.Fatalf("got %d access-log lines, want 1: %v", len(lines), lines)
+			}
+			l := lines[0]
+			if l["level"] != "INFO" || l["status"] != float64(200) || l["route"] != pattern || l["aborted"] != true {
+				t.Errorf("access line = %v, want INFO with status 200, route %q and aborted", l, pattern)
 			}
 		})
 	}
