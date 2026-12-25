@@ -75,6 +75,10 @@ type Repository interface {
 	UpdateSend(ctx context.Context, u SendUpdate) (bool, error)
 	// ChannelState returns what the status of ch is read from.
 	ChannelState(ctx context.Context, ch Channel) (ChannelRow, error)
+	// DeleteReports deletes the notifications of ids that are of kind
+	// KindReport, with their sends. An id of another kind or with no
+	// notification is passed over; no ids is no error.
+	DeleteReports(ctx context.Context, ids []int64) error
 }
 
 // Enqueuer queues jobs; *jobs.Scheduler satisfies it. Enqueue runs inside

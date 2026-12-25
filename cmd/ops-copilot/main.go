@@ -10,9 +10,9 @@
 // status and dashboard routes the SPA polls, the document tools on /mcp and
 // the embedded SPA for every UI path, beside the investigator's internal MCP
 // endpoint on 127.0.0.1, the job scheduler, which also runs the daily CVE
-// scan, the daily backup and the investigation runs, the start-up check of
-// the investigator, and the refresh of the company MCP's tools, until SIGINT
-// or SIGTERM.
+// scan, the daily backup, the daily retention and the investigation runs, the
+// start-up check of the investigator, and the refresh of the company MCP's
+// tools, until SIGINT or SIGTERM.
 // "ops-copilot version" prints its version. "ops-copilot extract <type>
 // <max text bytes>" is the document extraction child of ADR 0008 §5.
 package main
@@ -155,15 +155,15 @@ func main() {
 // after a clean shutdown or "version", 1 for a configuration error, a store
 // that fails to open (including a schema newer than this binary), a
 // notification channel or service setup failure, a job kind registration
-// or recovery failure, a backup setup failure ("backup setup failed"), an
-// upload folder that cannot be set up or swept, webhook tokens that cannot
-// be loaded, a New Relic client that cannot be set up, a company MCP
-// client or proxy that cannot be set up, an
-// investigator endpoint that cannot be set up or listen, an investigator
-// adapter that cannot be made, an investigation run service that cannot be
-// set up or reset at start, an HTTP handler setup failure, a listen error, a
-// server or shutdown error of either listener, a scheduler error or a store
-// close error, 2 for a usage error.
+// or recovery failure, a backup setup failure ("backup setup failed"), a
+// retention setup failure ("retention setup failed"), an upload folder that
+// cannot be set up or swept, webhook tokens that cannot be loaded, a New
+// Relic client that cannot be set up, a company MCP client or proxy that
+// cannot be set up, an investigator endpoint that cannot be set up or
+// listen, an investigator adapter that cannot be made, an investigation run
+// service that cannot be set up or reset at start, an HTTP handler setup
+// failure, a listen error, a server or shutdown error of either listener, a
+// scheduler error or a store close error, 2 for a usage error.
 // A company MCP that cannot be reached is none of them (ADR 0023 decision 4),
 // nor is the lack of an investigator, which logs a warning (ADR 0024
 // decision 3), nor an investigator whose start-up check fails, which is
@@ -171,9 +171,10 @@ func main() {
 //
 // Every job kind is registered before the scheduler's Recover, as
 // jobs.Scheduler.Register and Recover require: the OAuth cleanup,
-// notify.send, cve.scan, platform.backup, doc.extract, then
-// investigation.run once the investigator's endpoint exists. The OAuth
-// cleanup, cve.scan and platform.backup are recurring kinds (ADR 0006 §5).
+// notify.send, cve.scan, platform.backup, platform.retention, doc.extract,
+// then investigation.run once the investigator's endpoint exists. The OAuth
+// cleanup, cve.scan, platform.backup and platform.retention are recurring
+// kinds (ADR 0006 §5).
 // The run service's start-up reset comes after them and before
 // Recover (ADR 0024 §12.6), the document requeue and the upload sweep
 // after Recover.
@@ -272,6 +273,12 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 	// The daily backup registers its platform.backup kind here, before
 	// Recover, so a backup a previous run left is run (ADR 0025 decision 2).
 	if err := backupDeps(cfg, db, sched, logger); err != nil {
+		logStartError(ctx, logger, err)
+		return exitError
+	}
+	// The daily retention registers its platform.retention kind here, before
+	// Recover, so an attempt a previous run left is run (ADR 0032 decision 2).
+	if err := retentionDeps(cfg, db, sched, logger, notifySvc); err != nil {
 		logStartError(ctx, logger, err)
 		return exitError
 	}

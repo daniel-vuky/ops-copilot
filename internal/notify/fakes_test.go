@@ -114,6 +114,8 @@ type fakeRepo struct {
 	loadErr       error
 	channelRows   map[Channel]ChannelRow
 	channelErr    error
+	deleteCalls   [][]int64 // the ids of each DeleteReports
+	deleteErr     error
 }
 
 func newFakeRepo() *fakeRepo {
@@ -216,6 +218,17 @@ func (r *fakeRepo) ChannelState(_ context.Context, ch Channel) (ChannelRow, erro
 		return ChannelRow{}, r.channelErr
 	}
 	return r.channelRows[ch], nil
+}
+
+func (r *fakeRepo) DeleteReports(ctx context.Context, ids []int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls++
+	if !store.InWrite(ctx) {
+		return store.ErrNoWriteTx
+	}
+	r.deleteCalls = append(r.deleteCalls, slices.Clone(ids))
+	return r.deleteErr
 }
 
 func (r *fakeRepo) callCount() int {

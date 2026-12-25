@@ -110,6 +110,15 @@ func TestLoadDefaults(t *testing.T) {
 	if !cfg.ZeroWireEnabled {
 		t.Error("ZeroWireEnabled = false, want true")
 	}
+	if cfg.InvestigationRetentionDays != 90 {
+		t.Errorf("InvestigationRetentionDays = %d, want 90", cfg.InvestigationRetentionDays)
+	}
+	if cfg.WebhookPayloadRetentionDays != 30 {
+		t.Errorf("WebhookPayloadRetentionDays = %d, want 30", cfg.WebhookPayloadRetentionDays)
+	}
+	if cfg.TokenRetentionDays != 30 {
+		t.Errorf("TokenRetentionDays = %d, want 30", cfg.TokenRetentionDays)
+	}
 }
 
 func TestLoadPublicURLAccepted(t *testing.T) {
@@ -381,7 +390,7 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 			prefixes: []string{"PUBLIC_URL: ", "DISPLAY_TZ: ", "LOG_LEVEL: "},
 		},
 		{
-			name: "all twenty-eight bad",
+			name: "all thirty-one bad",
 			env: map[string]string{
 				"PUBLIC_URL":            "http://ops.example.test",
 				"DISPLAY_TZ":            "Nope/Zone",
@@ -413,6 +422,10 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 				"COMPANY_MCP_TOKEN":       "short-token",
 				"COMPANY_MCP_TOOLS":       "read.file",
 				"COMPANY_MCP_REPO_ARG":    "repo.name",
+
+				"INVESTIGATION_RETENTION_DAYS":   "3651",
+				"WEBHOOK_PAYLOAD_RETENTION_DAYS": "030",
+				"TOKEN_RETENTION_DAYS":           "30d",
 			},
 			prefixes: []string{
 				"PUBLIC_URL: ", "DISPLAY_TZ: ", "LISTEN_ADDR: ", "LOG_LEVEL: ", "DATA_DIR: ",
@@ -422,8 +435,17 @@ func TestLoadJoinsAllErrorsInOrder(t *testing.T) {
 				"SMTP_PORT: ", "SMTP_PASSWORD: ", "SMTP_FROM: ", "GOOGLE_CHAT_WEBHOOK_URL: ",
 				"ZERO_WIRE_ENABLED: ", "NEW_RELIC_USER_API_KEY: ", "NEW_RELIC_ACCOUNT_ID: ",
 				"NEW_RELIC_REGION: ", "COMPANY_MCP_URL: ", "COMPANY_MCP_TOKEN: ", "COMPANY_MCP_TOOLS: ",
-				"COMPANY_MCP_REPO_ARG: ",
+				"COMPANY_MCP_REPO_ARG: ", "INVESTIGATION_RETENTION_DAYS: ",
+				"WEBHOOK_PAYLOAD_RETENTION_DAYS: ", "TOKEN_RETENTION_DAYS: ",
 			},
+		},
+		{
+			name: "retention after the investigation limits",
+			env: map[string]string{
+				"INVESTIGATION_MAX_MINUTES":    "61",
+				"INVESTIGATION_RETENTION_DAYS": "3651",
+			},
+			prefixes: []string{"INVESTIGATION_MAX_MINUTES: ", "INVESTIGATION_RETENTION_DAYS: "},
 		},
 	}
 	for _, tt := range tests {
@@ -491,6 +513,7 @@ func TestLogAttrs(t *testing.T) {
 		"email_configured", "chat_configured", "zero_wire_enabled", "new_relic_configured",
 		"company_mcp_configured", "company_mcp_tools",
 		"investigator", "model", "investigation_concurrency",
+		"investigation_retention_days", "webhook_payload_retention_days", "token_retention_days",
 	}
 	if strings.Join(keys, ",") != strings.Join(want, ",") {
 		t.Errorf("keys = %v, want %v", keys, want)
@@ -517,6 +540,10 @@ func TestLogAttrs(t *testing.T) {
 		"investigator":              "off",
 		"model":                     "claude-opus-5-5",
 		"investigation_concurrency": "2",
+
+		"investigation_retention_days":   "90",
+		"webhook_payload_retention_days": "30",
+		"token_retention_days":           "30",
 	}
 	for k, v := range wantValues {
 		if got[k] != v {

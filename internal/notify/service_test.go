@@ -342,6 +342,46 @@ func TestQueueReturnsEnqueueError(t *testing.T) {
 	}
 }
 
+func TestDeleteReports(t *testing.T) {
+	t.Parallel()
+	errDelete := errors.New("disk full")
+	for _, tt := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "deleted"},
+		{name: "repository error", err: errDelete, want: "notify: delete reports: disk full"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t, false, false)
+			e.repo.deleteErr = tt.err
+			err := inTx(t, e.tx, func(ctx context.Context) error {
+				return e.svc.DeleteReports(ctx, []int64{4, 9})
+			})
+			if !errors.Is(err, tt.err) || (err != nil && err.Error() != tt.want) {
+				t.Errorf("DeleteReports = %v, want %q wrapping the cause", err, tt.want)
+			}
+			if got := e.repo.deleteCalls; len(got) != 1 || !slices.Equal(got[0], []int64{4, 9}) {
+				t.Errorf("repository calls = %v, want one with 4 and 9", got)
+			}
+			// The caller's Write is the only one.
+			if writes, _ := e.tx.counts(); writes != 1 {
+				t.Errorf("Writes = %d, want 1", writes)
+			}
+		})
+	}
+}
+
+func TestDeleteReportsOutsideWrite(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, false, false)
+	if err := e.svc.DeleteReports(t.Context(), []int64{4}); !errors.Is(err, store.ErrNoWriteTx) {
+		t.Errorf("DeleteReports = %v, want store.ErrNoWriteTx", err)
+	}
+}
+
 // newSchedulerEnv returns an env whose Jobs is a real jobs.Scheduler on a
 // fakeJobStore, so the unique key Enqueue receives can be read back.
 func newSchedulerEnv(t *testing.T, email, chat bool) (*env, *fakeJobStore) {

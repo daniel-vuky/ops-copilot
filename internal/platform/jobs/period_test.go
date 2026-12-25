@@ -61,3 +61,35 @@ func TestNextRun(t *testing.T) {
 		t.Error("NextRun(non-recurring kind) ok = true, want false")
 	}
 }
+
+func TestDailyOffset(t *testing.T) {
+	t.Parallel()
+	const now = "2026-11-28T10:30:00Z"
+	tests := []struct {
+		zone  string
+		now   string
+		start time.Duration
+		want  time.Duration
+	}{
+		{zone: "Asia/Ho_Chi_Minh", now: now, start: 2 * time.Hour, want: 19 * time.Hour},
+		{zone: "Asia/Ho_Chi_Minh", now: now, start: 3 * time.Hour, want: 20 * time.Hour},
+		{zone: "Asia/Ho_Chi_Minh", now: now, start: 6 * time.Hour, want: 23 * time.Hour},
+		{zone: "UTC", now: now, start: 2 * time.Hour, want: 2 * time.Hour},
+		{zone: "America/New_York", now: "2026-01-15T10:30:00Z", start: 3 * time.Hour, want: 8 * time.Hour},
+		{zone: "America/New_York", now: "2026-07-15T10:30:00Z", start: 3 * time.Hour, want: 7 * time.Hour},
+		{zone: "Asia/Kolkata", now: now, start: 2 * time.Hour, want: 20*time.Hour + 30*time.Minute},
+	}
+	for _, tt := range tests {
+		loc, err := time.LoadLocation(tt.zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := DailyOffset(mustTime(t, tt.now), loc, tt.start)
+		if got != tt.want {
+			t.Errorf("DailyOffset(%s, %s, %v) = %v, want %v", tt.now, tt.zone, tt.start, got, tt.want)
+		}
+		if got < 0 || got >= 24*time.Hour {
+			t.Errorf("DailyOffset(%s, %s, %v) = %v, want it in [0, 24h)", tt.now, tt.zone, tt.start, got)
+		}
+	}
+}

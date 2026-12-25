@@ -80,7 +80,7 @@ df -h "${DATA_DIR:?}"
 
    The binary recreates `.tmp/`.
 
-5. Start the container.
+5. Start the container. If you restore to get back what retention deleted, first set the longer period and start the container with `docker compose up -d` instead, as described in [After a restore](#after-a-restore).
 
    ```sh
    docker start <container>
@@ -93,6 +93,7 @@ df -h "${DATA_DIR:?}"
 - On a host set up by `install.sh`, start the timer again once the container answers `/healthz`: `systemctl start ops-copilot-update.timer`.
 - The backup's name time is its period start, not the moment of the snapshot. The snapshot can be later (a host that was down at 03:00, a retried run), so changes made after the name time may be in it.
 - Jobs that were queued in the backup run again, so a notification may be sent twice.
+- Retention deletes from the restored database again whatever is older than its period ([ADR 0032](decisions/0032-set-conventions-for-retention.md)): right after the first start, or at the next 02:00 `DISPLAY_TZ` when the backup already holds the current day's run. To keep the rows you want back, set their period in `ops-copilot.env` **before you start the container**, to more days than the rows are old: `INVESTIGATION_RETENTION_DAYS`, `WEBHOOK_PAYLOAD_RETENTION_DAYS` or `TOKEN_RETENTION_DAYS`. `docker start` does not read that file again, so in step 5 run `cd /opt/ops-copilot && docker compose up -d` instead.
 - Revocations made after the backup must be made again: sessions, OAuth tokens and API keys revoked since then are valid again ([ADR 0005](decisions/0005-set-conventions-for-the-sqlite-store.md), Consequences). Revoke them again.
 - A backup with a schema newer than the image is refused at start ([ADR 0001](decisions/0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) §3). Run the image that wrote the backup, or a newer one.
 - A document uploaded while the backup ran may have no file in it ([ADR 0025](decisions/0025-set-conventions-for-daily-backups.md), Consequences). Opening that document fails; upload it again.
