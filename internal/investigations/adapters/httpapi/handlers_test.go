@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -28,7 +29,7 @@ var apiMember = auth.Principal{Email: "mia@example.org", Name: "Mia Example", Ro
 // can tell that the error text never reaches a log line.
 const faultMarker = "row-text-that-must-not-be-logged"
 
-// rerunCall and stopCall record one call to the fake Runs.
+// rerunCall, stopCall and resendCall record one call to the fake Runs.
 type rerunCall struct {
 	investigationID int64
 	email           string
@@ -40,15 +41,22 @@ type stopCall struct {
 	email           string
 }
 
+type resendCall struct {
+	investigationID int64
+	number          int
+	email           string
+}
+
 // fakeRuns is the Runs of these tests: it records each call and answers
 // run and err. Like the real RunService, it refuses an empty email with a
-// fixed error that is neither ErrNotFound nor ErrConflict.
+// fixed error that is none of its sentinels.
 type fakeRuns struct {
-	mu     sync.Mutex
-	run    investigations.Run
-	err    error
-	reruns []rerunCall
-	stops  []stopCall
+	mu      sync.Mutex
+	run     investigations.Run
+	err     error
+	reruns  []rerunCall
+	stops   []stopCall
+	resends []resendCall
 }
 
 func (f *fakeRuns) Rerun(_ context.Context, investigationID int64, email string) (investigations.Run, error) {
@@ -75,6 +83,25 @@ func (f *fakeRuns) Stop(_ context.Context, investigationID int64, number int, em
 		return investigations.Run{}, f.err
 	}
 	return f.run, nil
+}
+
+func (f *fakeRuns) Resend(_ context.Context, investigationID int64, number int, email string) (investigations.Run, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resends = append(f.resends, resendCall{investigationID: investigationID, number: number, email: email})
+	if email == "" {
+		return investigations.Run{}, errors.New("investigations: resend report: no member email")
+	}
+	if f.err != nil {
+		return investigations.Run{}, f.err
+	}
+	return f.run, nil
+}
+
+func (f *fakeRuns) resendCalls() []resendCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]resendCall(nil), f.resends...)
 }
 
 func (f *fakeRuns) calls() ([]rerunCall, []stopCall) {
@@ -528,6 +555,127 @@ func TestNoPrincipal(t *testing.T) {
 		noEmail := auth.Principal{Name: "No Email", Role: auth.RoleMember}
 		for _, path := range paths {
 			wantError(t, e.post(path, &noEmail), http.StatusInternalServerError, "internal")
+		}
+	})
+}
+
+// TestResendRoute: POST .../runs/{number}/resend answers as ADR 0030 §6
+// sets out.
+func TestResendRoute(t *testing.T) {
+	const path = "/api/investigations/7/runs/2/resend"
+
+	t.Run("accepted, body unread", func(t *testing.T) {
+		e := newEnv(t)
+		e.runs.run = investigations.Run{
+			ID: 41, InvestigationID: 7, Number: 2, State: investigations.RunReported,
+		}
+		body := &unreadBody{r: strings.NewReader(`{"number": 9, "email": "other@example.org"} not json`)}
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.Body = body
+		req.ContentLength = 40
+		req.Header.Set("Content-Type", "application/json")
+		wantRun(t, e.serve(req, &apiMember), `{"run":{"id":41,"number":2,"state":"reported"}}`)
+		if body.wasRead() {
+			t.Fatal("the handler read the body")
+		}
+		want := resendCall{investigationID: 7, number: 2, email: apiMember.Email}
+		if got := e.runs.resendCalls(); len(got) != 1 || got[0] != want {
+			t.Fatalf("Resend calls = %+v, want one with %+v", got, want)
+		}
+		if reruns, stops := e.runs.calls(); len(reruns)+len(stops) != 0 {
+			t.Fatalf("other calls = %+v %+v, want none", reruns, stops)
+		}
+		// The service writes the info line, not the route.
+		wantNoLog(t, e.logs)
+	})
+
+	for _, tc := range []struct {
+		name    string
+		err     error
+		message string
+	}{
+		{"not the latest finished run", investigations.ErrNotResendable,
+			"only the latest finished run with a report can be resent"},
+		{"a send pending", investigations.ErrSendPending,
+			"this report is still being sent; resend it once the current sends have ended"},
+		{"no channel", investigations.ErrNoChannel,
+			"nobody would get this report: no channel is configured, or the project has no recipients"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.runs.err = fmt.Errorf("investigations: resend the report of run 2 of investigation 7: %w", tc.err)
+			body := wantError(t, e.post(path, &apiMember), http.StatusConflict, "duplicate")
+			if body.Error.Message != tc.message {
+				t.Fatalf("message = %q, want %q", body.Error.Message, tc.message)
+			}
+			wantNoLog(t, e.logs)
+		})
+	}
+
+	t.Run("not found", func(t *testing.T) {
+		e := newEnv(t)
+		e.runs.err = fmt.Errorf("investigations: resend the report of run 4 of investigation 8: %w", investigations.ErrNotFound)
+		unknown := e.post("/api/investigations/8/runs/4/resend", &apiMember)
+		wantError(t, unknown, http.StatusNotFound, "not_found")
+		want := unknown.Body.String()
+		for _, id := range badIDs {
+			for _, bad := range []string{
+				"/api/investigations/" + id + "/runs/4/resend",
+				"/api/investigations/8/runs/" + id + "/resend",
+			} {
+				rec := e.post(bad, &apiMember)
+				wantError(t, rec, http.StatusNotFound, "not_found")
+				if rec.Body.String() != want {
+					t.Fatalf("path %q: body %s, want the unknown run's %s", bad, rec.Body.String(), want)
+				}
+			}
+		}
+		if got := e.runs.resendCalls(); len(got) != 1 {
+			t.Fatalf("Resend calls = %+v, want only the unknown run's", got)
+		}
+		wantNoLog(t, e.logs)
+	})
+
+	t.Run("only POST", func(t *testing.T) {
+		e := newEnv(t)
+		rec := e.serve(httptest.NewRequest(http.MethodGet, path, nil), &apiMember)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("status = %d, want 405", rec.Code)
+		}
+		if got := e.runs.resendCalls(); len(got) != 0 {
+			t.Fatalf("Resend calls = %+v, want none", got)
+		}
+	})
+
+	t.Run("fault", func(t *testing.T) {
+		e := newEnv(t)
+		e.runs.err = fmt.Errorf("investigations: wrapped: %w",
+			errors.New("store failed: "+faultMarker+" "+apiMember.Email))
+		body := wantError(t, e.post(path+"?note=private-query", &apiMember), http.StatusInternalServerError, "internal")
+		if body.Error.Message != "internal error" {
+			t.Fatalf("message = %q, want the fixed one", body.Error.Message)
+		}
+		lines := logLines(t, e.logs)
+		if len(lines) != 1 {
+			t.Fatalf("log = %s, want one line", e.logs.String())
+		}
+		delete(lines[0], "time")
+		want := map[string]any{
+			"level": "ERROR", "msg": "investigations: run request failed", "op": "resend",
+			"investigation_id": float64(7), "number": float64(2),
+			"class": "other", "cause": "*errors.errorString", "request_id": "req-test-1",
+		}
+		// The whole line: no error text, email, path or query in it.
+		if !reflect.DeepEqual(lines[0], want) {
+			t.Fatalf("log line = %v, want %v", lines[0], want)
+		}
+	})
+
+	t.Run("no Principal", func(t *testing.T) {
+		e := newEnv(t)
+		wantError(t, e.post(path, nil), http.StatusInternalServerError, "internal")
+		if got := e.runs.resendCalls(); len(got) != 0 {
+			t.Fatalf("Resend calls = %+v, want none without a Principal", got)
 		}
 	})
 }

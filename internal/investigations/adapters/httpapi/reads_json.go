@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/daniel-vuky/ops-copilot/internal/investigations"
+	"github.com/daniel-vuky/ops-copilot/internal/notify"
 )
 
 // modeOff is the investigator mode of a binary with no adapter for
@@ -112,6 +113,33 @@ type stepPreviewJSON struct {
 	AnswerMore    bool `json:"answer_more"`
 }
 
+// skippedJSON is a recipient a send left out, and why.
+type skippedJSON struct {
+	Email  string `json:"email"`
+	Reason string `json:"reason"`
+}
+
+// channelJSON is the delivery of a report on one channel (ADR 0030 §7).
+// Target is null when the channel is not configured, At while the state is
+// waiting and with no send.
+type channelJSON struct {
+	Channel    string        `json:"channel"`
+	Target     *string       `json:"target"`
+	Recipients []string      `json:"recipients"`
+	Skipped    []skippedJSON `json:"skipped"`
+	State      string        `json:"state"`
+	Attempts   int           `json:"attempts"`
+	At         *string       `json:"at"`
+}
+
+// deliveryJSON is the latest delivery of the selected run's report.
+// RequestedBy and RequestedAt are null for the automatic send and for none.
+type deliveryJSON struct {
+	RequestedBy *string       `json:"requested_by"`
+	RequestedAt *string       `json:"requested_at"`
+	Channels    []channelJSON `json:"channels"`
+}
+
 // runDetailJSON is the selected run of a detail.
 type runDetailJSON struct {
 	runSummaryJSON
@@ -119,6 +147,7 @@ type runDetailJSON struct {
 	Report       reportJSON        `json:"report"`
 	StepsOmitted int               `json:"steps_omitted"`
 	Steps        []stepPreviewJSON `json:"steps"`
+	Delivery     deliveryJSON      `json:"delivery"`
 }
 
 // documentJSON is a document the selected run's report cites.
@@ -128,7 +157,8 @@ type documentJSON struct {
 	Deleted bool   `json:"deleted"`
 }
 
-// detailBody is the answer of GET /api/investigations/{id}.
+// detailBody is the answer of GET /api/investigations/{id}. ResendRun is
+// null when no run can be resent (ADR 0030 §7).
 type detailBody struct {
 	DisplayTZ     string            `json:"display_tz"`
 	Investigator  investigatorJSON  `json:"investigator"`
@@ -136,6 +166,7 @@ type detailBody struct {
 	Investigation investigationJSON `json:"investigation"`
 	Runs          []runSummaryJSON  `json:"runs"`
 	RunsTotal     int64             `json:"runs_total"`
+	ResendRun     *int              `json:"resend_run"`
 	Run           *runDetailJSON    `json:"run"`
 	Documents     []documentJSON    `json:"documents"`
 }
@@ -203,11 +234,14 @@ func toDetail(d investigations.Detail, screen ScreenSettings) detailBody {
 	if out.Investigator.Mode == "" {
 		out.Investigator.Mode = modeOff
 	}
+	if d.ResendRun != 0 {
+		out.ResendRun = &d.ResendRun
+	}
 	for _, r := range d.Runs {
 		out.Runs = append(out.Runs, toRunSummary(r))
 	}
 	if d.Run != nil {
-		out.Run = toRunDetail(*d.Run)
+		out.Run = toRunDetail(*d.Run, screen.Channels)
 	}
 	for _, doc := range d.Documents {
 		out.Documents = append(out.Documents, documentJSON{ID: doc.ID, Name: doc.Name, Deleted: doc.Deleted})
@@ -231,8 +265,9 @@ func toRunSummary(r investigations.RunSummary) runSummaryJSON {
 	}
 }
 
-// toRunDetail returns the JSON form of r, its steps never nil.
-func toRunDetail(r investigations.RunView) *runDetailJSON {
+// toRunDetail returns the JSON form of r under the configured channels, its
+// steps never nil.
+func toRunDetail(r investigations.RunView, channels []notify.ChannelTarget) *runDetailJSON {
 	out := &runDetailJSON{
 		runSummaryJSON: toRunSummary(r.RunSummary),
 		Spend: spendJSON{
@@ -248,12 +283,40 @@ func toRunDetail(r investigations.RunView) *runDetailJSON {
 		},
 		StepsOmitted: r.StepsOmitted,
 		Steps:        make([]stepPreviewJSON, 0, len(r.Steps)),
+		Delivery:     toDelivery(r.State, r.Delivery, channels),
 	}
 	for _, s := range r.Steps {
 		out.Steps = append(out.Steps, stepPreviewJSON{
 			stepJSON:      toStep(s),
 			ArgumentsMore: s.ArgumentsMore,
 			AnswerMore:    s.AnswerMore,
+		})
+	}
+	return out
+}
+
+// toDelivery returns the JSON form of d, the delivery of a run in state run,
+// with every channel and no nil list (ADR 0030 §7).
+func toDelivery(run investigations.RunState, d investigations.DeliveryView, channels []notify.ChannelTarget) deliveryJSON {
+	states := investigations.ChannelDeliveries(run, d, channels)
+	out := deliveryJSON{
+		RequestedBy: optText(d.RequestedBy),
+		RequestedAt: optTime(d.RequestedAt),
+		Channels:    make([]channelJSON, 0, len(states)),
+	}
+	for _, c := range states {
+		skipped := make([]skippedJSON, 0, len(c.Skipped))
+		for _, s := range c.Skipped {
+			skipped = append(skipped, skippedJSON{Email: s.Email, Reason: s.Reason})
+		}
+		out.Channels = append(out.Channels, channelJSON{
+			Channel:    string(c.Channel),
+			Target:     optText(c.Target),
+			Recipients: c.Recipients,
+			Skipped:    skipped,
+			State:      string(c.State),
+			Attempts:   c.Attempts,
+			At:         optTime(c.At),
 		})
 	}
 	return out

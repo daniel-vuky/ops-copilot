@@ -17,6 +17,7 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/auth"
 	"github.com/daniel-vuky/ops-copilot/internal/investigations"
 	"github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/httpapi"
+	"github.com/daniel-vuky/ops-copilot/internal/notify"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/logging"
 )
 
@@ -254,11 +255,18 @@ func TestDetailAnswer(t *testing.T) {
 		StoppedBy: "lan@example.org", StopRequestedAt: ptr(at(2, 33)), CreatedAt: at(2, 31),
 	}
 	t.Run("full", func(t *testing.T) {
-		e := newReadEnv(t, testScreen)
+		// Run 2's report, resent by a member: sent by email to all but one
+		// recipient, still retrying on Chat.
+		screen := testScreen
+		screen.Channels = []notify.ChannelTarget{
+			{Channel: notify.Email, Target: "smtp.example.test:587 · ops@example.test"},
+			{Channel: notify.Chat, Target: "space AAAA"},
+		}
+		e := newReadEnv(t, screen)
 		e.reads.detail = investigations.Detail{
 			Investigation: testSummary(), IncidentRef: "12345", LastEventAt: at(2, 40),
 			AlertResolvedAt: ptr(at(3, 0)), MoreAlerts: 2,
-			Runs: []investigations.RunSummary{failed, stopped}, RunsTotal: 2,
+			Runs: []investigations.RunSummary{failed, stopped}, RunsTotal: 2, ResendRun: 2,
 			Run: &investigations.RunView{
 				RunSummary: failed,
 				Spend:      investigations.Spend{Tokens: 133412, Turns: 24, Running: 10 * time.Minute},
@@ -276,6 +284,16 @@ func TestDetailAnswer(t *testing.T) {
 					Arguments: `{"id":14}`, ArgumentsMore: true, Outcome: "error",
 					Duration: 5 * time.Millisecond, CalledAt: at(2, 43),
 				}},
+				Delivery: investigations.DeliveryView{
+					RequestedBy: "lan@example.org", RequestedAt: ptr(at(3, 10)),
+					Sends: []investigations.SendView{{
+						Channel: notify.Email, Recipients: []string{"mia@example.org", "gone@example.org"},
+						Skipped: []notify.Skipped{{Email: "gone@example.org", Reason: notify.ReasonNotAllowed}},
+						State:   notify.StateSent, Attempts: 1, UpdatedAt: at(3, 11),
+					}, {
+						Channel: notify.Chat, State: notify.StateRetrying, Attempts: 2, UpdatedAt: at(3, 12),
+					}},
+				},
 			},
 			Documents: []investigations.DocRef{
 				{ID: 14, Name: "Payment gateway timeouts.md", Deleted: true},
@@ -304,6 +322,7 @@ func TestDetailAnswer(t *testing.T) {
 				 "created_at": "2026-11-27T02:31:00Z", "started_at": null, "finished_at": null}
 			],
 			"runs_total": 2,
+			"resend_run": 2,
 			"run": {
 				"number": 2, "origin": "rerun", "requested_by": "mia@example.org", "state": "failed",
 				"end_reason": "budget_time", "stopped_by": null, "stop_requested_at": null,
@@ -322,7 +341,18 @@ func TestDetailAnswer(t *testing.T) {
 					 "arguments": "{\"id\":14}", "arguments_more": true,
 					 "outcome": "error", "answer": "", "answer_more": false,
 					 "duration_ms": 5, "called_at": "2026-11-27T02:43:00Z"}
-				]
+				],
+				"delivery": {
+					"requested_by": "lan@example.org", "requested_at": "2026-11-27T03:10:00Z",
+					"channels": [
+						{"channel": "email", "target": "smtp.example.test:587 · ops@example.test",
+						 "recipients": ["mia@example.org", "gone@example.org"],
+						 "skipped": [{"email": "gone@example.org", "reason": "not_allowed"}],
+						 "state": "sent", "attempts": 1, "at": "2026-11-27T03:11:00Z"},
+						{"channel": "chat", "target": "space AAAA", "recipients": [], "skipped": [],
+						 "state": "retrying", "attempts": 2, "at": "2026-11-27T03:12:00Z"}
+					]
+				}
 			},
 			"documents": [
 				{"id": 14, "name": "Payment gateway timeouts.md", "deleted": true},
@@ -331,7 +361,8 @@ func TestDetailAnswer(t *testing.T) {
 		}`)
 	})
 	t.Run("run without a report", func(t *testing.T) {
-		// Every nil slice answers [], and every unset text null.
+		// Every nil slice answers [], and every unset text null. The server
+		// has no channel and the run no delivery.
 		e := newReadEnv(t, testScreen)
 		inv := testSummary()
 		inv.State, inv.LatestRun = investigations.RunQueued, 1
@@ -355,6 +386,7 @@ func TestDetailAnswer(t *testing.T) {
 			},
 			"runs": [],
 			"runs_total": 1,
+			"resend_run": null,
 			"run": {
 				"number": 1, "origin": "alert", "requested_by": null, "state": "queued",
 				"end_reason": null, "stopped_by": null, "stop_requested_at": null,
@@ -362,7 +394,16 @@ func TestDetailAnswer(t *testing.T) {
 				"spend": {"tokens": 0, "turns": 0, "running_ms": 0},
 				"report": {"summary": null, "finding": null, "fix": null, "fix_kind": null},
 				"steps_omitted": 0,
-				"steps": []
+				"steps": [],
+				"delivery": {
+					"requested_by": null, "requested_at": null,
+					"channels": [
+						{"channel": "email", "target": null, "recipients": [], "skipped": [],
+						 "state": "not_configured", "attempts": 0, "at": null},
+						{"channel": "chat", "target": null, "recipients": [], "skipped": [],
+						 "state": "not_configured", "attempts": 0, "at": null}
+					]
+				}
 			},
 			"documents": []
 		}`)
@@ -387,6 +428,7 @@ func TestDetailAnswer(t *testing.T) {
 			},
 			"runs": [],
 			"runs_total": 0,
+			"resend_run": null,
 			"run": null,
 			"documents": []
 		}`)

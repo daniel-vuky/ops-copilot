@@ -6,13 +6,15 @@ import (
 	"net/http"
 
 	"github.com/daniel-vuky/ops-copilot/internal/investigations"
+	"github.com/daniel-vuky/ops-copilot/internal/notify"
 )
 
-// Route patterns of the investigation runs API (ADR 0024 §9, §10) and of
-// the Investigations screen's reads (ADR 0027 decisions 3 to 5).
+// Route patterns of the investigation runs API (ADR 0024 §9, §10; ADR 0030
+// §6) and of the Investigations screen's reads (ADR 0027 decisions 3 to 5).
 const (
-	rerunPattern = "POST /api/investigations/{id}/runs"
-	stopPattern  = "POST /api/investigations/{id}/runs/{number}/stop"
+	rerunPattern  = "POST /api/investigations/{id}/runs"
+	stopPattern   = "POST /api/investigations/{id}/runs/{number}/stop"
+	resendPattern = "POST /api/investigations/{id}/runs/{number}/resend"
 
 	listPattern   = "GET /api/investigations"
 	detailPattern = "GET /api/investigations/{id}"
@@ -27,11 +29,14 @@ type APIMux interface {
 
 // Runs is the part of investigations.RunService the routes call. Each
 // method does its work in one Write and fails with an error wrapping
-// investigations.ErrNotFound or investigations.ErrConflict when the
-// investigation or run is unknown or in the wrong state.
+// investigations.ErrNotFound when the investigation or run is unknown.
+// Rerun and Stop fail with one wrapping investigations.ErrConflict when it
+// is in the wrong state; Resend with one wrapping
+// investigations.ErrNotResendable, ErrSendPending or ErrNoChannel.
 type Runs interface {
 	Rerun(ctx context.Context, investigationID int64, email string) (investigations.Run, error)
 	Stop(ctx context.Context, investigationID int64, number int, email string) (investigations.Run, error)
+	Resend(ctx context.Context, investigationID int64, number int, email string) (investigations.Run, error)
 }
 
 // Register mounts the investigation runs API on h, behind its guard (ADR
@@ -55,6 +60,14 @@ type Runs interface {
 //
 //	{"run": {"id": 41, "number": 2, "state": "stopped"}}
 //
+// # POST /api/investigations/{id}/runs/{number}/resend
+//
+// Sends the report of run {number} again, to the project's current
+// recipients and the Chat space (ADR 0030 §6). Only the latest finished run
+// with a report can be resent. 202 with the run, which does not change.
+//
+//	{"run": {"id": 41, "number": 2, "state": "reported"}}
+//
 // # Errors
 //
 // The envelope of ADR 0007 §6 with the codes of ADR 0024 §14, no new code:
@@ -64,7 +77,10 @@ type Runs interface {
 //     the same bytes for each route.
 //   - 405 method_not_allowed: any method but POST (from the mux).
 //   - 409 duplicate: run again while the latest run is queued or
-//     investigating; stop on a run that is neither (ADR 0012 §8).
+//     investigating; stop on a run that is neither (ADR 0012 §8); resend
+//     of a run that is not the latest finished one with a report, while a
+//     send of it is pending, or when no channel would get it, each with its
+//     own message (ADR 0030 §6).
 //   - 500 internal: anything else, logged with the ids only.
 //
 // Register panics when runs or logger is nil.
@@ -78,6 +94,7 @@ func Register(h APIMux, runs Runs, logger *slog.Logger) {
 	hs := &handlers{runs: runs, log: logger}
 	h.HandleAPI(rerunPattern, http.HandlerFunc(hs.rerun))
 	h.HandleAPI(stopPattern, http.HandlerFunc(hs.stop))
+	h.HandleAPI(resendPattern, http.HandlerFunc(hs.resend))
 }
 
 // ScreenSettings is what the Investigations screen shows of the server's
@@ -93,6 +110,10 @@ type ScreenSettings struct {
 	Budget investigations.Budget
 	// DisplayTZ is DISPLAY_TZ, answered in every 200.
 	DisplayTZ string
+	// Channels are the configured notification channels with their
+	// non-secret targets, which the delivery of a run shows (ADR 0030 §7).
+	// Empty means none is configured.
+	Channels []notify.ChannelTarget
 }
 
 // RegisterScreen mounts the reads of the Investigations screen on h, behind
@@ -122,7 +143,11 @@ type ScreenSettings struct {
 //
 // One investigation, its newest runs and the run numbered run, by default
 // the latest (ADR 0027 decision 4). run is null when the investigation has
-// none or no run has that number. Its steps are previews.
+// none or no run has that number. Its steps are previews. resend_run is the
+// number of the run whose report can be resent, null when there is none.
+// delivery is the latest send of the shown run's report, always with both
+// channels, email then chat (ADR 0030 §7); requested_by and requested_at
+// are null for the automatic send and for none.
 //
 //	{"display_tz": "…", "investigator": {"mode": "cli", "model": "…"},
 //	 "budget": {"tokens": 200000, "turns": 30, "minutes": 10},
@@ -132,14 +157,20 @@ type ScreenSettings struct {
 //	   "state": "failed", "end_reason": "budget_time", "stopped_by": null,
 //	   "stop_requested_at": null, "created_at": "…", "started_at": "…",
 //	   "finished_at": "…"}],
-//	 "runs_total": 2,
+//	 "runs_total": 2, "resend_run": 2,
 //	 "run": {…, "spend": {"tokens": 133412, "turns": 24, "running_ms": 600000},
 //	   "report": {"summary": "…", "finding": "…", "fix": null, "fix_kind": null},
 //	   "steps_omitted": 0,
 //	   "steps": [{"id": 9031, "seq": 1, "tool": "newrelic_nrql",
 //	     "source": "newrelic", "arguments": "…", "arguments_more": false,
 //	     "outcome": "ok", "answer": "…", "answer_more": true,
-//	     "duration_ms": 1830, "called_at": "…"}]},
+//	     "duration_ms": 1830, "called_at": "…"}],
+//	   "delivery": {"requested_by": null, "requested_at": null, "channels": [
+//	     {"channel": "email", "target": "…", "recipients": ["…"],
+//	      "skipped": [{"email": "…", "reason": "not_allowed"}],
+//	      "state": "sent", "attempts": 1, "at": "…"},
+//	     {"channel": "chat", "target": null, "recipients": [], "skipped": [],
+//	      "state": "not_configured", "attempts": 0, "at": null}]}},
 //	 "documents": [{"id": 14, "name": "…", "deleted": true}]}
 //
 // # GET /api/investigations/{id}/runs/{number}/steps/{seq}
