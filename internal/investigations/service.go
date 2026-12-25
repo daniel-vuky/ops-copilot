@@ -68,18 +68,22 @@ type RunServiceDeps struct {
 	// required.
 	Investigations Repository
 	Runs           RunRepository
+	// Deliveries keeps the sends of the runs' reports (ADR 0030 §5);
+	// required.
+	Deliveries DeliveryRepository
 	// Tx runs the Writes the repositories write in (ADR 0005 §2);
 	// required.
 	Tx store.Transactor
 	// Jobs queues, cancels and stops the run jobs; required.
 	Jobs RunJobs
-	// Notify queues the queue_full notification and the notices to the
-	// admins; required.
+	// Notify queues the queue_full and report notifications and the notices
+	// to the admins; required.
 	Notify NotificationQueue
 	// Admins is ADMIN_EMAILS, the recipients of the notices to the admins
 	// (ADR 0029 decision 8).
 	Admins []string
-	// Projects names the project of a queue_full notification; required.
+	// Projects names the project of a queue_full or report notification and
+	// gives its recipients; required.
 	Projects ProjectNames
 	// Clock stamps every stored time; nil means clock.System.
 	Clock clock.Clock
@@ -106,6 +110,7 @@ type RunServiceDeps struct {
 type RunService struct {
 	investigations Repository
 	runs           RunRepository
+	deliveries     DeliveryRepository
 	tx             store.Transactor
 	jobs           RunJobs
 	notify         NotificationQueue
@@ -137,6 +142,8 @@ func NewRunService(d RunServiceDeps) (*RunService, error) {
 		return nil, errors.New("investigations: run service: nil investigation repository")
 	case d.Runs == nil:
 		return nil, errors.New("investigations: run service: nil run repository")
+	case d.Deliveries == nil:
+		return nil, errors.New("investigations: run service: nil delivery repository")
 	case d.Tx == nil:
 		return nil, errors.New("investigations: run service: nil transactor")
 	case d.Jobs == nil:
@@ -164,6 +171,7 @@ func NewRunService(d RunServiceDeps) (*RunService, error) {
 	return &RunService{
 		investigations: d.Investigations,
 		runs:           d.Runs,
+		deliveries:     d.Deliveries,
 		tx:             d.Tx,
 		jobs:           d.Jobs,
 		notify:         d.Notify,
@@ -202,8 +210,10 @@ func (s *RunService) Kind() jobs.Kind {
 // scheduler's Write and moves a run that is not final: to stopped for a
 // cancelled job or a run with a stop request, keeping its provisional
 // finding under the stopped summary, else to failed with
-// investigator_failed and every report column cleared. A payload it
-// cannot read or a missing run changes nothing. It logs nothing.
+// investigator_failed and every report column cleared, whose report
+// notification it queues (ADR 0030 §4). A payload it cannot read or a
+// missing run changes nothing. It logs nothing, not even that the queue
+// refused the notification.
 func (s *RunService) onFailed(ctx context.Context, job jobs.Job, reason jobs.Reason, _ string) error {
 	id, err := decodeRunPayload(job.Payload)
 	if err != nil {
@@ -222,7 +232,17 @@ func (s *RunService) onFailed(ctx context.Context, job jobs.Job, reason jobs.Rea
 	if reason == jobs.ReasonCancelled || run.StopRequestedAt != nil {
 		f = Finish{State: RunStopped, At: f.At, BudgetSummary: SummaryStopped}
 	}
-	if _, err := s.runs.Finish(ctx, id, f); err != nil {
+	finished, err := s.runs.Finish(ctx, id, f)
+	if err != nil {
+		return fmt.Errorf("investigations: failure hook of run %d: %w", id, err)
+	}
+	if !finished {
+		return nil
+	}
+	if run, err = s.loadRun(ctx, id); err != nil {
+		return fmt.Errorf("investigations: failure hook of run %d: %w", id, err)
+	}
+	if _, err := s.queueRunReport(ctx, run); err != nil {
 		return fmt.Errorf("investigations: failure hook of run %d: %w", id, err)
 	}
 	return nil

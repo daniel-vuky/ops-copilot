@@ -68,13 +68,14 @@ func runBudget(cfg config.Config) investigations.Budget {
 }
 
 // runsDeps returns the run service of ADR 0024 on db, with sched as its
-// queue, notifySvc for the queue_full notification (decision 8) and the
-// notices to cfg's admins (ADR 0029 decision 8), projSvc for the queue_full
-// notification's project and recipients (runProjects), and inv's runs and
-// tool set for the attempts (decision 12.3). Its investigator is
-// newInvestigatorAdapter's for cfg and inv's URL; with none it logs one
-// warning, which names only the mode, and the service fails each run with
-// investigator_off. Its model, budget and concurrency are cfg's (decision 4).
+// queue, notifySvc for the queue_full notification (decision 8), the report
+// notifications (ADR 0030 decision 4) and the notices to cfg's admins (ADR
+// 0029 decision 8), projSvc for the project and recipients of the first two
+// (runProjects), and inv's runs and tool set for the attempts (decision
+// 12.3). Its investigator is newInvestigatorAdapter's for cfg and inv's URL;
+// with none it logs one warning, which names only the mode, and the service
+// fails each run with investigator_off. Its model, budget and concurrency
+// are cfg's (decision 4).
 //
 // It also returns the investigatorMode of that one adapter choice, for
 // httpDeps.InvestigatorMode, so the screen never shows a mode the runs do
@@ -99,6 +100,7 @@ func runsDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, clk clock.C
 	svc, err := investigations.NewRunService(investigations.RunServiceDeps{
 		Investigations: store,
 		Runs:           store,
+		Deliveries:     store,
 		Tx:             db,
 		Jobs:           sched,
 		Notify:         notifySvc,
@@ -130,9 +132,10 @@ func runsDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, clk clock.C
 }
 
 // runProjects adapts projects.Service.Get to investigations.ProjectNames,
-// read inside the ingest Write that queues a run. Any failure, an unknown
-// project included, is a *projectReadError, whose text holds the id only;
-// it rolls that Write back, which answers 503 (ADR 0024 §8, ADR 0015 §11).
+// read inside the ingest Write that queues a run, or the Write that ends one
+// (ADR 0030 §3). Any failure, an unknown project included, is a
+// *projectReadError, whose text holds the id only; it rolls that Write back,
+// which answers 503 for an ingest (ADR 0024 §8, ADR 0015 §11).
 type runProjects struct{ svc *projects.Service }
 
 // NameAndRecipients returns project id's name and report recipients.

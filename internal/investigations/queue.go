@@ -140,28 +140,38 @@ func (s *RunService) skipQueueFull(ctx context.Context, inv Investigation, run R
 
 // queueFullNotification returns the queue_full notification of ADR 0024
 // §8 for inv, whose project is called name and which runs concurrency
-// runs at once. The name passes secretfilter.Text with no exemption; a
-// filter failure or an empty result names the project "project <id>".
-// The title is the ingest filter's output and passes no further filter.
+// runs at once. The title is the ingest filter's output and passes no
+// further filter.
 func queueFullNotification(inv Investigation, name string, concurrency int) notify.Notification {
-	project := "project " + strconv.FormatInt(inv.ProjectID, 10)
-	if out, err := secretfilter.Text(name, secretfilter.Options{}); err == nil && out != "" {
-		project = out
-	}
-	title := "Not investigated: " + inv.Title
-	if inv.Title == "" {
-		title = "Not investigated: alert from " + sourceLabel(inv.Source)
-	}
 	return notify.Notification{
 		Kind:     notify.KindQueueFull,
-		Title:    title,
+		Title:    "Not investigated: " + alertTitle(inv),
 		Severity: string(inv.Severity),
-		Project:  project,
+		Project:  projectLabel(inv.ProjectID, name),
 		Summary: "The investigation queue was full (" + strconv.Itoa(concurrency) + " running, " +
 			strconv.Itoa(MaxWaitingRuns) + " waiting), so this alert was not investigated. " +
 			"Anyone can run it again from its page.",
 		LinkPath: "/investigations/" + strconv.FormatInt(inv.ID, 10),
 	}
+}
+
+// projectLabel returns how a notification names project id, called name: the
+// name after secretfilter.Text with no exemption, or "project <id>" when the
+// filter fails or leaves nothing (ADR 0024 §8).
+func projectLabel(id int64, name string) string {
+	if out, err := secretfilter.Text(name, secretfilter.Options{}); err == nil && out != "" {
+		return out
+	}
+	return "project " + strconv.FormatInt(id, 10)
+}
+
+// alertTitle returns how a notification's title names inv's alert: by its
+// title, or by its source when that is empty.
+func alertTitle(inv Investigation) string {
+	if inv.Title == "" {
+		return "alert from " + sourceLabel(inv.Source)
+	}
+	return inv.Title
 }
 
 // sourceLabel returns the name an empty title shows for an alert source.

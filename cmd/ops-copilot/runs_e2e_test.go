@@ -1207,6 +1207,17 @@ func (e *runsE2E) notices() []queuedNotice {
 	return out
 }
 
+// noticesOf returns the notices of kind, in order.
+func noticesOf(all []queuedNotice, kind string) []queuedNotice {
+	var out []queuedNotice
+	for _, n := range all {
+		if n.kind == kind {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 // TestCLIRunEndToEnd: with INVESTIGATOR=cli an alert is investigated by the
 // Claude CLI, a fake here, over the real endpoint: its answer is the report,
 // its tool call a step, its usage the spend (ADR 0029 decisions 2 to 6).
@@ -1236,8 +1247,10 @@ func TestCLIRunEndToEnd(t *testing.T) {
 	if d.Investigator.Mode != "cli" {
 		t.Errorf("investigator.mode = %q, want cli", d.Investigator.Mode)
 	}
-	if n := e.notices(); len(n) != 0 {
-		t.Errorf("notifications = %+v, want none", n)
+	wantReportNotice := queuedNotice{kind: "report", title: "Report: " + runsTitle, summary: runsSummary,
+		link: "/investigations/1", project: "Unassigned", severity: "high"}
+	if n := e.notices(); len(n) != 1 || n[0] != wantReportNotice {
+		t.Errorf("notifications = %+v, want one %+v", n, wantReportNotice)
 	}
 	stopHealth()
 	logs := e.stopAndLogs()
@@ -1292,8 +1305,8 @@ func TestCLICheckFailsEndToEnd(t *testing.T) {
 		t.Errorf("investigator = %s, want disabled", got)
 	}
 	// The notice is queued in a Write of its own, which the run does not wait
-	// for.
-	waitFor(t, "the notice to the admins", func() bool { return len(e.notices()) > 0 })
+	// for; the run's own report notification is there before it.
+	waitFor(t, "the notice to the admins", func() bool { return len(noticesOf(e.notices(), "admin")) > 0 })
 	e.alert(tok, "e2e-cli-0003", runsTitle)
 	if r := e.waitRun(2, 1, investigations.RunFailed); r.EndReason != investigations.ReasonInvestigatorOff {
 		t.Errorf("the next run = %+v, want failed with investigator_off", r)
@@ -1314,8 +1327,18 @@ func TestCLICheckFailsEndToEnd(t *testing.T) {
 		link:       "/settings",
 		recipients: `["` + stackAdmin + `"]`,
 	}
-	if got := e.notices(); len(got) != 1 || got[0] != want {
-		t.Errorf("notifications = %+v, want one %+v", got, want)
+	wantReports := make([]queuedNotice, 2)
+	for i := range wantReports {
+		wantReports[i] = queuedNotice{kind: "report", title: "Investigation failed: " + runsTitle,
+			summary: "This alert was not investigated: the investigator is off or disabled on this server.",
+			link:    "/investigations/" + strconv.Itoa(i+1), project: "Unassigned", severity: "high"}
+	}
+	got := e.notices()
+	if admin := noticesOf(got, "admin"); len(admin) != 1 || admin[0] != want {
+		t.Errorf("notices to the admins = %+v, want one %+v", admin, want)
+	}
+	if reports := noticesOf(got, "report"); len(got) != 3 || !slices.Equal(reports, wantReports) {
+		t.Errorf("notifications = %+v, want the admins' and %+v", got, wantReports)
 	}
 	disabled := runLines(t, logs, "investigations: investigator disabled")
 	if len(disabled) != 1 || disabled[0]["level"] != "WARN" || disabled[0]["reason"] != "lock_broken" {
