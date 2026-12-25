@@ -223,6 +223,18 @@ func (s *Service) QueueTest(ctx context.Context, ch Channel, adminEmail string) 
 	return id, nil
 }
 
+// DeleteReports deletes the report notifications of ids with their sends,
+// in the caller's Write: a report goes with its investigation and in no
+// other way (ADR 0032 §6). An id of another kind or with no notification is
+// passed over. Outside a Write it fails with an error matching
+// store.ErrNoWriteTx.
+func (s *Service) DeleteReports(ctx context.Context, ids []int64) error {
+	if err := s.repo.DeleteReports(ctx, ids); err != nil {
+		return fmt.Errorf("notify: delete reports: %w", err)
+	}
+	return nil
+}
+
 // sendPayload is the payload of a notify.send job.
 type sendPayload struct {
 	SendID int64 `json:"send_id"`
