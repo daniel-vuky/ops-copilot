@@ -93,6 +93,18 @@ func (s SourceStatus) PathHint() string {
 	return "/hooks/" + string(s.Source) + "/•••••" + s.Last4
 }
 
+// SourceCalls is what every member may see of one source (ADR 0031
+// decision 10, amending ADR 0012 §8). It must never gain more: a path hint
+// and a last 4 stay in SourceStatus, for admins; a token is never read out.
+type SourceCalls struct {
+	Source Source
+	// Set reports whether the source has a current token.
+	Set bool
+	// LastAcceptedAt is the time of the last authenticated request to the
+	// current token, at most a minute stale; nil when none or not set.
+	LastAcceptedAt *time.Time
+}
+
 // ServiceDeps are what a Service is built from.
 type ServiceDeps struct {
 	Repo Repository
@@ -297,6 +309,30 @@ func (s *Service) Status(ctx context.Context) ([]SourceStatus, error) {
 			st.LastAcceptedAt = t.LastUsedAt
 		}
 		out = append(out, st)
+	}
+	return out, nil
+}
+
+// Calls returns, for every source in the order of Sources, whether it is set
+// and when its current token last accepted a call, read from the database
+// (ADR 0031 decision 10). Any member's poll reaches it, so unlike Status it
+// takes no lock and never reloads a token a failed rotation left unknown. So
+// after a failed rotation Set can be true while the source refuses every
+// request, until Status, CreateOrRotate or Load reads the token again; the
+// time is the only sign (ADR 0031, Consequences).
+func (s *Service) Calls(ctx context.Context) ([]SourceCalls, error) {
+	out := make([]SourceCalls, 0, len(s.sources))
+	for _, src := range Sources() {
+		t, ok, err := s.repo.Current(ctx, src)
+		if err != nil {
+			return nil, fmt.Errorf("monitoring: webhook calls of %s: %w", src, err)
+		}
+		c := SourceCalls{Source: src}
+		if ok {
+			c.Set = true
+			c.LastAcceptedAt = t.LastUsedAt
+		}
+		out = append(out, c)
 	}
 	return out, nil
 }

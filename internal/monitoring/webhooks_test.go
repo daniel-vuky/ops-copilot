@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -920,6 +922,113 @@ func TestRestoreIgnoresCancelledContext(t *testing.T) {
 	}
 	if !strings.Contains(logs, "webhook token restored") {
 		t.Errorf("no restored log line: %q", logs)
+	}
+}
+
+// wantCalls checks that svc.Calls returns want.
+func wantCalls(t *testing.T, svc *monitoring.Service, want ...monitoring.SourceCalls) {
+	t.Helper()
+	got, err := svc.Calls(t.Context())
+	if err != nil {
+		t.Fatalf("Calls: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Calls = %+v, want %+v", got, want)
+	}
+}
+
+// TestCalls checks what every member may see of the webhooks (ADR 0031
+// decision 10): whether each source is set and when its current token last
+// accepted a call, New Relic first.
+func TestCalls(t *testing.T) {
+	t.Parallel()
+
+	t.Run("not set, never called, called, rotated", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		newRelic := monitoring.SourceCalls{Source: monitoring.SourceNewRelic}
+		azure := monitoring.SourceCalls{Source: monitoring.SourceAzure}
+		wantCalls(t, e.svc, newRelic, azure)
+
+		token := e.create(t, monitoring.SourceAzure, "")
+		azure.Set = true
+		wantCalls(t, e.svc, newRelic, azure)
+
+		e.accept(t, monitoring.SourceAzure, token)
+		at := testNow
+		azure.LastAcceptedAt = &at
+		wantCalls(t, e.svc, newRelic, azure)
+
+		e.create(t, monitoring.SourceAzure, token[len(token)-4:])
+		azure.LastAcceptedAt = nil
+		wantCalls(t, e.svc, newRelic, azure)
+	})
+
+	// Status would reload the token here, under the source's lock and for
+	// up to reloadTimeout; a member's poll must not.
+	t.Run("unknown source is read but not restored", func(t *testing.T) {
+		t.Parallel()
+		_, svc, old := unknownSource(t)
+		wantCalls(t, svc,
+			monitoring.SourceCalls{Source: monitoring.SourceNewRelic, Set: true},
+			monitoring.SourceCalls{Source: monitoring.SourceAzure})
+		if authOK(t, svc, monitoring.SourceNewRelic, old) {
+			t.Error("Authenticate(old) = true after Calls; Calls reloaded the token")
+		}
+	})
+
+	t.Run("failed read", func(t *testing.T) {
+		t.Parallel()
+		e := newEnv(t)
+		fail := &atomic.Bool{}
+		fail.Store(true)
+		svc := monitoring.NewService(monitoring.ServiceDeps{Repo: flakyStore{Store: e.store, fail: fail}, Tx: e.db})
+		if got, err := svc.Calls(t.Context()); err == nil || got != nil {
+			t.Errorf("Calls = %+v, %v; want nil and an error", got, err)
+		}
+	})
+}
+
+// TestCallsTakesNoSourceLock checks that Calls answers while a source's lock
+// is held, as a rotation or a reload holds it, so a member's poll never waits
+// for one. newrelic's token is unknown, the case in which Status takes the
+// lock.
+func TestCallsTakesNoSourceLock(t *testing.T) {
+	t.Parallel()
+	_, svc, _ := unknownSource(t)
+	for _, src := range monitoring.Sources() {
+		release := monitoring.HoldSource(svc, src)
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.Calls(context.Background())
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			release()
+			if err != nil {
+				t.Errorf("Calls with the lock of %s held: %v", src, err)
+			}
+		case <-time.After(5 * time.Second):
+			// Released, the blocked call ends, so no goroutine stays behind.
+			release()
+			err := <-done
+			t.Errorf("Calls waited for the lock of %s (error once released: %v)", src, err)
+		}
+	}
+}
+
+// TestSourceCallsFields pins the fields of SourceCalls: it is shown to every
+// member, so it never gains a path hint, a last 4 or a token (ADR 0031
+// decisions 1 and 10).
+func TestSourceCallsFields(t *testing.T) {
+	t.Parallel()
+	var got []string
+	for _, f := range reflect.VisibleFields(reflect.TypeFor[monitoring.SourceCalls]()) {
+		got = append(got, f.Name)
+	}
+	if want := []string{"Source", "Set", "LastAcceptedAt"}; !slices.Equal(got, want) {
+		t.Errorf("SourceCalls fields = %v, want exactly %v", got, want)
 	}
 }
 
