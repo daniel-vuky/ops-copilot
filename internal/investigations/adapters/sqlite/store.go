@@ -1,8 +1,9 @@
 // Package sqlite stores the investigations of internal/investigations in
 // SQLite, on the investigations and alert_events tables of migration 0009
-// (ADR 0015 §2–§3), and their runs and steps on the investigation_runs and
+// (ADR 0015 §2–§3), their runs and steps on the investigation_runs and
 // investigation_steps tables of migration 0013 (ADR 0024 §5, amended by
-// ADR 0026).
+// ADR 0026), and the deliveries of the runs' reports on the
+// investigation_deliveries table of migration 0014 (ADR 0030 §5).
 package sqlite
 
 import (
@@ -28,11 +29,11 @@ const investigationColumns = `id, project_id, source, dedupe_key, severity, titl
 // this is the backstop if the UPDATE still matches no row.
 var errNoInvestigation = errors.New("no such investigation")
 
-// Store implements investigations.Repository, investigations.RunRepository
-// and investigations.ScreenReader. Writes use the write transaction of the
-// caller's Write (ADR 0005 §2); reads run in the caller's Write if ctx
-// carries one, else on the reader pool. Errors name the operation only,
-// never a value they were given.
+// Store implements investigations.Repository, investigations.RunRepository,
+// investigations.DeliveryRepository and investigations.ScreenReader. Writes
+// use the write transaction of the caller's Write (ADR 0005 §2); reads run
+// in the caller's Write if ctx carries one, else on the reader pool. Errors
+// name the operation only, never a value they were given.
 type Store struct {
 	db *platformsqlite.DB
 	// observe, when set by a test, sees every statement run through read

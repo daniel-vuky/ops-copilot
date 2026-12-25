@@ -22,6 +22,9 @@ const (
 	msgRunNotFound           = "run not found"
 	msgRunActive             = "this investigation already has a run queued or investigating; wait for it to end or stop it"
 	msgRunEnded              = "this run has already ended"
+	msgNotResendable         = "only the latest finished run with a report can be resent"
+	msgSendPending           = "this report is still being sent; resend it once the current sends have ended"
+	msgNoChannel             = "nobody would get this report: no channel is configured, or the project has no recipients"
 	msgInternal              = "internal error"
 )
 
@@ -38,14 +41,14 @@ type handlers struct {
 	log  *slog.Logger
 }
 
-// runJSON is the run of both answers (ADR 0024 §9).
+// runJSON is the run of every 202 answer (ADR 0024 §9).
 type runJSON struct {
 	ID     int64  `json:"id"`
 	Number int    `json:"number"`
 	State  string `json:"state"`
 }
 
-// runBody is the 202 answer of both routes.
+// runBody is the 202 answer of the POST routes.
 type runBody struct {
 	Run runJSON `json:"run"`
 }
@@ -96,6 +99,36 @@ func (hs *handlers) stop(w http.ResponseWriter, r *http.Request) {
 		httpserver.WriteJSONError(w, http.StatusConflict, "duplicate", msgRunEnded)
 	case err != nil:
 		fault(w, r, hs.log, msgRunFault, "stop", err, slog.Int64("investigation_id", id), slog.Int64("number", number))
+	default:
+		writeRun(w, run)
+	}
+}
+
+// resend answers POST /api/investigations/{id}/runs/{number}/resend (ADR
+// 0030 §6). The body is never read.
+func (hs *handlers) resend(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	id, okID := pathID(r.PathValue("id"), 64)
+	number, okNumber := pathID(r.PathValue("number"), strconv.IntSize)
+	if !okID || !okNumber {
+		httpserver.WriteJSONError(w, http.StatusNotFound, "not_found", msgRunNotFound)
+		return
+	}
+	run, err := hs.runs.Resend(r.Context(), id, int(number), p.Email)
+	switch {
+	case errors.Is(err, investigations.ErrNotFound):
+		httpserver.WriteJSONError(w, http.StatusNotFound, "not_found", msgRunNotFound)
+	case errors.Is(err, investigations.ErrNotResendable):
+		httpserver.WriteJSONError(w, http.StatusConflict, "duplicate", msgNotResendable)
+	case errors.Is(err, investigations.ErrSendPending):
+		httpserver.WriteJSONError(w, http.StatusConflict, "duplicate", msgSendPending)
+	case errors.Is(err, investigations.ErrNoChannel):
+		httpserver.WriteJSONError(w, http.StatusConflict, "duplicate", msgNoChannel)
+	case err != nil:
+		fault(w, r, hs.log, msgRunFault, "resend", err, slog.Int64("investigation_id", id), slog.Int64("number", number))
 	default:
 		writeRun(w, run)
 	}

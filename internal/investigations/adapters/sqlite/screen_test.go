@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"github.com/daniel-vuky/ops-copilot/internal/investigations"
+	"github.com/daniel-vuky/ops-copilot/internal/notify"
+	notifysqlite "github.com/daniel-vuky/ops-copilot/internal/notify/adapters/sqlite"
 	platformsqlite "github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
 )
 
@@ -611,7 +614,7 @@ func TestHistorySelectsSummaryColumnsOnly(t *testing.T) {
 	addRuns(t, db, id, investigations.RunReported)
 	got := observeReads(s)
 	mustDetail(t, s, id, 0)
-	history := statementsWith(*got, "ORDER BY number DESC")
+	history := statementsWith(*got, historySQL)
 	if len(history) != 1 {
 		t.Fatalf("history statements = %v, want one", history)
 	}
@@ -820,6 +823,264 @@ func TestDetailSnapshot(t *testing.T) {
 	s.afterHeader = nil
 	if d := mustDetail(t, s, id, 0); d.RunsTotal != 2 || d.Run == nil || d.Run.Number != 2 {
 		t.Errorf("next Detail: RunsTotal = %d, Run = %+v, want run 2 of 2", d.RunsTotal, d.Run)
+	}
+
+	// The project's recipients of an open run.
+	addRecipients(t, db, unassigned, "first@example.test")
+	s.afterHeader = func() { addRecipients(t, db, unassigned, "late@example.test") }
+	d = mustDetail(t, s, id, 0)
+	if want := []string{"first@example.test"}; d.Run == nil || !slices.Equal(d.Run.Delivery.ProjectRecipients, want) {
+		t.Errorf("Run = %+v, want the project recipients %v", d.Run, want)
+	}
+
+	// The run that can be resent, the delivery and its sends.
+	s.afterHeader = nil
+	resent, resentEv := openInv(t, db, s, "b")
+	report := investigations.Report{Summary: "A summary."}
+	addReport(t, db, s, resent, resentEv, report)
+	reported := runID(t, db, resent, 1)
+	automatic := addNotification(t, db)
+	sendID := addFullSend(t, db, automatic, investigations.SendView{Channel: notify.Chat, State: notify.StateQueued, UpdatedAt: t0})
+	addDelivery(t, db, s, reported, automatic, "")
+	want := mustDetail(t, s, resent, 1)
+	if want.ResendRun != 1 || len(want.Run.Delivery.Sends) != 1 {
+		t.Fatalf("Detail = %+v, want run 1 to resend and one send", want)
+	}
+	s.afterHeader = func() {
+		addReport(t, db, s, resent, resentEv, report)
+		if err := exec(t, db, "UPDATE notification_sends SET attempts = 1 WHERE id = ?", sendID); err != nil {
+			t.Fatalf("update send: %v", err)
+		}
+		addDelivery(t, db, s, reported, addNotification(t, db), resender)
+	}
+	if got := mustDetail(t, s, resent, 1); !reflect.DeepEqual(got, want) {
+		t.Errorf("Detail = %+v, want the state before the commits %+v", got, want)
+	}
+	s.afterHeader = nil
+	if got := mustDetail(t, s, resent, 1); got.ResendRun != 2 || got.Run.Delivery.RequestedBy != resender {
+		t.Errorf("next Detail: ResendRun = %d, Delivery = %+v, want 2 and the resend", got.ResendRun, got.Run.Delivery)
+	}
+}
+
+// addRecipients adds emails to the recipients of project projectID, in
+// order.
+func addRecipients(t *testing.T, db *platformsqlite.DB, projectID int64, emails ...string) {
+	t.Helper()
+	mustWrite(t, db, func(ctx context.Context) error {
+		for _, email := range emails {
+			if _, err := insertRow(ctx, db, "INSERT INTO project_recipients (project_id, email) VALUES (?, ?)",
+				projectID, email); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// addFullSend stores v as a send of notification id, created at t0, and
+// returns the send's id.
+func addFullSend(t *testing.T, db *platformsqlite.DB, id int64, v investigations.SendView) int64 {
+	t.Helper()
+	sends := notifysqlite.NewStore(db)
+	var sendID int64
+	mustWrite(t, db, func(ctx context.Context) error {
+		var err error
+		if sendID, err = sends.InsertSend(ctx, id, v.Channel, v.Recipients, t0); err != nil {
+			return err
+		}
+		ok, err := sends.UpdateSend(ctx, notify.SendUpdate{
+			ID: sendID, State: v.State, Attempts: v.Attempts, Skipped: v.Skipped, At: v.UpdatedAt,
+		})
+		if err == nil && !ok {
+			err = errors.New("the send was not updated")
+		}
+		return err
+	})
+	return sendID
+}
+
+// runID returns the id of run number of investigation invID.
+func runID(t *testing.T, db *platformsqlite.DB, invID int64, number int) int64 {
+	t.Helper()
+	return int64(count(t, db, "SELECT id FROM investigation_runs WHERE investigation_id = ? AND number = ?", invID, number))
+}
+
+func TestDetailDelivery(t *testing.T) {
+	t.Parallel()
+	db, s := openRunStore(t)
+	inv := newInvestigation("a", t0)
+	inv.ProjectID = addProject(t, db, "storefront")
+	id := open(t, db, s, inv, firing(t0))
+	ev := eventIDs(t, db, id)[0]
+	// Not in the order of the index on (project_id, email).
+	recipients := []string{"zoe@example.test", "adam@example.test", "mia@example.test"}
+	addRecipients(t, db, inv.ProjectID, recipients...)
+	addRecipients(t, db, unassigned, "other@example.test")
+	report := investigations.Report{Summary: "A summary."}
+	addReport(t, db, s, id, ev, report)
+	addReport(t, db, s, id, ev, report)
+	first, second := runID(t, db, id, 1), runID(t, db, id, 2)
+
+	// check compares the delivery of run number.
+	check := func(t *testing.T, number int, want investigations.DeliveryView) {
+		t.Helper()
+		got := observeReads(s)
+		d := mustDetail(t, s, id, number)
+		s.observe = nil
+		if d.Run == nil {
+			t.Fatalf("Detail(run %d) has no run", number)
+		}
+		if d.Run.Number != number || !reflect.DeepEqual(d.Run.Delivery, want) {
+			t.Errorf("Detail(run %d).Run = %+v, want the delivery %+v", number, d.Run, want)
+		}
+		reads := len(statementsWith(*got, "project_recipients"))
+		if wantReads := map[bool]int{true: 0, false: 1}[d.Run.State.Final()]; reads != wantReads {
+			t.Errorf("a %s run: %d reads of the project's recipients, want %d", d.Run.State, reads, wantReads)
+		}
+	}
+
+	check(t, 2, investigations.DeliveryView{}) // no delivery
+
+	email := investigations.SendView{
+		Channel: notify.Email, Recipients: recipients,
+		Skipped: []notify.Skipped{
+			{Email: "adam@example.test", Reason: notify.ReasonNotAllowed},
+			{Email: "mia@example.test", Reason: "550 5.1.1"},
+		},
+		State: notify.StateSent, Attempts: 1, UpdatedAt: t0.Add(time.Minute),
+	}
+	chat := investigations.SendView{
+		Channel: notify.Chat, Recipients: []string{}, Skipped: []notify.Skipped{},
+		State: notify.StateRetrying, Attempts: 2, UpdatedAt: t0.Add(2 * time.Minute),
+	}
+	automatic := addNotification(t, db)
+	emailID := addFullSend(t, db, automatic, email)
+	addFullSend(t, db, automatic, chat)
+	addDelivery(t, db, s, second, automatic, "")
+	check(t, 2, investigations.DeliveryView{Sends: []investigations.SendView{email, chat}})
+	check(t, 1, investigations.DeliveryView{}) // another run's delivery
+
+	// A resend replaces the automatic delivery, also on an earlier run.
+	queued := investigations.SendView{
+		Channel: notify.Chat, Recipients: []string{}, Skipped: []notify.Skipped{}, State: notify.StateQueued, UpdatedAt: t0,
+	}
+	requestedAt := t0.Add(time.Hour)
+	old, resent := addNotification(t, db), addNotification(t, db)
+	addFullSend(t, db, old, chat)
+	addDelivery(t, db, s, first, old, "")
+	addFullSend(t, db, resent, queued)
+	if err := tryDelivery(t, db, s, investigations.NewDelivery{
+		RunID: first, NotificationID: resent, RequestedBy: resender, At: requestedAt,
+	}); err != nil {
+		t.Fatalf("resend: %v", err)
+	}
+	check(t, 1, investigations.DeliveryView{
+		RequestedBy: resender, RequestedAt: &requestedAt, Sends: []investigations.SendView{queued},
+	})
+	check(t, 2, investigations.DeliveryView{Sends: []investigations.SendView{email, chat}})
+
+	// Once its notification is gone, the latest delivery keeps who asked
+	// and when, and the earlier one does not come back.
+	if err := exec(t, db, "DELETE FROM notifications WHERE id = ?", resent); err != nil {
+		t.Fatalf("delete notification: %v", err)
+	}
+	check(t, 1, investigations.DeliveryView{RequestedBy: resender, RequestedAt: &requestedAt})
+
+	insertRun(t, db, s, alertRun(id, ev))
+	check(t, 3, investigations.DeliveryView{ProjectRecipients: recipients})
+
+	// The schema accepts any JSON array; the error quotes none of it.
+	for _, column := range []string{"recipients", "skipped_recipients"} {
+		var stored string
+		if err := db.Reader().QueryRowContext(t.Context(),
+			"SELECT "+column+" FROM notification_sends WHERE id = ?", emailID).Scan(&stored); err != nil {
+			t.Fatalf("read %s: %v", column, err)
+		}
+		set := func(value string) {
+			if err := exec(t, db, "UPDATE notification_sends SET "+column+" = ? WHERE id = ?", value, emailID); err != nil {
+				t.Fatalf("set %s: %v", column, err)
+			}
+		}
+		set(`["planted@example.test", 4711]`)
+		d, ok, err := s.Detail(t.Context(), id, 2)
+		if err == nil || ok || !reflect.DeepEqual(d, investigations.Detail{}) {
+			t.Errorf("malformed %s: Detail = %+v, %v, %v, want an error", column, d, ok, err)
+		} else if msg := err.Error(); !strings.HasPrefix(msg, "investigations store: detail: ") ||
+			strings.Contains(msg, "planted") || strings.Contains(msg, "4711") {
+			t.Errorf("malformed %s: error = %q, want the operation and no value", column, msg)
+		}
+		set(stored)
+	}
+}
+
+func TestDetailResendRun(t *testing.T) {
+	t.Parallel()
+	db, s := openRunStore(t)
+	id, ev := openInv(t, db, s, "a")
+	other, otherEv := openInv(t, db, s, "b")
+	empty, _ := openInv(t, db, s, "c")
+	report := investigations.Report{Summary: "A summary."}
+	// fail adds a run that failed without a report.
+	fail := func(invID, eventID int64) {
+		r := insertRun(t, db, s, alertRun(invID, eventID))
+		finish(t, db, s, r.ID, investigations.Finish{
+			State: investigations.RunFailed, Reason: investigations.ReasonInvestigatorFailed, At: t0,
+		})
+	}
+	addReport(t, db, s, id, ev, report)
+	addReport(t, db, s, id, ev, report)
+	fail(id, ev)
+	insertRun(t, db, s, alertRun(id, ev))
+	fail(other, otherEv)
+
+	for _, tc := range []struct {
+		name string
+		id   int64
+		run  int
+		want int
+	}{
+		{"the latest run, open", id, 0, 2},
+		{"an earlier report", id, 1, 2},
+		{"the run itself", id, 2, 2},
+		{"a run with no report", id, 3, 2},
+		{"no such run", id, 9, 2},
+		{"no run can be resent", other, 0, 0},
+		{"no such run, none can be resent", other, 9, 0},
+		{"the investigation has no run", empty, 0, 0},
+	} {
+		if got := mustDetail(t, s, tc.id, tc.run).ResendRun; got != tc.want {
+			t.Errorf("%s: ResendRun = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestDeliveryReadPlans(t *testing.T) {
+	t.Parallel()
+	_, s := openStore(t)
+	for _, tc := range []struct {
+		name  string
+		query string
+		index string
+		// sorted says that the plan may sort.
+		sorted bool
+	}{
+		{"resend run", resendRunSQL, "investigation_runs_number", false},
+		{"latest delivery", latestDeliverySQL, "investigation_deliveries_run", false},
+		{"sends", deliverySendsSQL, "notification_sends_notification", false},
+		// The index is in the order of the emails, not of the rowids.
+		{"project recipients", projectRecipientsSQL, "project_recipients_email", true},
+	} {
+		plan := queryPlan(t, s, tc.query, 1)
+		t.Logf("%s:\n%s", tc.name, strings.Join(plan, "\n"))
+		if !planHas(plan, "SEARCH ", tc.index) {
+			t.Errorf("%s: plan = %q, want a search of %s", tc.name, plan, tc.index)
+		}
+		if planHas(plan, "SCAN ") {
+			t.Errorf("%s: plan = %q, want no scan", tc.name, plan)
+		}
+		if !tc.sorted && planHas(plan, "TEMP B-TREE") {
+			t.Errorf("%s: plan = %q, want no sort", tc.name, plan)
+		}
 	}
 }
 

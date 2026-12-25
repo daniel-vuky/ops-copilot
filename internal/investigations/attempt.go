@@ -61,6 +61,9 @@ func (s *RunService) handle(ctx context.Context, job jobs.Job) error {
 		if c.endedNow {
 			s.logRun(ctx, msgRunEnded, c.run, job.Attempt)
 		}
+		if c.reportRefused {
+			s.logReportRefused(ctx, c.run)
+		}
 		return nil
 	}
 	a := &attempt{
@@ -82,6 +85,9 @@ type checked struct {
 	final bool
 	// endedNow says the check made it final.
 	endedNow bool
+	// reportRefused says the check made it final and the notification
+	// queue refused its report notification (ADR 0030 §4).
+	reportRefused bool
 	// inv, payload and kept are the prompt's inputs, for a started run.
 	inv     Investigation
 	payload []byte
@@ -95,9 +101,10 @@ type checked struct {
 // one (ADR 0029 decision 7), makes it failed (investigator_off), clearing
 // any report part an earlier attempt left; a budget the recorded spend
 // reached makes it failed with that budget's reason, its provisional
-// finding kept with the budget's summary. Otherwise the run is started,
-// which clears an earlier attempt's steps and provisional report, and the
-// prompt's inputs are read. A missing run is a permanent error.
+// finding kept with the budget's summary. A run it makes failed queues its
+// report notification in the same Write (ADR 0030 §4). Otherwise the run is
+// started, which clears an earlier attempt's steps and provisional report,
+// and the prompt's inputs are read. A missing run is a permanent error.
 func (s *RunService) check(ctx context.Context, id int64) (checked, error) {
 	var c checked
 	err := s.stateWrite(ctx, func(ctx context.Context) error {
@@ -115,11 +122,15 @@ func (s *RunService) check(ctx context.Context, id int64) (checked, error) {
 		}
 		now := s.clock.Now()
 		if f, ok := s.endAtCheck(run, now); ok {
-			if _, err := s.runs.Finish(ctx, id, f); err != nil {
+			finished, err := s.runs.Finish(ctx, id, f)
+			if err != nil {
 				return err
 			}
-			c.final, c.endedNow = true, true
-			c.run, err = s.loadRun(ctx, id)
+			c.final, c.endedNow = true, finished
+			if c.run, err = s.loadRun(ctx, id); err != nil || !finished {
+				return err
+			}
+			c.reportRefused, err = s.queueRunReport(ctx, c.run)
 			return err
 		}
 		inv, found, err := s.investigations.Get(ctx, run.InvestigationID)
@@ -573,9 +584,10 @@ func report(text string) *Finish {
 
 // end is the end Write (ADR 0024 §12.5): it records the remaining running
 // time, spend and steps (the spend only for a shutdown), then the result
-// of p, and logs the run's end or its return to the queue after the Write
-// commits. A run it ended with credential_expired is then told to the admins
-// (ADR 0029 decision 8). It returns nil once the run is final.
+// of p and, for a run it made reported or failed, its report notification
+// (ADR 0030 §4), and logs the run's end or its return to the queue after the
+// Write commits. A run it ended with credential_expired is then told to the
+// admins (ADR 0029 decision 8). It returns nil once the run is final.
 func (a *attempt) end(p endPlan) error {
 	s := a.s
 	now := s.clock.Now()
@@ -590,9 +602,10 @@ func (a *attempt) end(p endPlan) error {
 	var (
 		run                Run
 		finished, requeued bool
+		reportRefused      bool
 	)
 	err := s.stateWrite(a.ctx, func(ctx context.Context) error {
-		finished, requeued = false, false
+		finished, requeued, reportRefused = false, false, false
 		if err := s.runs.Record(ctx, a.run.ID, u); err != nil {
 			return err
 		}
@@ -618,7 +631,10 @@ func (a *attempt) end(p endPlan) error {
 		if err != nil {
 			return err
 		}
-		run, err = s.loadRun(ctx, a.run.ID)
+		if run, err = s.loadRun(ctx, a.run.ID); err != nil || !finished {
+			return err
+		}
+		reportRefused, err = s.queueRunReport(ctx, run)
 		return err
 	})
 	if err != nil {
@@ -629,6 +645,9 @@ func (a *attempt) end(p endPlan) error {
 	case run.State.Final():
 		if finished {
 			s.logRun(a.ctx, msgRunEnded, run, a.job.Attempt)
+			if reportRefused {
+				s.logReportRefused(a.ctx, run)
+			}
 			if run.EndReason == ReasonCredentialExpired {
 				s.tellCredentialExpired(a.ctx)
 			}

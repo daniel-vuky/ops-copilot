@@ -5,13 +5,13 @@
 // of files no document uses, loads the webhook tokens, and serves the public
 // HTTP port, with the embedded OAuth server, the project, declared stack and
 // webhook routes, the hook routes that ingest alerts into investigations and
-// queue their first run, the run again and stop routes of investigation runs,
-// the API key routes, the CVE findings routes, the document tools on /mcp
-// and the embedded SPA for every UI path, beside the investigator's
-// internal MCP endpoint on 127.0.0.1, the job scheduler, which also runs
-// the daily CVE scan, the daily backup and the investigation runs, the
-// start-up check of the investigator, and the refresh of the company MCP's
-// tools, until SIGINT or SIGTERM.
+// queue their first run, the run again, stop and resend routes of
+// investigation runs, the API key routes, the CVE findings routes, the
+// document tools on /mcp and the embedded SPA for every UI path, beside the
+// investigator's internal MCP endpoint on 127.0.0.1, the job scheduler,
+// which also runs the daily CVE scan, the daily backup and the investigation
+// runs, the start-up check of the investigator, and the refresh of the
+// company MCP's tools, until SIGINT or SIGTERM.
 // "ops-copilot version" prints its version. "ops-copilot extract <type>
 // <max text bytes>" is the document extraction child of ADR 0008 §5.
 package main
@@ -459,9 +459,10 @@ type httpDeps struct {
 	// route and answers that last fetch as null.
 	CVE *cve.Service
 	// Runs is the investigation run service (ADR 0024), built by runsDeps:
-	// it serves the run again and stop routes (decision 14). When it is
-	// set, the Investigations screen's reads are mounted too, on DB (ADR
-	// 0027 decisions 3 to 5). nil mounts none of them.
+	// it serves the run again and stop routes (decision 14) and the resend
+	// route (ADR 0030 decision 6). When it is set, the Investigations
+	// screen's reads are mounted too, on DB (ADR 0027 decisions 3 to 5),
+	// and show the channels of Notify. nil mounts none of them.
 	Runs *investigations.RunService
 	// InvestigatorMode is the mode runsDeps returned with Runs: cli, api
 	// or off. The Investigations screen (ADR 0027 decision 11) and the
@@ -486,9 +487,10 @@ type httpDeps struct {
 // set (newMCPHandler, ADR 0014 decisions 2–4), and all of /api behind the
 // single guard (ADR 0007 §6), itself behind the body policy of ADR 0009:
 // documents, projects, declared stacks, the webhooks admin API, the
-// notifications API, the CVE findings, the run again and stop routes of
-// investigation runs (ADR 0024 decision 14) with the Investigations
-// screen's GET /api/investigations, GET /api/investigations/{id} and GET
+// notifications API, the CVE findings, the run again, stop and resend
+// routes of investigation runs (ADR 0024 decision 14, ADR 0030 decision 6)
+// with the Investigations screen's GET /api/investigations, GET
+// /api/investigations/{id} and GET
 // /api/investigations/{id}/runs/{number}/steps/{seq} (ADR 0027 decisions 3
 // to 5), API keys and MCP connections, each when its service is set, and
 // the read-only server configuration view built from d.Config (ADR 0019),
@@ -500,8 +502,8 @@ type httpDeps struct {
 // project, webhook and notification test routes, the 4 KiB of a hand entry,
 // of a key create and of a CVE ignore (ADR 0020 decision 16), and the run
 // routes and the screen's three GET routes, which read no body (ADR 0024
-// decisions 9 and 10, ADR 0027 decision 2), so a later /api route with a
-// larger bound must raise it here.
+// decisions 9 and 10, ADR 0027 decision 2, ADR 0030 decision 6), so a
+// later /api route with a larger bound must raise it here.
 // Sessions live in d.DB; the login cookie is sealed with a key made here,
 // so one handler is built per process (ADR 0007 §3). It fails only when
 // that key cannot be made.
@@ -560,11 +562,16 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 			logger = slog.Default()
 		}
 		invhttp.Register(signIn, d.Runs, logger)
+		var channels []notify.ChannelTarget
+		if d.Notify != nil {
+			channels = d.Notify.Targets()
+		}
 		invhttp.RegisterScreen(signIn, invsqlite.NewStore(d.DB), invhttp.ScreenSettings{
 			Mode:      d.InvestigatorMode,
 			Model:     d.Config.Model,
 			Budget:    runBudget(d.Config),
 			DisplayTZ: d.Config.DisplayTZ,
+			Channels:  channels,
 		}, logger)
 	}
 	// The row's mode is the one the runs have, never INVESTIGATOR (ADR 0029
@@ -883,12 +890,12 @@ func (p cveProjects) NameAndRecipients(ctx context.Context, id int64) (string, [
 }
 
 // projectReadError is a failed project read of the CVE service or, an
-// unknown project included, of the run service's queue_full notification
-// (runProjects). It becomes the scan job's error ("cve: read project:
-// ...") and a 500's log line, or rolls the ingest Write back, so its text
-// is a fixed phrase with the project id only, never a name, a recipient or
-// an email; Unwrap keeps the cause for errors.Is, such as a cancelled
-// context.
+// unknown project included, of the run service's queue_full and report
+// notifications (runProjects). It becomes the scan job's error ("cve: read
+// project: ...") and a 500's log line, or rolls back the ingest Write or
+// the Write that ends a run (ADR 0030 §4), so its text is a fixed phrase
+// with the project id only, never a name, a recipient or an email; Unwrap
+// keeps the cause for errors.Is, such as a cancelled context.
 type projectReadError struct {
 	id  int64
 	err error
@@ -904,7 +911,8 @@ func (e *projectReadError) Unwrap() error { return e.err }
 // 0017 decision 2): SMTP when SMTP_HOST is set, its EHLO name the host of
 // PUBLIC_URL (decision 6); Google Chat when GOOGLE_CHAT_WEBHOOK_URL is set,
 // built only from the validated config.Secret. Their errors are fixed text.
-func newNotifiers(cfg config.Config) ([]notify.Notifier, error) {
+// Tests replace it.
+var newNotifiers = func(cfg config.Config) ([]notify.Notifier, error) {
 	var out []notify.Notifier
 	if cfg.EmailConfigured() {
 		helo, err := heloName(cfg.PublicURL)

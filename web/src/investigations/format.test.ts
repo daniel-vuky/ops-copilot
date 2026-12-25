@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
-import type { InvestigationRunDetail, InvestigationRunSummary } from "../api/types";
+import type { DeliveryState, InvestigationRunDetail, InvestigationRunSummary } from "../api/types";
 import {
   budgetParts,
+  deliveryNote,
+  deliveryPill,
   displayTitle,
   failureSentence,
   findingLabel,
@@ -9,6 +11,7 @@ import {
   formatDuration,
   formatUsedTokens,
   investigationsPath,
+  leftOutText,
   originText,
   readFilter,
   readRun,
@@ -58,6 +61,54 @@ describe("statePill", () => {
     [null, "pill p-neutral", "No run"],
   ] as const)("for %s is %s %s", (state, className, text) => {
     expect(statePill(state)).toEqual({ className, text });
+  });
+});
+
+describe("deliveryPill", () => {
+  it.each([
+    ["waiting", "pill p-neutral", "Waiting"],
+    ["retrying", "pill p-warning", "Retrying · 2 failed"],
+    ["sent", "pill p-success", "Sent"],
+    ["failed", "pill p-danger", "Failed"],
+    ["skipped", "pill p-neutral", "Not sent"],
+    ["no_recipients", "pill p-neutral", "Not sent"],
+    ["not_sent", "pill p-neutral", "Not sent"],
+    ["not_configured", "pill p-neutral", "Not configured"],
+    ["paused", "pill p-neutral", "paused"],
+  ])("for %s is %s %s", (state, className, text) => {
+    expect(deliveryPill({ state: state as DeliveryState, attempts: 2 })).toEqual({ className, text });
+  });
+});
+
+describe("deliveryNote", () => {
+  it("says when a waiting report is sent only while the run is open", () => {
+    expect(deliveryNote("waiting", "queued")).toBe("when done");
+    expect(deliveryNote("waiting", "investigating")).toBe("when done");
+    expect(deliveryNote("waiting", "reported")).toBeNull();
+    expect(deliveryNote("waiting", "failed")).toBeNull();
+  });
+
+  it.each([
+    ["retrying", null],
+    ["sent", null],
+    ["failed", null],
+    ["skipped", "no recipient may receive mail"],
+    ["no_recipients", "the project has no recipients"],
+    ["not_sent", null],
+    ["not_configured", null],
+  ] as const)("for %s is %s", (state, want) => {
+    expect(deliveryNote(state, "investigating")).toBe(want);
+  });
+});
+
+describe("leftOutText", () => {
+  it.each([
+    ["not_allowed", "not on the allowlist"],
+    ["invalid", "refused"],
+    ["refused", "refused"],
+    ["550 5.1.1", "refused"],
+  ])("for %s is %s", (reason, want) => {
+    expect(leftOutText(reason)).toBe(want);
   });
 });
 

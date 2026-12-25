@@ -3,12 +3,14 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/daniel-vuky/ops-copilot/internal/investigations"
+	"github.com/daniel-vuky/ops-copilot/internal/notify"
 	platformsqlite "github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
 )
 
@@ -91,6 +93,24 @@ FROM investigation_steps WHERE run_id = ? ORDER BY seq`
 	stepSQL = `SELECT s.id, s.seq, s.tool, s.arguments, s.outcome, s.answer, s.duration_ms, s.called_at
 FROM investigation_steps s JOIN investigation_runs r ON r.id = s.run_id
 WHERE r.investigation_id = ? AND r.number = ? AND s.seq = ?`
+
+	// resendRunSQL is the number of the run LatestFinishedRun finds, so the
+	// run the screen offers is the one a resend accepts (ADR 0030 §6, §7).
+	resendRunSQL = `SELECT number FROM (` + latestFinishedRunSQL + `)`
+
+	// latestDeliverySQL reads the run's latest delivery, as sendPendingSQL
+	// finds it.
+	latestDeliverySQL = `SELECT notification_id, requested_by, created_at FROM investigation_deliveries
+WHERE run_id = ? ORDER BY id DESC LIMIT 1`
+
+	// deliverySendsSQL leaves out last_error, which the screen does not
+	// answer (ADR 0030 §7).
+	deliverySendsSQL = `SELECT channel, recipients, skipped_recipients, state, attempts, updated_at
+FROM notification_sends WHERE notification_id = ? ORDER BY id`
+
+	// projectRecipientsSQL reads the recipients in their saved order, as
+	// the projects store does.
+	projectRecipientsSQL = `SELECT email FROM project_recipients WHERE project_id = ? ORDER BY rowid`
 )
 
 // observed reports each statement to fn before running it on q.
@@ -240,13 +260,17 @@ func (s *Store) detail(ctx context.Context, q platformsqlite.Querier, id int64, 
 	if err := q.QueryRowContext(ctx, historyCountSQL, id).Scan(&d.RunsTotal); err != nil {
 		return investigations.Detail{}, false, fmt.Errorf("history count: %w", err)
 	}
+	err = q.QueryRowContext(ctx, resendRunSQL, id).Scan(&d.ResendRun)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return investigations.Detail{}, false, fmt.Errorf("resend run: %w", err)
+	}
 	if run == 0 {
 		run = d.Investigation.LatestRun
 	}
 	if run == 0 {
 		return d, true, nil // the investigation has no run
 	}
-	if d.Run, err = selectedRun(ctx, q, id, run); err != nil {
+	if d.Run, err = selectedRun(ctx, q, id, d.Investigation.ProjectID, run); err != nil {
 		return investigations.Detail{}, false, err
 	}
 	if d.Run == nil {
@@ -276,9 +300,10 @@ func detailHeader(ctx context.Context, q platformsqlite.Querier, id int64) (inve
 	return d, nil
 }
 
-// selectedRun returns run number of investigation id with the previews of
-// its steps, or nil when there is no such run.
-func selectedRun(ctx context.Context, q platformsqlite.Querier, id int64, number int) (*investigations.RunView, error) {
+// selectedRun returns run number of investigation id, whose project is
+// projectID, with the previews of its steps and its delivery, or nil when
+// there is no such run.
+func selectedRun(ctx context.Context, q platformsqlite.Querier, id, projectID int64, number int) (*investigations.RunView, error) {
 	r, err := scanRun(q.QueryRowContext(ctx, selectedRunSQL, id, number))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -294,6 +319,10 @@ func selectedRun(ctx context.Context, q platformsqlite.Querier, id int64, number
 		st := &steps[i]
 		st.Arguments, st.ArgumentsMore = investigations.CutPreview(st.Arguments)
 		st.Answer, st.AnswerMore = investigations.CutPreview(st.Answer)
+	}
+	delivery, err := runDelivery(ctx, q, r, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("delivery: %w", err)
 	}
 	return &investigations.RunView{
 		RunSummary: investigations.RunSummary{
@@ -312,7 +341,38 @@ func selectedRun(ctx context.Context, q platformsqlite.Querier, id int64, number
 		Report:       r.Report,
 		StepsOmitted: r.StepsOmitted,
 		Steps:        steps,
+		Delivery:     delivery,
 	}, nil
+}
+
+// runDelivery returns the latest delivery of r with its sends, and while r
+// is open the current recipients of its project projectID (ADR 0030 §7).
+func runDelivery(ctx context.Context, q platformsqlite.Querier, r investigations.Run, projectID int64) (investigations.DeliveryView, error) {
+	var (
+		d            investigations.DeliveryView
+		notification sql.NullInt64
+		requestedBy  sql.NullString
+		created      int64
+	)
+	err := q.QueryRowContext(ctx, latestDeliverySQL, r.ID).Scan(&notification, &requestedBy, &created)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return investigations.DeliveryView{}, fmt.Errorf("latest: %w", err)
+	}
+	if requestedBy.Valid {
+		at := fromMilli(created)
+		d.RequestedBy, d.RequestedAt = requestedBy.String, &at
+	}
+	if notification.Valid {
+		if d.Sends, err = queryAll(ctx, q, scanSendView, deliverySendsSQL, notification.Int64); err != nil {
+			return investigations.DeliveryView{}, fmt.Errorf("sends: %w", err)
+		}
+	}
+	if !r.State.Final() {
+		if d.ProjectRecipients, err = queryAll(ctx, q, scanText, projectRecipientsSQL, projectID); err != nil {
+			return investigations.DeliveryView{}, fmt.Errorf("project recipients: %w", err)
+		}
+	}
+	return d, nil
 }
 
 // citedDocuments returns the documents rep cites in its summary, finding
@@ -439,4 +499,35 @@ func scanDocRef(row scanner) (investigations.DocRef, error) {
 	var doc investigations.DocRef
 	err := row.Scan(&doc.ID, &doc.Name, &doc.Deleted)
 	return doc, err
+}
+
+// scanSendView reads one row of deliverySendsSQL. A list that is not the
+// JSON the notify store writes fails with a fixed text, since a decoding
+// error may quote the stored value.
+func scanSendView(row scanner) (investigations.SendView, error) {
+	var (
+		v                                   investigations.SendView
+		channel, recipients, skipped, state string
+		updated                             int64
+	)
+	if err := row.Scan(&channel, &recipients, &skipped, &state, &v.Attempts, &updated); err != nil {
+		return investigations.SendView{}, err
+	}
+	if err := json.Unmarshal([]byte(recipients), &v.Recipients); err != nil || v.Recipients == nil {
+		return investigations.SendView{}, errors.New("malformed recipients")
+	}
+	if err := json.Unmarshal([]byte(skipped), &v.Skipped); err != nil || v.Skipped == nil {
+		return investigations.SendView{}, errors.New("malformed skipped recipients")
+	}
+	v.Channel = notify.Channel(channel)
+	v.State = notify.State(state)
+	v.UpdatedAt = fromMilli(updated)
+	return v, nil
+}
+
+// scanText reads a row of one text column.
+func scanText(row scanner) (string, error) {
+	var s string
+	err := row.Scan(&s)
+	return s, err
 }

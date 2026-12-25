@@ -44,6 +44,27 @@ type screenStep struct {
 	Source string `json:"source"`
 }
 
+// screenChannel is one channel of a run's delivery (ADR 0030 decision 7).
+type screenChannel struct {
+	Channel    string   `json:"channel"`
+	Target     *string  `json:"target"`
+	Recipients []string `json:"recipients"`
+	Skipped    []struct {
+		Email  string `json:"email"`
+		Reason string `json:"reason"`
+	} `json:"skipped"`
+	State    string  `json:"state"`
+	Attempts int     `json:"attempts"`
+	At       *string `json:"at"`
+}
+
+// screenDelivery is the delivery of a run's report.
+type screenDelivery struct {
+	RequestedBy *string         `json:"requested_by"`
+	RequestedAt *string         `json:"requested_at"`
+	Channels    []screenChannel `json:"channels"`
+}
+
 // screenDetail is what these tests read of GET /api/investigations/{id}.
 type screenDetail struct {
 	DisplayTZ    string `json:"display_tz"`
@@ -60,11 +81,13 @@ type screenDetail struct {
 		ID int64 `json:"id"`
 	} `json:"investigation"`
 	RunsTotal int64 `json:"runs_total"`
+	ResendRun *int  `json:"resend_run"`
 	Run       *struct {
-		Number    int          `json:"number"`
-		State     string       `json:"state"`
-		EndReason string       `json:"end_reason"`
-		Steps     []screenStep `json:"steps"`
+		Number    int            `json:"number"`
+		State     string         `json:"state"`
+		EndReason string         `json:"end_reason"`
+		Steps     []screenStep   `json:"steps"`
+		Delivery  screenDelivery `json:"delivery"`
 	} `json:"run"`
 }
 

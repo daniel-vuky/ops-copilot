@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/investigations"
 	invsqlite "github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/notify"
+	notifysqlite "github.com/daniel-vuky/ops-copilot/internal/notify/adapters/sqlite"
 	platformsqlite "github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/jobs"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/store"
@@ -89,13 +91,18 @@ type queuedNotification struct {
 }
 
 // fakeNotify is an investigations.NotificationQueue that records its calls.
-// onQueue, when set, runs in each of them.
+// One that succeeds stores its notification through rows, in the caller's
+// Write, so a delivery can refer to it; no send is stored. onQueue, when
+// set, runs in each call for a notice to the admins.
 type fakeNotify struct {
+	rows    *notifysqlite.Store
+	clock   *runClock
 	onQueue func()
 
-	mu    sync.Mutex
-	err   error
-	calls []queuedNotification
+	mu       sync.Mutex
+	err      error
+	kindErrs map[string]error
+	calls    []queuedNotification
 }
 
 // fail makes every later Queue return err; nil lets them pass again.
@@ -105,23 +112,43 @@ func (f *fakeNotify) fail(err error) {
 	f.err = err
 }
 
+// failKind makes every later Queue of a notification of kind return err;
+// nil lets them pass again.
+func (f *fakeNotify) failKind(kind string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.kindErrs == nil {
+		f.kindErrs = map[string]error{}
+	}
+	f.kindErrs[kind] = err
+}
+
 func (f *fakeNotify) Queue(ctx context.Context, n notify.Notification, recipients []string) (int64, error) {
-	if f.onQueue != nil {
+	if f.onQueue != nil && n.Kind == notify.KindAdmin {
 		f.onQueue()
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.calls = append(f.calls, queuedNotification{n: n, recipients: recipients, inWrite: store.InWrite(ctx)})
-	if f.err != nil {
-		return 0, f.err
+	err := f.err
+	if err == nil {
+		err = f.kindErrs[n.Kind]
 	}
-	return int64(len(f.calls)), nil
+	f.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	return f.rows.InsertNotification(ctx, n, f.clock.Now())
 }
 
 func (f *fakeNotify) list() []queuedNotification {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]queuedNotification(nil), f.calls...)
+}
+
+// ofKind returns the calls for a notification of kind, in order.
+func (f *fakeNotify) ofKind(kind string) []queuedNotification {
+	return slices.DeleteFunc(f.list(), func(q queuedNotification) bool { return q.n.Kind != kind })
 }
 
 // fakeProjects is an investigations.ProjectNames with one answer for
@@ -132,12 +159,30 @@ type fakeProjects struct {
 	recipients []string
 	err        error
 	ids        []int64
+	// inWrite says, for each call, whether it ran in a Write.
+	inWrite []bool
 }
 
-func (p *fakeProjects) NameAndRecipients(_ context.Context, id int64) (string, []string, error) {
+// fail makes every later NameAndRecipients return err; nil lets them pass
+// again.
+func (p *fakeProjects) fail(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.err = err
+}
+
+// reads returns, for each call, whether it ran in a Write.
+func (p *fakeProjects) reads() []bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.inWrite)
+}
+
+func (p *fakeProjects) NameAndRecipients(ctx context.Context, id int64) (string, []string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.ids = append(p.ids, id)
+	p.inWrite = append(p.inWrite, store.InWrite(ctx))
 	if p.err != nil {
 		return "", nil, p.err
 	}
@@ -228,13 +273,14 @@ func newRunEnv(t *testing.T) *runEnv {
 			t.Errorf("Close: %v", err)
 		}
 	})
+	clk := &runClock{now: runT0}
 	e := &runEnv{
 		db:       db,
 		st:       invsqlite.NewStore(db),
 		jobStore: platformsqlite.NewJobStore(db),
-		notify:   &fakeNotify{},
+		notify:   &fakeNotify{rows: notifysqlite.NewStore(db), clock: clk},
 		projects: &fakeProjects{name: "Checkout", recipients: []string{"oncall@example.com", "lead@example.com"}},
-		clock:    &runClock{now: runT0},
+		clock:    clk,
 		logs:     &logBuffer{},
 		budget:   investigations.Budget{Tokens: 200_000, Turns: 30, Time: 10 * time.Minute},
 	}
@@ -255,9 +301,11 @@ func (e *runEnv) deps() investigations.RunServiceDeps {
 	return investigations.RunServiceDeps{
 		Investigations: e.st,
 		Runs:           e.st,
+		Deliveries:     e.st,
 		Tx:             e.db,
 		Jobs:           e.jobs,
 		Notify:         e.notify,
+		Channels:       []notify.ChannelTarget{emailTarget, chatTarget},
 		Projects:       e.projects,
 		Clock:          e.clock,
 		Logger:         slog.New(slog.NewJSONHandler(e.logs, nil)),
@@ -389,6 +437,7 @@ func TestNewRunServiceRefusesMissingDeps(t *testing.T) {
 	}{
 		{"nil investigations", func(d *investigations.RunServiceDeps) { d.Investigations = nil }},
 		{"nil runs", func(d *investigations.RunServiceDeps) { d.Runs = nil }},
+		{"nil deliveries", func(d *investigations.RunServiceDeps) { d.Deliveries = nil }},
 		{"nil tx", func(d *investigations.RunServiceDeps) { d.Tx = nil }},
 		{"nil jobs", func(d *investigations.RunServiceDeps) { d.Jobs = nil }},
 		{"nil notify", func(d *investigations.RunServiceDeps) { d.Notify = nil }},

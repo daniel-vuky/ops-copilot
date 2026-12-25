@@ -252,7 +252,7 @@ a.cite-deleted:hover { background: var(--slate-200, #E2E8F0); }
 .oc-inv-tag { white-space: normal; overflow-wrap: anywhere; }
 /* Focused by script after a Retry; it is not a control. */
 .oc-inv-title:focus { outline: none; }
-/* What came of Stop or Run again: a line of its own under the header. */
+/* What came of Stop, Run again or Resend report: a line of its own under the header. */
 .oc-inv-status, .oc-inv-problem { flex: 1 0 100%; margin: 0; overflow-wrap: anywhere; }
 /* Empty, it leaves the layout but stays in the accessibility tree (see .oc-pj-status). */
 .oc-inv-status:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
@@ -279,6 +279,11 @@ a.cite-deleted:hover { background: var(--slate-200, #E2E8F0); }
 .oc-inv-step .btn[aria-expanded="true"] { background: var(--info-soft, #E5ECF6); border-color: var(--brand-blue, #295CA9); }
 /* The mono font would join "->", "--" and "!=": code shows its own characters. */
 .oc-pre, .oc-inv-call, .diff, .oc-text code.mono { font-variant-ligatures: none; }
+/* Report delivery: addresses come from people, so long ones wrap, and on a
+   narrow card the time goes under them. */
+.oc-inv-resent { overflow-wrap: anywhere; }
+.oc-inv-channel { flex-wrap: wrap; align-items: baseline; }
+.oc-inv-reach { flex-basis: 200px; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
 /* Where .cols-1-2 becomes one column, an address that names an investigation
    shows its detail without the list, and a link back to it (ADR 0027
    decision 10). */

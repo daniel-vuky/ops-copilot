@@ -529,7 +529,7 @@ func TestBrokenLockOnARunDisables(t *testing.T) {
 	check := func(t *testing.T, e *attemptEnv, svc *investigations.RunService) {
 		t.Helper()
 		wantState(t, svc, "disabled")
-		wantDisabledNotice(t, e.notify.list(), "lock_broken")
+		wantDisabledNotice(t, e.notify.ofKind(notify.KindAdmin), "lock_broken")
 		lines := e.checkLines(t)
 		if len(lines) != 1 {
 			t.Fatalf("lines = %v, want one", lines)
@@ -612,7 +612,7 @@ func TestBrokenLockOnARunDisables(t *testing.T) {
 	t.Run("the notice fails", func(t *testing.T) {
 		t.Parallel()
 		e := newAttemptEnv(t)
-		e.notify.fail(errSentinel)
+		e.notify.failKind(notify.KindAdmin, errSentinel)
 		_, run := e.openWithRun(t, "lock-notice", "Disk full")
 		svc := e.service(t, together(1, errLock), withAdmins)
 		if err := handle(t.Context(), svc, run, 1); err != nil {
@@ -636,7 +636,7 @@ func TestBrokenLockOnARunDisables(t *testing.T) {
 			t.Fatalf("handle: %v", err)
 		}
 		wantState(t, svc, "ready")
-		if n := e.notify.list(); len(n) != 0 {
+		if n := e.notify.ofKind(notify.KindAdmin); len(n) != 0 {
 			t.Errorf("notices = %+v, want none", n)
 		}
 	})
@@ -851,7 +851,7 @@ func TestCredentialNotice(t *testing.T) {
 	}
 	wantCalls := func(t *testing.T, e *attemptEnv, n int) {
 		t.Helper()
-		if got := len(e.notify.list()); got != n {
+		if got := len(e.notify.ofKind(notify.KindAdmin)); got != n {
 			t.Fatalf("notices = %d, want %d", got, n)
 		}
 	}
@@ -870,7 +870,7 @@ func TestCredentialNotice(t *testing.T) {
 		}
 		wantFinal(t, e.mustRun(t, run.ID), investigations.RunFailed, investigations.ReasonCredentialExpired)
 		wantCalls(t, e, 1)
-		wantNotice(t, e.notify.list()[0], credentialTitle, credentialSummary)
+		wantNotice(t, e.notify.ofKind(notify.KindAdmin)[0], credentialTitle, credentialSummary)
 		wantFinal(t, atNotice, investigations.RunFailed, investigations.ReasonCredentialExpired)
 		if n := tx.n.Load(); n != 3 { // check, end, notice
 			t.Errorf("Writes = %d, want 3", n)
@@ -925,7 +925,7 @@ func TestCredentialNotice(t *testing.T) {
 	t.Run("a failed notice", func(t *testing.T) {
 		t.Parallel()
 		e := newAttemptEnv(t)
-		e.notify.fail(errSentinel)
+		e.notify.failKind(notify.KindAdmin, errSentinel)
 		svc := e.service(t, expired, withAdmins)
 		wantFinal(t, play(t, e, svc, "cred-fail"), investigations.RunFailed, investigations.ReasonCredentialExpired)
 		lines := e.checkLines(t)
@@ -937,7 +937,7 @@ func TestCredentialNotice(t *testing.T) {
 			t.Error("the log holds the error's text")
 		}
 
-		e.notify.fail(nil)
+		e.notify.failKind(notify.KindAdmin, nil)
 		play(t, e, svc, "cred-again")
 		wantCalls(t, e, 2)
 		play(t, e, svc, "cred-told")

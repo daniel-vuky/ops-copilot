@@ -1,6 +1,7 @@
 // The Investigations screen's /api calls (ADR 0027 decisions 3-5 and 16, ADR
-// 0024 §9) and their queries. Every query sits under investigationsQueryKey,
-// so invalidating that root after a stop or a rerun fetches them all again.
+// 0024 §9, ADR 0030 decision 6) and their queries. Every query sits under
+// investigationsQueryKey, so invalidating that root after a stop, a rerun or
+// a resend fetches them all again.
 import {
   keepPreviousData,
   useInfiniteQuery,
@@ -18,6 +19,7 @@ import type {
   InvestigationStepResponse,
   InvestigationSummary,
 } from "../api/types";
+import { isOpen } from "./format";
 
 /** investigationsQueryKey is the root of every key of the screen. */
 export const investigationsQueryKey = ["investigations"] as const;
@@ -115,13 +117,19 @@ export function listPollMs(
   return open > 0 && !isRefused(error) ? pollMs : false;
 }
 
-/** detailPollMs polls a detail while its latest run is open, unless its last fetch answered a 4xx. */
+/**
+ * detailPollMs polls a detail while its latest run is open or a send of the
+ * shown run's report is under way (ADR 0030 decision 10), unless its last
+ * fetch answered a 4xx.
+ */
 export function detailPollMs(
   data: InvestigationDetailResponse | undefined,
   error: unknown,
 ): number | false {
-  const state = data?.investigation.state;
-  return (state === "queued" || state === "investigating") && !isRefused(error) ? pollMs : false;
+  const sending =
+    data?.run?.delivery.channels.some((c) => c.state === "waiting" || c.state === "retrying") ??
+    false;
+  return (isOpen(data?.investigation.state) || sending) && !isRefused(error) ? pollMs : false;
 }
 
 /**
@@ -199,4 +207,11 @@ export function stopRun(id: number, number: number): Promise<InvestigationRunAcc
 /** rerunInvestigation starts a new run of investigation id; the answer is skipped when the queue is full. */
 export function rerunInvestigation(id: number): Promise<InvestigationRunAccepted> {
   return apiFetch<InvestigationRunAccepted>(`/api/investigations/${id}/runs`, { method: "POST" });
+}
+
+/** resendReport sends the report of run number of investigation id again; it names the run, so it never sends another report. */
+export function resendReport(id: number, number: number): Promise<InvestigationRunAccepted> {
+  return apiFetch<InvestigationRunAccepted>(`/api/investigations/${id}/runs/${number}/resend`, {
+    method: "POST",
+  });
 }
