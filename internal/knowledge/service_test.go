@@ -1359,6 +1359,29 @@ func TestLockScope(t *testing.T) {
 	}
 }
 
+func TestServiceTotals(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, mib, mib)
+	if got, err := e.svc.Totals(t.Context()); err != nil || got != (knowledge.Totals{}) {
+		t.Errorf("Totals on empty = %+v, %v; want zeros", got, err)
+	}
+	e.upload(t, ana, "a.md", []byte("one"))
+	gone := e.upload(t, ana, "b.md", []byte("three"))
+	if err := e.svc.Delete(t.Context(), ana, gone.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	want := knowledge.Totals{Count: 1, SizeBytes: 3}
+	if got, err := e.svc.Totals(t.Context()); err != nil || got != want {
+		t.Errorf("Totals = %+v, %v; want %+v", got, err, want)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got, err := e.svc.Totals(ctx); !errors.Is(err, context.Canceled) || got != (knowledge.Totals{}) {
+		t.Errorf("Totals with a cancelled context = %+v, %v; want zeros and context.Canceled", got, err)
+	}
+}
+
 func TestListReturnsUsage(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, 1000, 10000)

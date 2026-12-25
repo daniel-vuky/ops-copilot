@@ -32,6 +32,9 @@ type Repository interface {
 	LiveBytes(ctx context.Context) (int64, error)
 	// LiveTextBytes returns the sum of the text sizes of live documents.
 	LiveTextBytes(ctx context.Context) (int64, error)
+	// Totals returns the totals of the live documents, read with one
+	// statement (ADR 0031 decisions 1 and 8). With none they are zero.
+	Totals(ctx context.Context) (Totals, error)
 	// UpdateFile replaces the file of document d.ID (ADR 0008 §2): it sets
 	// d's Name, Type, SizeBytes, Hash, UploadedAt, UploadedBy and
 	// UploadedByName, the state StateExtracting, TextBytes 0 and no
@@ -132,6 +135,18 @@ type Repository interface {
 	// LiveHashes returns the hashes of the current files of live
 	// documents, for the start sweep.
 	LiveHashes(ctx context.Context) (map[string]struct{}, error)
+}
+
+// Totals are the figures the dashboard shows of the live documents (ADR
+// 0031 decision 8).
+type Totals struct {
+	// Count is the number of live documents, whatever their state.
+	Count int64
+	// SizeBytes is the sum of their file sizes.
+	SizeBytes int64
+	// WithoutText is the number of them in StateNoText. A failed document
+	// is not counted here.
+	WithoutText int64
 }
 
 // BlobStore is the upload folder of ADR 0008 §1. Files under a final name

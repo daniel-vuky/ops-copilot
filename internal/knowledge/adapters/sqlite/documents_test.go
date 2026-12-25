@@ -429,6 +429,36 @@ func TestLiveBytesIgnoreDeletedRows(t *testing.T) {
 	}
 }
 
+func TestTotals(t *testing.T) {
+	t.Parallel()
+	db, r := openDocs(t)
+	if got, err := r.Totals(t.Context()); err != nil || got != (knowledge.Totals{}) {
+		t.Errorf("Totals on empty = %+v, %v; want zeros", got, err)
+	}
+
+	add := func(n int, state knowledge.State, size int64) int64 {
+		d := newDoc(hashOf(n), docNow)
+		d.State = state
+		d.SizeBytes = size
+		if state == knowledge.StateFailed {
+			d.FailureReason = knowledge.ReasonUnparseable
+		}
+		return mustInsert(t, db, r, d)
+	}
+	// Each size is its own bit, so a wrong sum names the document.
+	add(1, knowledge.StateExtracting, 1)
+	add(2, knowledge.StateExtracted, 2)
+	add(3, knowledge.StateIndexed, 4)
+	add(4, knowledge.StateNoText, 8)
+	add(5, knowledge.StateFailed, 16)
+	mustDelete(t, db, r, add(6, knowledge.StateNoText, 32))
+
+	want := knowledge.Totals{Count: 5, SizeBytes: 31, WithoutText: 1}
+	if got, err := r.Totals(t.Context()); err != nil || got != want {
+		t.Errorf("Totals = %+v, %v; want %+v", got, err, want)
+	}
+}
+
 func TestLiveHashes(t *testing.T) {
 	t.Parallel()
 	db, r := openDocs(t)
