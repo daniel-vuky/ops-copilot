@@ -196,6 +196,54 @@ func TestOpenBusyTimeoutEveryConnection(t *testing.T) {
 	}
 }
 
+// TestOpenKeepsTempFilesInMemory checks ADR 0029 decision 11 on the writer
+// and on every pooled reader: a read-only root leaves SQLite no directory
+// for its temporary files.
+func TestOpenKeepsTempFilesInMemory(t *testing.T) {
+	t.Parallel()
+	db := openTest(t, t.TempDir())
+	ctx := t.Context()
+
+	const memory = 2 // PRAGMA temp_store: 0 default, 1 file, 2 memory
+	var got int
+	if err := db.writer.QueryRowContext(ctx, "PRAGMA temp_store").Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != memory {
+		t.Errorf("writer temp_store = %d, want %d", got, memory)
+	}
+	// The other _pragma value of the DSN must survive beside it.
+	if err := db.writer.QueryRowContext(ctx, "PRAGMA journal_size_limit").Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != journalSizeMax {
+		t.Errorf("writer journal_size_limit = %d, want %d", got, journalSizeMax)
+	}
+
+	// Hold all four reader connections at once, so each one is checked.
+	conns := make([]*sql.Conn, 0, 4)
+	for range 4 {
+		c, err := db.readers.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, c)
+	}
+	for i, c := range conns {
+		if err := c.QueryRowContext(ctx, "PRAGMA temp_store").Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != memory {
+			t.Errorf("reader %d temp_store = %d, want %d", i, got, memory)
+		}
+	}
+	for _, c := range conns {
+		if err := c.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
 func TestReaderCannotWrite(t *testing.T) {
 	t.Parallel()
 	db := openTest(t, t.TempDir())

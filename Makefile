@@ -175,10 +175,14 @@ images: .toolchain-ready ## Build the ops-copilot and ops-copilot-cli images (VE
 # host HTTP client): see build/image/smoke.sh. The default VERSION matches
 # only images built from the same commit and dirty state, so run
 # `make images smoke-images` together or pass the same VERSION to both.
+# First it compiles the in-image checks (ADR 0029 decision 12): Go tests that
+# smoke.sh mounts and runs inside the images, so the release binary carries
+# nothing of them. bin/ is out of the build context.
 smoke-images: .toolchain-ready ## Smoke-test the images built by `make images` (VERSION, IMAGE_TAG)
 	@test -n "$(CLAUDE_VERSION)" || { echo 'smoke-images: CLAUDE_VERSION is empty (read from build/image/claude-cli/package.json)' >&2; exit 1; }
-	IMAGE='$(IMAGE_NAME):$(IMAGE_TAG)' KIND=app VERSION='$(VERSION)' TOOLCHAIN_IMAGE='$(TOOLCHAIN_IMAGE)' sh build/image/smoke.sh
-	IMAGE='$(CLI_IMAGE_NAME):$(IMAGE_TAG)' KIND=cli VERSION='$(VERSION)' TOOLCHAIN_IMAGE='$(TOOLCHAIN_IMAGE)' CLAUDE_VERSION='$(CLAUDE_VERSION)' sh build/image/smoke.sh
+	$(RUN) go test -c -o bin/imagecheck-store.test ./internal/knowledge/adapters/sqlite
+	IMAGE='$(IMAGE_NAME):$(IMAGE_TAG)' KIND=app VERSION='$(VERSION)' TOOLCHAIN_IMAGE='$(TOOLCHAIN_IMAGE)' STORE_CHECK='$(CURDIR)/bin/imagecheck-store.test' sh build/image/smoke.sh
+	IMAGE='$(CLI_IMAGE_NAME):$(IMAGE_TAG)' KIND=cli VERSION='$(VERSION)' TOOLCHAIN_IMAGE='$(TOOLCHAIN_IMAGE)' STORE_CHECK='$(CURDIR)/bin/imagecheck-store.test' CLAUDE_VERSION='$(CLAUDE_VERSION)' sh build/image/smoke.sh
 
 # Keeps the tracked web/dist/.gitkeep, so go:embed still has a file to match.
 # The test lets clean succeed when web/dist is absent.
