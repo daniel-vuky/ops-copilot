@@ -14,6 +14,9 @@
 // filter, which turn the final or latest text into a stored report or
 // partial finding (§13).
 //
+// DeliveryRepository is the port to the deliveries of a run's report: the
+// send at the run's end and each resend (ADR 0030 §5–§6).
+//
 // For the Investigations screen it holds the read model and its read port,
 // ScreenReader (ADR 0027 decision 1).
 //
