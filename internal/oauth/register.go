@@ -206,8 +206,8 @@ func (s *Service) registerFailed(ctx context.Context, err error) (RegistrationRe
 	return RegistrationResponse{}, regError(CodeServerError, descServerError)
 }
 
-// checkRegistration applies the rules of ADR 0011 §9 to req: the redirect
-// URIs first, then the other metadata.
+// checkRegistration applies the rules of ADR 0011 §9 and ADR 0034 §3 to
+// req: the redirect URIs first, then the other metadata.
 func checkRegistration(req RegistrationRequest) *RegistrationError {
 	if n := len(req.RedirectURIs); n < 1 || n > maxRedirectURIs {
 		return regError(CodeInvalidRedirectURI, descRedirectCount)

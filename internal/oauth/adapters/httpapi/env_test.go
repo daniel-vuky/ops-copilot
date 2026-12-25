@@ -253,6 +253,23 @@ func (e *env) client(redirect string) string {
 	return resp.ClientID
 }
 
+// completedClient is client for a client that has completed an
+// authorization, as its first code exchange does (ADR 0011 §11).
+func (e *env) completedClient(redirect string) string {
+	e.t.Helper()
+	id := e.client(redirect)
+	c, ok, err := e.store.ClientByID(e.t.Context(), id)
+	if err != nil || !ok {
+		e.t.Fatalf("ClientByID = %v, %v", ok, err)
+	}
+	if err := e.db.Write(e.t.Context(), func(ctx context.Context) error {
+		return e.store.MarkCompleted(ctx, c.RowID, e.clock.Now())
+	}); err != nil {
+		e.t.Fatalf("MarkCompleted: %v", err)
+	}
+	return id
+}
+
 // session stores a session for email valid for an hour and returns its
 // cookie value.
 func (e *env) session(email string) string {

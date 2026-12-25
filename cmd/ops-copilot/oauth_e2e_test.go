@@ -448,9 +448,24 @@ func TestOAuthEndToEnd(t *testing.T) {
 		t.Errorf("public registration: method %q, secret set %v; want none and no secret",
 			pub.TokenEndpointAuth, pub.ClientSecret != "")
 	}
+	// Until its first code exchange, a wrong request of this client shows a
+	// page; after it, the error goes back to the client (ADR 0034 §1).
+	badScope := "/oauth/authorize?" + url.Values{
+		"client_id": {pub.ClientID}, "redirect_uri": {loopbackSent}, "response_type": {"code"},
+		"code_challenge": {challengeOf(newVerifier(t))}, "code_challenge_method": {"S256"}, "scope": {"admin"},
+	}.Encode()
+	res, _ := e.b.do(http.MethodGet, badScope, nil)
+	if loc := res.Header.Get("Location"); res.StatusCode != http.StatusBadRequest || loc != "" {
+		t.Errorf("wrong request before the first exchange: status %d, Location %q; want 400 and none", res.StatusCode, loc)
+	}
 	g := e.authorize(e.b, pub.ClientID, loopbackSent, "Example CLI")
 	res, body := e.postForm("/oauth/token", with(exchangeForm(g), "client_id", pub.ClientID), "", "")
 	first := e.wantTokens("exchange", res, body)
+	res, _ = e.b.do(http.MethodGet, badScope, nil)
+	wantBack := loopbackSent + "?" + url.Values{"error": {"invalid_scope"}, "iss": {oauthIssuer}}.Encode()
+	if loc := res.Header.Get("Location"); res.StatusCode != http.StatusFound || loc != wantBack {
+		t.Errorf("wrong request after the first exchange: status %d, Location %q; want 302 to %q", res.StatusCode, loc, wantBack)
+	}
 
 	// Two refreshes of the same token at once both succeed with the same
 	// new pair (ADR 0011 §12).

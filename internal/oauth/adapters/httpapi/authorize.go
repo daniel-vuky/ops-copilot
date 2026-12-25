@@ -33,12 +33,13 @@ const (
 // checks the request:
 //
 //   - a request that cannot be trusted with a redirect shows its page with
-//     400 (ADR 0011 §5.1–3). A store fault while the domain reads the
-//     client shows the same 400 "This request can't be completed" page:
-//     the domain logs it but reports only the page, so the adapter cannot
-//     tell it apart;
-//   - an error the client is told about answers 302 to the client
-//     (ADR 0011 §5.4);
+//     400 (ADR 0011 §5.1–3), and so does any later error of a client that
+//     has never completed an authorization (ADR 0034 §1). A store fault
+//     while the domain reads the client shows the same 400 "This request
+//     can't be completed" page: the domain logs it but reports only the
+//     page, so the adapter cannot tell it apart;
+//   - an error a client that has completed an authorization is told about
+//     answers 302 to the client (ADR 0011 §5.4);
 //   - a stored request answers 302 to its consent page with a valid web
 //     session, or to its sign-in detour without one (ADR 0011 §6).
 //
