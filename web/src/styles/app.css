@@ -95,8 +95,15 @@ body { margin: 0; }
    wrap. The widths keep a narrow table scrolling sideways instead of breaking
    its words into letters. */
 .oc-dash-time { white-space: nowrap; }
+/* Narrower than the design's 1440px, the time may go under the date, which
+   leaves its width to the Event column. 11ch is the date, "25 Dec 2026", and
+   32px the cell's side padding, so it never takes a third line. */
+@media (max-width: 1439px) {
+  .oc-dash-time { white-space: normal; min-width: calc(11ch + 32px); }
+}
 .oc-dash-event { min-width: 120px; overflow-wrap: anywhere; }
-.oc-dash-project { min-width: 100px; }
+/* Room for "Unassigned", the built-in project, on one line. */
+.oc-dash-project { min-width: 116px; }
 /* The same shape on one line; on several, the pill's round ends would cut the text. */
 .oc-dash-tag { white-space: normal; overflow-wrap: anywhere; border-radius: 11px; }
 .oc-dash-state { min-width: 120px; overflow-wrap: anywhere; }
