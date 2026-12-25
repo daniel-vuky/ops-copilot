@@ -94,20 +94,22 @@ func TestServerConfigurationView(t *testing.T) {
 }
 
 // TestServerConfigurationInvestigatorRow: the Investigator row shows the
-// mode the runs have, and the pinned CLI version in cli mode; a mode this
-// binary has no adapter for is off (ADR 0029 decision 13).
+// mode the runs have, and the pinned CLI version in cli mode only; without an
+// INVESTIGATOR it is off (ADR 0029 decision 13, ADR 0033 decision 12).
 func TestServerConfigurationInvestigatorRow(t *testing.T) {
 	for _, tc := range []struct{ configured, want string }{
 		{"cli", `{"mode":"cli","cli_version":"` + claudecli.Version + `"}`},
-		{"api", `{"mode":"off","cli_version":null}`},
+		{"api", `{"mode":"api","cli_version":null}`},
+		{"", `{"mode":"off","cli_version":null}`},
 	} {
-		t.Run(tc.configured, func(t *testing.T) {
+		t.Run("investigator="+tc.configured, func(t *testing.T) {
 			keepDefaultLogger(t)
 			if tc.configured == "cli" {
 				useFakeClaude(t)
 			}
 			env := runsEnv(t.TempDir())
 			env["INVESTIGATOR"] = tc.configured
+			env["ANTHROPIC_API_KEY"] = anthropicE2EKey // used for api only
 			e := startRunsE2E(t, env)
 
 			res, body := e.signedIn(stackMember).call(http.MethodGet, "/api/settings/server", nil)

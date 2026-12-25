@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/daniel-vuky/ops-copilot/internal/investigations"
+	"github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/anthropicapi"
 	"github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/claudecli"
 	invsqlite "github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/notify"
@@ -18,17 +19,38 @@ import (
 
 // newInvestigatorAdapter returns the investigator adapter of cfg's
 // INVESTIGATOR mode: for cli the Claude CLI on the internal MCP endpoint at
-// endpoint (ADR 0029 decision 1), and for any other nil, since this binary
-// has none for it (UC-26 brings api) and investigations are off (ADR 0024
-// decision 3). "None" is an untyped nil interface, never a nil pointer of an
-// adapter type, which would defeat runsDeps' warning and the run service's
-// nil check (as newNewRelicAPI returns nil, not its typed nil client).
-// Building the adapter starts nothing. Tests replace it.
+// endpoint (ADR 0029 decision 1), for api newAnthropicAdapter's (ADR 0033), and
+// with no mode nil, since investigations are off (ADR 0024 decision 3). "None"
+// is an untyped nil interface, never a nil pointer of an adapter type, which
+// would defeat runsDeps' warning and the run service's nil check (as
+// newNewRelicAPI returns nil, not its typed nil client). Building the adapter
+// starts nothing. Tests replace it.
 var newInvestigatorAdapter = func(cfg config.Config, endpoint string, logger *slog.Logger) (investigations.Investigator, error) {
-	if cfg.Investigator != "cli" {
+	switch cfg.Investigator {
+	case "cli":
+		adapter, err := claudecli.New(cliOptions(endpoint, logger))
+		if err != nil {
+			return nil, err // not adapter, which is a typed nil
+		}
+		return adapter, nil
+	case "api":
+		return newAnthropicAdapter(cfg, logger)
+	default:
 		return nil, nil
 	}
-	adapter, err := claudecli.New(cliOptions(endpoint, logger))
+}
+
+// newAnthropicAdapter returns the binary's api investigator: the Anthropic
+// Messages API with cfg's key, sending ops-copilot/<version> as its User-Agent
+// (ADR 0033 decisions 2 and 3). Building it makes no request, and its errors
+// quote no value; with one it returns an untyped nil. TestMain replaces it with
+// a fake, so no test reaches the API.
+var newAnthropicAdapter = func(cfg config.Config, logger *slog.Logger) (investigations.Investigator, error) {
+	adapter, err := anthropicapi.New(anthropicapi.Options{
+		Key:       cfg.AnthropicAPIKey,
+		UserAgent: userAgent(),
+		Logger:    logger,
+	})
 	if err != nil {
 		return nil, err // not adapter, which is a typed nil
 	}

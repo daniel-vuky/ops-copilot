@@ -203,6 +203,11 @@ type Config struct {
 	// InvestigationMaxMinutes is INVESTIGATION_MAX_MINUTES: the time budget
 	// of one run in minutes, 1 to 60, default 10 (ADR 0024 decision 4).
 	InvestigationMaxMinutes int
+	// AnthropicAPIKey is ANTHROPIC_API_KEY, the key of the api investigator
+	// (ADR 0033 decision 3), or the zero Secret when it is unset. It is never
+	// empty when Investigator is "api"; the other modes do not use it. It is
+	// never logged.
+	AnthropicAPIKey Secret
 	// InvestigationRetentionDays is INVESTIGATION_RETENTION_DAYS: how many
 	// days an investigation is kept, 2 to 3650, default 90 (ADR 0032 §3).
 	InvestigationRetentionDays int
@@ -240,7 +245,7 @@ func (e *VarError) Error() string {
 // COMPANY_MCP_URL, COMPANY_MCP_TOKEN, COMPANY_MCP_TOOLS,
 // COMPANY_MCP_REPO_ARG, INVESTIGATOR, MODEL, INVESTIGATION_CONCURRENCY,
 // INVESTIGATION_MAX_TOKENS, INVESTIGATION_MAX_TURNS,
-// INVESTIGATION_MAX_MINUTES, INVESTIGATION_RETENTION_DAYS,
+// INVESTIGATION_MAX_MINUTES, ANTHROPIC_API_KEY, INVESTIGATION_RETENTION_DAYS,
 // WEBHOOK_PAYLOAD_RETENTION_DAYS, TOKEN_RETENTION_DAYS.
 func Load(getenv func(string) string) (Config, error) {
 	var (
@@ -300,6 +305,7 @@ func Load(getenv func(string) string) (Config, error) {
 	errs = append(errs, parseNewRelic(getenv, &cfg)...)
 	errs = append(errs, parseCompanyMCP(getenv, &cfg)...)
 	errs = append(errs, parseInvestigation(getenv, &cfg)...)
+	errs = append(errs, parseAnthropic(getenv, &cfg)...)
 	errs = append(errs, parseRetention(getenv, &cfg)...)
 
 	if len(errs) > 0 {
@@ -315,8 +321,8 @@ func Load(getenv func(string) string) (Config, error) {
 // account or region. The company MCP appears as whether it is configured and
 // how many tools are allowed, without its URL, token, tool names or argument.
 // The investigator appears as its mode ("off" when there is none), its model
-// and how many runs may run at once; the run budgets are left out. The
-// retention periods appear in days.
+// and how many runs may run at once; the run budgets and the Anthropic key are
+// left out. The retention periods appear in days.
 // A future secret field must be a Secret.
 func (c Config) LogAttrs() []slog.Attr {
 	return []slog.Attr{

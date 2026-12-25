@@ -137,7 +137,7 @@ func versionString() string {
 }
 
 // userAgent returns the User-Agent of the binary's requests to OSV, the Zero
-// Wire feed, New Relic and the company MCP.
+// Wire feed, New Relic, the company MCP and the Anthropic API.
 func userAgent() string { return "ops-copilot/" + version }
 
 func main() {

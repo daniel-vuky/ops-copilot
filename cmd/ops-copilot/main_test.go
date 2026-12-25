@@ -28,9 +28,11 @@ import (
 
 	_ "modernc.org/sqlite" // registers the "sqlite" driver for fixtures
 
+	"github.com/daniel-vuky/ops-copilot/internal/investigations"
 	"github.com/daniel-vuky/ops-copilot/internal/knowledge/adapters/extractor"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/clock"
+	"github.com/daniel-vuky/ops-copilot/internal/platform/config"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/jobs"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/logging"
 	"github.com/daniel-vuky/ops-copilot/internal/secretfilter"
@@ -59,9 +61,10 @@ func init() {
 // os.Executable(), and the fake Claude CLI when it is started as "claude"
 // (useFakeClaude). It returns before m.Run, so no test runs in the child.
 // Before the tests it replaces newCVESources with fakeCVESources,
-// newNewRelicAPI with fakeNewRelicAPI and newCompanyMCP with fakeCompanyMCP, so
-// no test, run()-based ones included, reaches OSV, the Zero Wire feed, New
-// Relic or a company MCP.
+// newNewRelicAPI with fakeNewRelicAPI, newCompanyMCP with fakeCompanyMCP and
+// newAnthropicAdapter with fakeAnthropicAdapter, so no test, run()-based ones
+// included, reaches OSV, the Zero Wire feed, New Relic, a company MCP or the
+// Anthropic API.
 func TestMain(m *testing.M) {
 	if isFakeClaude() {
 		os.Exit(playFakeClaude())
@@ -72,7 +75,31 @@ func TestMain(m *testing.M) {
 	newCVESources = fakeCVESources
 	newNewRelicAPI = fakeNewRelicAPI
 	newCompanyMCP = fakeCompanyMCP
+	newAnthropicAdapter = fakeAnthropicAdapter
 	os.Exit(m.Run())
+}
+
+// realNewAnthropicAdapter is the binary's newAnthropicAdapter, kept before
+// TestMain replaces it with fakeAnthropicAdapter: package variables are set
+// before TestMain runs. Only TestNewInvestigatorAdapter puts it back: a run
+// played with it would ask the real API.
+var realNewAnthropicAdapter = newAnthropicAdapter
+
+// anthropicE2EKey is a made-up ANTHROPIC_API_KEY.
+const anthropicE2EKey = "sk-ant-test-not-a-real-key-000" //nolint:gosec // G101: visibly made up
+
+// noAnthropic is the api investigator of a test that sets no other: it fails
+// every attempt for good.
+type noAnthropic struct{}
+
+func (noAnthropic) Investigate(context.Context, investigations.Request) (investigations.Outcome, error) {
+	return investigations.Outcome{}, fmt.Errorf("no test asks the Anthropic API: %w", investigations.ErrPermanent)
+}
+
+// fakeAnthropicAdapter replaces newAnthropicAdapter in every test of this
+// package, so no test, whatever its configuration, reaches the Anthropic API.
+func fakeAnthropicAdapter(config.Config, *slog.Logger) (investigations.Investigator, error) {
+	return noAnthropic{}, nil
 }
 
 func TestVersionString(t *testing.T) {
@@ -82,8 +109,8 @@ func TestVersionString(t *testing.T) {
 }
 
 // TestUserAgent checks the name the binary gives itself to OSV, the Zero Wire
-// feed, New Relic (ADR 0022 decision 2) and the company MCP (ADR 0023 decision
-// 8).
+// feed, New Relic (ADR 0022 decision 2), the company MCP (ADR 0023 decision 8)
+// and the Anthropic API (ADR 0033 decision 2).
 func TestUserAgent(t *testing.T) {
 	if got, want := userAgent(), "ops-copilot/dev"; got != want {
 		t.Fatalf("userAgent() = %q, want %q", got, want)

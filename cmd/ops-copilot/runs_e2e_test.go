@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/daniel-vuky/ops-copilot/internal/investigations"
+	"github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/anthropicapi"
 	"github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/claudecli"
 	invsqlite "github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
@@ -408,10 +409,11 @@ func runLogSecrets() map[string]string {
 }
 
 // TestNewInvestigatorAdapter checks the binary's own choice of the adapter:
-// the Claude CLI for cli, an untyped nil for the modes without one, so that
-// investigations are off (ADR 0024 decision 3), and an untyped nil with the
-// error when the adapter refuses its options. The options are the endpoint
-// and the logger only: DeepEqual finds any other, a func included.
+// the Claude CLI for cli, the Anthropic API for api, an untyped nil for
+// INVESTIGATOR unset, so that investigations are off (ADR 0024 decision 3), and
+// an untyped nil with the error when the adapter refuses its options. The
+// options of the CLI are the endpoint and the logger only: DeepEqual finds any
+// other, a func included. Building an adapter makes no request.
 func TestNewInvestigatorAdapter(t *testing.T) {
 	const endpoint = "http://127.0.0.1:1/mcp"
 	logger := slog.New(slog.DiscardHandler)
@@ -422,16 +424,28 @@ func TestNewInvestigatorAdapter(t *testing.T) {
 	if !reflect.DeepEqual(cliOptions(endpoint, logger), claudecli.Options{Endpoint: endpoint, Logger: logger}) {
 		t.Error("cliOptions sets more than the endpoint and the logger, or not these")
 	}
-	for _, mode := range []string{"", "api"} {
-		if inv, err := realNewInvestigatorAdapter(config.Config{Investigator: mode}, endpoint, logger); inv != nil || err != nil {
-			t.Errorf("newInvestigatorAdapter(%q) = %T, %v; want an untyped nil", mode, inv, err)
-		}
+	if inv, err := realNewInvestigatorAdapter(config.Config{}, endpoint, logger); inv != nil || err != nil {
+		t.Errorf("newInvestigatorAdapter(\"\") = %T, %v; want an untyped nil", inv, err)
 	}
 	if inv, err := realNewInvestigatorAdapter(config.Config{Investigator: "cli"}, "", logger); inv != nil || err == nil {
 		t.Errorf("newInvestigatorAdapter(cli) without an endpoint = %T, %v; want an untyped nil and an error", inv, err)
 	}
 	if inv, err := realNewInvestigatorAdapter(config.Config{Investigator: "cli"}, endpoint, nil); inv != nil || err == nil {
 		t.Errorf("newInvestigatorAdapter(cli) without a logger = %T, %v; want an untyped nil and an error", inv, err)
+	}
+
+	newAnthropicAdapter = realNewAnthropicAdapter
+	t.Cleanup(func() { newAnthropicAdapter = fakeAnthropicAdapter })
+	api := config.Config{Investigator: "api", AnthropicAPIKey: config.NewSecret(anthropicE2EKey)}
+	inv, err = realNewInvestigatorAdapter(api, endpoint, logger)
+	if _, ok := inv.(*anthropicapi.Adapter); !ok || err != nil {
+		t.Errorf("newInvestigatorAdapter(api) = %T, %v; want an *anthropicapi.Adapter", inv, err)
+	}
+	if inv, err := realNewInvestigatorAdapter(config.Config{Investigator: "api"}, endpoint, logger); inv != nil || err == nil {
+		t.Errorf("newInvestigatorAdapter(api) without a key = %T, %v; want an untyped nil and an error", inv, err)
+	}
+	if inv, err := realNewInvestigatorAdapter(api, endpoint, nil); inv != nil || err == nil {
+		t.Errorf("newInvestigatorAdapter(api) without a logger = %T, %v; want an untyped nil and an error", inv, err)
 	}
 }
 
@@ -946,43 +960,90 @@ func TestRunsResetAtStart(t *testing.T) {
 	assertLogOmits(t, logs, runLogSecrets())
 }
 
-// TestNoInvestigatorFailsRuns: with the binary's own newInvestigatorAdapter,
-// run warns once at start, for INVESTIGATOR unset or set to a mode this
-// binary has no adapter for, and the scheduler fails a queued run with
-// investigator_off at its first attempt (ADR 0024 decision 3, §12.1).
+// TestNoInvestigatorFailsRuns: with the binary's own newInvestigatorAdapter
+// and INVESTIGATOR unset, the only mode without an adapter, run warns once at
+// start and the scheduler fails a queued run with investigator_off at its
+// first attempt (ADR 0024 decision 3, §12.1).
 func TestNoInvestigatorFailsRuns(t *testing.T) {
-	for _, mode := range []string{"", "api"} {
-		t.Run("investigator="+mode, func(t *testing.T) {
-			keepDefaultLogger(t)
-			dir := t.TempDir()
-			seeded := seedRun(t, dir, false)
-			env := runRunsEnv(t, dir)
-			if mode != "" {
-				env["INVESTIGATOR"] = mode
-			}
+	keepDefaultLogger(t)
+	dir := t.TempDir()
+	seeded := seedRun(t, dir, false)
 
-			var got seededRun
-			code, stdout, stderr := serveUntilHealthyThen(t, envOf(env), func(*http.Client) {
-				got = pollRun(t, dir, seeded.ID, "failed")
-			})
-			if code != exitOK {
-				t.Fatalf("run() = %d, want 0; stderr %s", code, stderr)
-			}
-			if got.reason != "investigator_off" || got.tokens != 0 || got.turns != 0 || got.jobAttempts != 1 {
-				t.Errorf("run = %+v, want failed with investigator_off at attempt 1, nothing spent", got)
-			}
-			logs := stdout.String()
-			warn := runLines(t, logs, warnNoInvestigator)
-			if len(warn) != 1 || warn[0]["level"] != "WARN" {
-				t.Errorf("warning lines = %v, want one WARN", warn)
-			}
-			ended := runLines(t, logs, "investigations: run ended")
-			if len(ended) != 1 || ended[0]["end_reason"] != "investigator_off" || ended[0]["attempt"] != float64(1) {
-				t.Errorf("run ended lines = %v, want one with investigator_off at attempt 1", ended)
-			}
-			assertLogOmits(t, logs, runLogSecrets())
-		})
+	var got seededRun
+	code, stdout, stderr := serveUntilHealthyThen(t, envOf(runRunsEnv(t, dir)), func(*http.Client) {
+		got = pollRun(t, dir, seeded.ID, "failed")
+	})
+	if code != exitOK {
+		t.Fatalf("run() = %d, want 0; stderr %s", code, stderr)
 	}
+	if got.reason != "investigator_off" || got.tokens != 0 || got.turns != 0 || got.jobAttempts != 1 {
+		t.Errorf("run = %+v, want failed with investigator_off at attempt 1, nothing spent", got)
+	}
+	logs := stdout.String()
+	warn := runLines(t, logs, warnNoInvestigator)
+	if len(warn) != 1 || warn[0]["level"] != "WARN" {
+		t.Errorf("warning lines = %v, want one WARN", warn)
+	}
+	ended := runLines(t, logs, "investigations: run ended")
+	if len(ended) != 1 || ended[0]["end_reason"] != "investigator_off" || ended[0]["attempt"] != float64(1) {
+		t.Errorf("run ended lines = %v, want one with investigator_off at attempt 1", ended)
+	}
+	assertLogOmits(t, logs, runLogSecrets())
+}
+
+// TestAPIModeRunsE2E: with INVESTIGATOR=api an alert's run is played by the
+// adapter of newAnthropicAdapter, which gets the key, and its page shows the
+// mode api. There is no start-up check and no warning, and the key, which is in
+// the environment of the process as in the real server's, is in no log line and
+// not in the server configuration view (ADR 0033 decisions 3, 11 and 12).
+func TestAPIModeRunsE2E(t *testing.T) {
+	keepDefaultLogger(t)
+	fake := newTestInvestigator(false)
+	var key string
+	newAnthropicAdapter = func(cfg config.Config, _ *slog.Logger) (investigations.Investigator, error) {
+		key = cfg.AnthropicAPIKey.Reveal()
+		return fake, nil
+	}
+	t.Cleanup(func() { newAnthropicAdapter = fakeAnthropicAdapter })
+	env := runsEnv(t.TempDir())
+	env["INVESTIGATOR"] = "api"
+	env["ANTHROPIC_API_KEY"] = anthropicE2EKey
+	t.Setenv("ANTHROPIC_API_KEY", anthropicE2EKey)
+	e := startRunsE2E(t, env)
+	if key != anthropicE2EKey {
+		t.Errorf("newAnthropicAdapter got the key %q, want the configured one", key)
+	}
+
+	e.alert(e.newRelicToken(), "e2e-api-0001", runsTitle)
+	e.waitRun(1, 1, investigations.RunReported)
+	member := e.signedIn(stackMember)
+	d := readScreen[screenDetail](t, member, "/api/investigations/1")
+	if d.Investigator.Mode != "api" || d.Run == nil || d.Run.State != "reported" {
+		t.Errorf("investigator = %+v, run %+v; want the mode api and the run reported", d.Investigator, d.Run)
+	}
+	res, body := member.do(http.MethodGet, "/api/settings/server", nil)
+	if res.StatusCode != http.StatusOK || !strings.Contains(string(body), `"investigator":{"mode":"api"`) {
+		t.Errorf("GET /api/settings/server: status %d, body %s; want 200 with the mode api", res.StatusCode, body)
+	}
+	if piece := leaked(string(body), anthropicE2EKey); piece != "" {
+		t.Errorf("the server configuration view holds %q of the key", piece)
+	}
+
+	logs := e.stopAndLogs()
+	for _, msg := range []string{
+		warnNoInvestigator, "investigations: investigator ready", "investigations: investigator disabled",
+	} {
+		if l := runLines(t, logs, msg); len(l) != 0 {
+			t.Errorf("%q lines = %v, want none", msg, l)
+		}
+	}
+	if l := runLines(t, logs, "investigations: run ended"); len(l) != 1 || l[0]["state"] != "reported" {
+		t.Errorf("run ended lines = %v, want one reported", l)
+	}
+	if piece := leaked(logs, anthropicE2EKey); piece != "" {
+		t.Errorf("the log holds %q of the key", piece)
+	}
+	assertLogOmits(t, logs, runLogSecrets())
 }
 
 // TestRunExitsWhenRunResetFails checks that run exits with 1 when the

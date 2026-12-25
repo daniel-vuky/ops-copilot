@@ -40,6 +40,7 @@ var secretVars = []string{
 	"GOOGLE_CHAT_WEBHOOK_URL",
 	"NEW_RELIC_USER_API_KEY",
 	"COMPANY_MCP_TOKEN",
+	"ANTHROPIC_API_KEY",
 }
 
 // noDefaultVars are the commented variables that have no default to show, so
@@ -50,7 +51,7 @@ var noDefaultVars = []string{
 	"GOOGLE_CHAT_WEBHOOK_URL",
 	"NEW_RELIC_USER_API_KEY", "NEW_RELIC_ACCOUNT_ID",
 	"COMPANY_MCP_URL", "COMPANY_MCP_TOKEN", "COMPANY_MCP_TOOLS", "COMPANY_MCP_REPO_ARG",
-	"INVESTIGATOR",
+	"INVESTIGATOR", "ANTHROPIC_API_KEY",
 	"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
 }
 

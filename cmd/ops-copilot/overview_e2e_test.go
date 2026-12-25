@@ -272,22 +272,25 @@ func accessLevels(t *testing.T, logs string) map[string]string {
 	return out
 }
 
-// TestOverviewEmptyE2E: a server with nothing stored and nothing configured
-// answers both routes with zeros, for INVESTIGATOR=api, which has no
-// adapter, too; the guard and the common rules hold for both; only their 200
-// is a debug line; the last run survives a restart; and a part that cannot
-// be read makes the whole answer 500 with one fault line (ADR 0031 decisions
-// 1 to 4 and 12).
+// TestOverviewEmptyE2E starts run twice on a store with nothing in it. The
+// first start has only INVESTIGATOR=api configured: its investigator is ready
+// from the start (ADR 0033 decision 11), both routes answer with zeros, the
+// guard and the common rules hold for both, and only their 200 is a debug line.
+// The second has no INVESTIGATOR: its investigator is off, whether or not a key
+// is set, the last run of the first start is still shown, and a part that
+// cannot be read makes the whole answer 500 with one fault line (ADR 0031
+// decisions 1 to 4 and 12).
 func TestOverviewEmptyE2E(t *testing.T) {
 	const queryMark = "QUERYNUMBAT"
 	keepDefaultLogger(t)
 	env := runsEnv(t.TempDir())
 	env["INVESTIGATOR"] = "api"
+	env["ANTHROPIC_API_KEY"] = anthropicE2EKey
 	sessions := seedOverview(t, env, nil)
 	e := startOverviewE2E(t, env, sessions)
 	e.waitJobs(0, 0, 0)
 
-	e.wantAnswer(overviewStatus, `{"display_tz":"Asia/Ho_Chi_Minh","investigator":{"state":"off","mode":"off"},`+
+	e.wantAnswer(overviewStatus, `{"display_tz":"Asia/Ho_Chi_Minh","investigator":{"state":"ready","mode":"api"},`+
 		`"scheduler":{"state":"running","last_run_at":"T"},"company_mcp":{"state":"off"},"secret_filter":{"state":"on"},`+
 		`"badges":{"investigating":0,"new_urgent_findings":0}}`)
 	e.wantAnswer(overviewDashboard, `{"display_tz":"Asia/Ho_Chi_Minh","now":"T","alerts":{"newrelic":0,"azure":0},`+
@@ -335,12 +338,17 @@ func TestOverviewEmptyE2E(t *testing.T) {
 	wantNoErrorLine(t, logs)
 	assertLogOmits(t, logs, map[string]string{
 		"query": queryMark, "member": stackMember, "admin": stackAdmin, "stranger": e2eStranger,
+		"Anthropic key": anthropicE2EKey,
 	})
 
 	// The jobs of today ran, so the next start has none to run: what it says
 	// of the last one is what it read from the store.
 	e.exec("UPDATE jobs SET started_at = started_at - 86400000 WHERE started_at IS NOT NULL")
+	delete(env, "INVESTIGATOR") // the key stays, and is not used
 	e = startOverviewE2E(t, env, sessions)
+	if got, want := e.wantSame(overviewStatus), `"investigator":{"state":"off","mode":"off"}`; !strings.Contains(got, want) {
+		t.Errorf("GET %s without INVESTIGATOR = %s, want it to hold %s", overviewStatus, got, want)
+	}
 	lastRun := ""
 	waitFor(t, "the last run of the store", func() bool {
 		var ms int64
