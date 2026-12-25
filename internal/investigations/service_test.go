@@ -89,13 +89,26 @@ type queuedNotification struct {
 }
 
 // fakeNotify is an investigations.NotificationQueue that records its calls.
+// onQueue, when set, runs in each of them.
 type fakeNotify struct {
+	onQueue func()
+
 	mu    sync.Mutex
 	err   error
 	calls []queuedNotification
 }
 
+// fail makes every later Queue return err; nil lets them pass again.
+func (f *fakeNotify) fail(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
+}
+
 func (f *fakeNotify) Queue(ctx context.Context, n notify.Notification, recipients []string) (int64, error) {
+	if f.onQueue != nil {
+		f.onQueue()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, queuedNotification{n: n, recipients: recipients, inWrite: store.InWrite(ctx)})

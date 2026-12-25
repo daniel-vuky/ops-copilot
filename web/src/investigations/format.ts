@@ -117,7 +117,7 @@ export function failureSentence(
       // The alert is checked before the run starts, the report after it.
       return "Failed: a check for secrets failed, so no report was kept.";
     case "investigator_off":
-      return "Failed: no investigator is set up on this server.";
+      return "Failed: the investigator is off or disabled on this server.";
     case "investigator_failed":
       return "Failed: the investigator stopped with an error.";
     case "credential_expired":

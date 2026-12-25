@@ -208,7 +208,7 @@ describe("RunReport", () => {
     showReport(detail({ state: "failed", end_reason: "investigator_off" }));
 
     const banner = screen.getByRole("status");
-    expect(banner).toHaveTextContent("Failed: no investigator is set up on this server.");
+    expect(banner).toHaveTextContent("Failed: the investigator is off or disabled on this server.");
     expect(banner).not.toHaveTextContent("The partial finding below is kept.");
     expect(screen.getAllByRole("heading").map((h) => h.textContent)).toEqual(["Tool calls · 0"]);
   });

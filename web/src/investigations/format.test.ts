@@ -106,7 +106,7 @@ describe("failureSentence", () => {
     ["failed", "budget_turns", "Failed: turn budget reached after 30 turns."],
     ["failed", "budget_time", "Failed: time budget reached after 10m 00s."],
     ["failed", "filter_failed", "Failed: a check for secrets failed, so no report was kept."],
-    ["failed", "investigator_off", "Failed: no investigator is set up on this server."],
+    ["failed", "investigator_off", "Failed: the investigator is off or disabled on this server."],
     ["failed", "investigator_failed", "Failed: the investigator stopped with an error."],
     [
       "failed",
