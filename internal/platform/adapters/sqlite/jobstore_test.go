@@ -894,3 +894,38 @@ func TestActiveKeyUsesTheIndex(t *testing.T) {
 		t.Errorf("plan = %q, want a search of jobs_active_key on kind and unique_key", got)
 	}
 }
+
+// TestLastStarted checks the newest started_at is returned, whatever the
+// state or order of the rows (ADR 0031 decision 12).
+func TestLastStarted(t *testing.T) {
+	t.Parallel()
+	db, s := openJobs(t)
+	check := func(when string, want time.Time, wantOK bool) {
+		t.Helper()
+		got, ok, err := s.LastStarted(t.Context())
+		if err != nil {
+			t.Fatalf("%s: LastStarted: %v", when, err)
+		}
+		if ok != wantOK || !got.Equal(want) {
+			t.Errorf("%s: LastStarted = %v, %v; want %v, %v", when, got, ok, want, wantOK)
+		}
+	}
+	start := func(id int64, at time.Time) {
+		t.Helper()
+		if !mark(t, db, func(ctx context.Context) (bool, error) { return s.MarkRunning(ctx, id, at) }) {
+			t.Fatalf("MarkRunning(%d) = false, want true", id)
+		}
+	}
+
+	check("no job", time.Time{}, false)
+	a := mustInsert(t, db, s, newJob("a", jobNow))
+	b := mustInsert(t, db, s, newJob("b", jobNow))
+	mustInsert(t, db, s, newJob("c", jobNow)) // never started
+	check("no job started", time.Time{}, false)
+
+	newest := jobNow.Add(time.Hour)
+	start(a, newest)
+	mark(t, db, func(ctx context.Context) (bool, error) { return s.MarkSucceeded(ctx, a, newest) })
+	start(b, jobNow)
+	check("two jobs started", newest, true)
+}

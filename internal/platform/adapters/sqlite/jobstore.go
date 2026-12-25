@@ -25,9 +25,9 @@ const activeKeyQuery = `SELECT EXISTS (SELECT 1 FROM jobs
 
 // JobStore implements jobs.Store on the jobs table (migration 0001). Writes
 // and the claim reads use the write transaction of the caller's Write;
-// DueKinds, RunningIDs, QueuedByKind and ActiveKey use the reader pool;
-// Get and NextExhausted read in the caller's Write if ctx carries one,
-// else from the reader pool.
+// DueKinds, RunningIDs, QueuedByKind, LastStarted and ActiveKey use the
+// reader pool; Get and NextExhausted read in the caller's Write if ctx
+// carries one, else from the reader pool.
 type JobStore struct {
 	db *DB
 }
@@ -293,6 +293,18 @@ func (s *JobStore) QueuedByKind(ctx context.Context) (map[string]int, error) {
 		counts[kc.kind] = kc.n
 	}
 	return counts, nil
+}
+
+// LastStarted implements jobs.Store.
+func (s *JobStore) LastStarted(ctx context.Context) (time.Time, bool, error) {
+	var at sql.NullInt64
+	if err := s.db.Reader().QueryRowContext(ctx, "SELECT max(started_at) FROM jobs").Scan(&at); err != nil {
+		return time.Time{}, false, fmt.Errorf("jobs store: last started: %w", err)
+	}
+	if !at.Valid {
+		return time.Time{}, false, nil
+	}
+	return fromMilli(at.Int64), true, nil
 }
 
 // ActiveKey implements jobs.Store.

@@ -137,7 +137,10 @@ func (s *Scheduler) claimDue(ctx context.Context) {
 		s.stepFailed(ctx, stepDue, err)
 		return
 	}
-	s.stepOK(stepDue)
+	s.mu.Lock()
+	s.lastDueRead = s.clock.Now()
+	s.stepSucceeded(stepDue)
+	s.mu.Unlock()
 
 	for _, name := range kinds {
 		k := s.kind(name)
@@ -366,6 +369,7 @@ func (s *Scheduler) claim(ctx context.Context, k *kindState, skip []int64) (clai
 	s.log.Debug("job claimed", "kind", entry.job.Kind, "id", entry.job.ID, "attempt", entry.job.Attempt)
 	s.mu.Lock()
 	s.handlers++
+	s.lastRun = entry.start
 	s.mu.Unlock()
 	s.jobWG.Add(1)
 	go s.runJob(entry)
