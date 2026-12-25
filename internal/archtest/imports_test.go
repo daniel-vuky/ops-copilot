@@ -42,6 +42,8 @@ const (
 	reasonNewRelicNet  = "nrtools domain package imports net/http"
 	reasonCompany      = "docstools imports the company MCP proxy"
 	reasonCompanyNet   = "companymcp domain package imports net/http"
+	reasonOverview     = "a package under internal imports the dashboard's overview"
+	reasonOverviewConf = "overview imports the server configuration"
 	reasonTestKit      = "investigatortest is imported by a non-test file outside its own directory"
 	reasonTestKitTest  = "investigatortest is imported by a test file outside an external test package"
 )
@@ -106,6 +108,16 @@ const (
 	companyNetImport = "net/http"
 )
 
+// overviewTree is the directory of the dashboard's overview with its HTTP
+// adapter. Nothing in it, adapters included, may import configPkg (a path
+// inside the module) or a package below it, and nothing else under internal,
+// adapters included, may import overviewTree or a package below it: only cmd
+// wires it (ADR 0031 decision 1, ADR 0019 decision 1).
+const (
+	overviewTree = "internal/overview"
+	configPkg    = "internal/platform/config"
+)
+
 // investigatortestDir is the directory of the fake adapter and the shared
 // adapter test set. Only test files of an external test package (a package
 // name ending in "_test") may import it (a path inside the module) or a
@@ -132,7 +144,9 @@ var skipPaths = map[string]bool{
 // is held to first. Under internal and cmd, no file outside cvssAdapter may import go-cvss (ADR 0020
 // decision 1) and no file under docstoolsTree may import the investigator
 // (ADR 0021 decision 1), the New Relic tools (ADR 0022 decision 1) or the
-// company MCP proxy (ADR 0023 decision 1); apart from that, files in an
+// company MCP proxy (ADR 0023 decision 1). No file under overviewTree may
+// import configPkg, and no other file under internal may import overviewTree
+// (ADR 0031 decision 1). Apart from that, files in an
 // adapters directory may import anything, and every other file there may not
 // import the MCP SDK (ADR 0014 decision 1). Domain packages under internal are
 // held to importViolation too; cmd, which wires adapters, is not. Domain
@@ -193,6 +207,10 @@ func checkImports(fsys fs.FS, module string) ([]violation, error) {
 					reason = reasonNewRelic
 				case inTree(dir, docstoolsTree) && inTree(imp, module+"/"+companyTree):
 					reason = reasonCompany
+				case inTree(dir, overviewTree) && inTree(imp, module+"/"+configPkg):
+					reason = reasonOverviewConf
+				case root == "internal" && !inTree(dir, overviewTree) && inTree(imp, module+"/"+overviewTree):
+					reason = reasonOverview
 				case adapter:
 					// Adapters may import anything else.
 				case inTree(imp, mcpSDK):
@@ -344,8 +362,10 @@ func hasSegment(p, seg string) bool {
 // imports net/http, no file outside an adapter or a cmd test imports the MCP
 // SDK, no file outside the CVSS adapter imports go-cvss, no file under
 // internal/docstools imports the investigator, the New Relic tools or the
-// company MCP proxy, and investigatortest is imported only by test files of
-// an external test package.
+// company MCP proxy, no file under internal/overview imports the server
+// configuration, no other file under internal imports internal/overview, and
+// investigatortest is imported only by test files of an external test
+// package.
 func TestRepositoryFollowsImportRule(t *testing.T) {
 	t.Parallel()
 
@@ -493,6 +513,27 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		),
 		"internal/companymcpx/z.go": goFile("companymcpx", "net/http"),
 		"cmd/app/company.go":        goFile("main", module+"/internal/companymcp", module+"/internal/companymcp/adapters/mcpclient"),
+		// Nothing under internal/overview imports internal/platform/config,
+		// its adapters included, and nothing else under internal imports
+		// internal/overview, adapters included (ADR 0031 decision 1). It may
+		// import other domains, cmd wires it, and look-alike directories and
+		// test files are not the rule's concern.
+		"internal/overview/service.go": goFile("overview",
+			module+"/internal/platform/config",
+			module+"/internal/platform/configx",
+			module+"/internal/investigations",
+		),
+		"internal/overview/service_test.go": goFile("overview", module+"/internal/platform/config"),
+		"internal/overview/adapters/httpapi/routes.go": goFile("httpapi",
+			module+"/internal/overview",
+			module+"/internal/platform/config",
+		),
+		"internal/overviewx/x.go":              goFile("overviewx", module+"/internal/platform/config"),
+		"internal/reports/view.go":             goFile("reports", module+"/internal/overview", module+"/internal/overviewx"),
+		"internal/reports/view_test.go":        goFile("reports", module+"/internal/overview"),
+		"internal/reports/adapters/api/api.go": goFile("api", module+"/internal/overview", module+"/internal/overview/adapters/httpapi"),
+		"internal/docstools/overview.go":       goFile("docstools", module+"/internal/overview"),
+		"cmd/app/overview.go":                  goFile("main", module+"/internal/overview", module+"/internal/overview/adapters/httpapi", module+"/internal/platform/config"),
 		// investigatortest is imported only by test files of an external
 		// test package (ADR 0024 decision 1): not by a non-test file outside
 		// its own directory, adapters and cmd included, and not by a test
@@ -580,6 +621,7 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		{"investigator adapter in a docstools adapter", "internal/docstools/adapters/mcpsdk/server.go", module + "/internal/investigator/adapters/mcpsdk", reasonInvestigator},
 		{"companymcp in docstools", "internal/docstools/company.go", module + "/internal/companymcp", reasonCompany},
 		{"nrtools in docstools", "internal/docstools/newrelic.go", module + "/internal/nrtools", reasonNewRelic},
+		{"overview in docstools", "internal/docstools/overview.go", module + "/internal/overview", reasonOverview},
 		{"investigator in docstools", "internal/docstools/tools.go", module + "/internal/investigator", reasonInvestigator},
 		{"investigatortest in an adapter", "internal/investigations/adapters/claudecli/cli.go", module + "/internal/investigations/investigatortest", reasonTestKit},
 		{"investigatortest in an internal test package", "internal/investigations/inner_test.go", module + "/internal/investigations/investigatortest", reasonTestKitTest},
@@ -592,6 +634,11 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		{"net/http sub-package in notify", "internal/notify/x.go", "net/http/httputil", reasonNotifyNet},
 		{"net/http sub-package in an nrtools sub-package", "internal/nrtools/sub/y.go", "net/http/httptrace", reasonNewRelicNet},
 		{"net/http in nrtools", "internal/nrtools/tools.go", "net/http", reasonNewRelicNet},
+		{"configuration in an overview adapter", "internal/overview/adapters/httpapi/routes.go", module + "/internal/platform/config", reasonOverviewConf},
+		{"configuration in overview", "internal/overview/service.go", module + "/internal/platform/config", reasonOverviewConf},
+		{"overview in another adapter", "internal/reports/adapters/api/api.go", module + "/internal/overview", reasonOverview},
+		{"overview adapter in another adapter", "internal/reports/adapters/api/api.go", module + "/internal/overview/adapters/httpapi", reasonOverview},
+		{"overview in another domain", "internal/reports/view.go", module + "/internal/overview", reasonOverview},
 		{"look-alike of go-cvss in a domain", "internal/stacks/cvsslike.go", "github.com/pandatix/go-cvss-extra", reasonThirdParty},
 		{"go-cvss in another domain", "internal/stacks/score.go", "github.com/pandatix/go-cvss/31", reasonCVSS},
 		{"go-cvss in a cmd file", "cmd/app/cvss.go", "github.com/pandatix/go-cvss/31", reasonCVSS},
