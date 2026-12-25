@@ -17,4 +17,17 @@
 // retry may help; it is not a broken lock. During a run the adapter returns
 // an *investigations.CheckError for a broken lock only: a CLI that cannot
 // start is a plain error of fixed text there.
+//
+// Each attempt is one child, the leader of a process group of its own, with
+// the arguments of ADR 0029 decision 2 and only the five environment variables
+// of its decision 3 (command.go). It is killed with its group when the context ends,
+// at the first error of the reader, and when it still runs 2 s after its
+// result; it is always waited for (claudecli.go, decisions 2 and 5). It gets a
+// directory of its own, run-<16 hex> in the credential directory, which is
+// removed when it has ended. The last child to end also sweeps the credential
+// directory: only .credentials.json and .claude.json stay, and no child starts
+// during a sweep (rundir.go, decision 4). The start-up check sweeps, refuses
+// to run as root or on a writable root file system, then starts a child as for
+// a run, but with an empty configuration directory, and kills it at its first
+// init (check.go, decision 6).
 package claudecli
