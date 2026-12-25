@@ -15,8 +15,10 @@ import (
 // Investigate plays one attempt of a run. A turn is one answer of the
 // model, whatever tool calls it holds; the adapter reports each with
 // req.Turn, which decides whether the run goes on. Every tool call goes
-// through req.Tools.Call with req.Run. The adapter stores, logs and filters
-// nothing: the domain does.
+// through req.Tools.Call with req.Run. The adapter stores and filters
+// nothing: the domain does. It logs nothing but the api adapter's warning of
+// a failed request (ADR 0033 decision 10), and the cli adapter's of a file it
+// could not remove or a broken lock (ADR 0029 decisions 4 and 5).
 //
 //   - When Turn refuses, the domain has closed req.Run already: the adapter
 //     asks the model nothing more and returns the text so far with an error

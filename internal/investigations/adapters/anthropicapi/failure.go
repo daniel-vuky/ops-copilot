@@ -1,6 +1,7 @@
 package anthropicapi
 
 import (
+	"log/slog"
 	"net/http"
 	"regexp"
 
@@ -29,6 +30,13 @@ const (
 	failNotAStream failureKind = "not_a_stream"
 	// failIncomplete is a stream that ended without message_stop.
 	failIncomplete failureKind = "incomplete"
+	// failRefusal is an answer the model refused to give.
+	failRefusal failureKind = "refusal"
+	// failCut is an answer that reached a limit in a call or before any text.
+	failCut failureKind = "cut"
+	// failUnexpected is an answer with a stop reason not known here, or one
+	// that asks for tools without a call that can be run.
+	failUnexpected failureKind = "unexpected"
 )
 
 // failureTexts are the fixed texts of the errors.
@@ -39,9 +47,13 @@ var failureTexts = map[failureKind]string{
 	failTooLarge:   "anthropicapi: the API's response is over the size limit",
 	failNotAStream: "anthropicapi: the API's response is not an event stream",
 	failIncomplete: "anthropicapi: the API's stream ended before the answer was complete",
+	failRefusal:    "anthropicapi: the model refused to answer",
+	failCut:        "anthropicapi: the model's answer was cut before it could be used",
+	failUnexpected: "anthropicapi: the model's answer ended in a way that is not expected",
 }
 
-// failure is a request that gave no complete answer (ADR 0033 decision 9). It
+// failure is a request that gave no complete answer (ADR 0033 decision 9), or
+// a complete answer that ends the attempt with an error (decision 8). It
 // holds only what the log may show, already reduced: nothing of the API's
 // message, the request or the answer, and no error of another package.
 type failure struct {
@@ -64,6 +76,23 @@ func (f *failure) Unwrap() error {
 		return investigations.ErrPermanent
 	}
 	return nil
+}
+
+// attrs returns what the log says of f (ADR 0033 decision 10): the kind, and
+// each of the others when it is known.
+func (f *failure) attrs() []slog.Attr {
+	attrs := []slog.Attr{slog.String("kind", string(f.kind))}
+	if f.status != 0 {
+		attrs = append(attrs, slog.Int("status", f.status))
+	}
+	for _, a := range []struct{ name, value string }{
+		{"error_type", f.apiType}, {"category", f.category}, {"request_id", f.requestID},
+	} {
+		if a.value != "" {
+			attrs = append(attrs, slog.String(a.name, a.value))
+		}
+	}
+	return attrs
 }
 
 // permanentStatus reports whether the same request would get status again: any

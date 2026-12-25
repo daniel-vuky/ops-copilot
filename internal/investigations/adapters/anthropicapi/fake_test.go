@@ -246,3 +246,50 @@ func quoted(s string) string {
 	}
 	return strings.TrimSuffix(b.String(), "\n")
 }
+
+// sentBody is the body of a request, decoded.
+type sentBody struct {
+	Model     string        `json:"model"`
+	MaxTokens int64         `json:"max_tokens"`
+	System    []sentBlock   `json:"system"`
+	Tools     []sentTool    `json:"tools"`
+	Messages  []sentMessage `json:"messages"`
+}
+
+// sentTool is a tool as a request lists it.
+type sentTool struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema json.RawMessage `json:"input_schema"`
+}
+
+// sentMessage is a message of a request.
+type sentMessage struct {
+	Role    string      `json:"role"`
+	Content []sentBlock `json:"content"`
+}
+
+// sentBlock is a block of a message, of the system text or of a tool result.
+type sentBlock struct {
+	Type      string      `json:"type"`
+	Text      string      `json:"text"`
+	Thinking  string      `json:"thinking"`
+	Signature string      `json:"signature"`
+	ToolUseID string      `json:"tool_use_id"`
+	IsError   bool        `json:"is_error"`
+	Content   []sentBlock `json:"content"`
+}
+
+// Bodies returns the bodies of the requests so far, decoded.
+func (f *fakeAPI) Bodies() []sentBody {
+	f.t.Helper()
+	var out []sentBody
+	for i, req := range f.Requests() {
+		var body sentBody
+		if err := json.Unmarshal(req.Body, &body); err != nil {
+			f.t.Fatalf("the body of request %d: %v", i+1, err)
+		}
+		out = append(out, body)
+	}
+	return out
+}
