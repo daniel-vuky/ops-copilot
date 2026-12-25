@@ -249,6 +249,7 @@ func cliSecrets() map[string]string {
 		"SMTP_PASSWORD":          "mail-" + secretMark,
 		"NEW_RELIC_USER_API_KEY": "NRAK-" + strings.Repeat(secretMark, 3),
 		"COMPANY_MCP_TOKEN":      "company-" + secretMark,
+		"ANTHROPIC_API_KEY":      "sk-ant-test-not-a-real-key-" + secretMark,
 	}
 }
 

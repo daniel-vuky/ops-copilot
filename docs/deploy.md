@@ -1,6 +1,6 @@
 # Install and run Ops Copilot on a host
 
-These notes take you from an empty Linux host to a running Ops Copilot, and out of each state the updater can stop in. The reasons behind the design are in [ADR 0028](decisions/0028-set-conventions-for-the-host-install-and-the-updater.md) and, for the Claude CLI, in [ADR 0029](decisions/0029-set-conventions-for-the-cli-investigator-and-the-read-only-root.md).
+These notes take you from an empty Linux host to a running Ops Copilot, and out of each state the updater can stop in. The reasons behind the design are in [ADR 0028](decisions/0028-set-conventions-for-the-host-install-and-the-updater.md); for the Claude CLI they are in [ADR 0029](decisions/0029-set-conventions-for-the-cli-investigator-and-the-read-only-root.md), and for the Anthropic API in [ADR 0033](decisions/0033-set-conventions-for-the-api-investigator.md).
 
 - [What you get](#what-you-get)
 - [What the host needs](#what-the-host-needs)
@@ -231,13 +231,17 @@ With a wrong value the program does not start, and its log names the variable. D
 
 ### Switch the investigator mode
 
-`INVESTIGATOR` in `ops-copilot.env` also picks the image: `cli` runs `ops-copilot-cli`, `api` or empty runs `ops-copilot`. After changing it, let the updater replace the image instead of running `docker compose up -d` yourself:
+`INVESTIGATOR` in `ops-copilot.env` also picks the image: `cli` runs `ops-copilot-cli`, `api` or empty runs `ops-copilot`.
+
+For `api` the key comes first: with `INVESTIGATOR=api` and no valid `ANTHROPIC_API_KEY` the program does not start, in either image. Set both in one edit, as [Use the Anthropic API](#use-the-anthropic-api) says: when the mode changes the image, the timer applies a saved change within 5 minutes.
+
+After changing the mode, let the updater replace the image instead of running `docker compose up -d` yourself:
 
 ```sh
 systemctl start ops-copilot-update.service
 ```
 
-Between `api` and empty the image stays the same, so there `docker compose up -d` is the right command.
+Between `api` and empty the image stays the same, so the updater has nothing to replace. There `cd /opt/ops-copilot && docker compose up -d` is the right command.
 
 In `cli` mode the Claude CLI investigates the alerts. It needs three things: a container made from the current `compose.yaml`, a sign-in, and a direct route to the internet (see [the next section](#a-proxy-for-outgoing-traffic)).
 
@@ -291,9 +295,62 @@ docker logs ops-copilot 2>&1 | grep 'investigator ready'
 | `root_writable` | The root file system of the container is writable: the container was made from an old `compose.yaml`, or `compose.override.yaml` changes `read_only` | Run `install.sh` again, then `docker compose up -d`, as described above |
 | `cli_not_started` | The CLI did not start, or did not reach the internal tools of Ops Copilot | Run `install.sh` again, which also corrects the owner of `claude/`. Then run `docker restart ops-copilot`, which checks again |
 
+#### Use the Anthropic API
+
+In `api` mode Ops Copilot asks the Anthropic API itself. The alerts, documents, New Relic data and company code an investigation reads go there, so check first that your company's contract with Anthropic covers them.
+
+There is no sign-in. Keep the directory `claude/` all the same: the container does not start without it.
+
+1. Make an API key in the Claude Console, in your company's organisation.
+2. Set both lines in `ops-copilot.env`, in one edit: the timer can run between two edits, and with `api` and no key neither image starts. A file from an older install has no line for the key: add it.
+
+   ```sh
+   INVESTIGATOR=api
+   ANTHROPIC_API_KEY=<the key>
+   ```
+
+3. Coming from `cli`, let the updater replace the image: `systemctl start ops-copilot-update.service`. Coming from empty, run `cd /opt/ops-copilot && docker compose up -d`. If the updater fails, the journal says why; after a mistake in the key it is [The previous image failed as well](#the-previous-image-failed-as-well).
+4. Open Settings. The Investigator row of the server configuration says `api · Anthropic Go SDK`.
+5. If you came from `cli` and do not go back, remove the credential of the Claude CLI now, see [Sign the Claude CLI in](#sign-the-claude-cli-in).
+
+The row in Settings does not say that the key works: the start checks only its form. The first investigation is the first use of the key. When a request to the API fails, the log says why:
+
+```sh
+docker logs ops-copilot 2>&1 | grep 'the Anthropic API request failed' | tail -n 5
+```
+
+With `LOG_LEVEL` at `error` this line is not logged. It holds the `run_id`, a `kind` and, when known, the `status` of the HTTP response, the `error_type`, the `category` of a refusal and the `request_id`, which Anthropic's support can ask for. It never holds the message of the API. The lines of the same `run_id` that say how the run ended also hold its `investigation_id`; with `LOG_LEVEL` at `warn` they are not logged.
+
+One line is one failed attempt. After most failures Ops Copilot tries again, up to 3 attempts for an investigation. It does not try again after a `refusal`, or after a `status` from 400 to 499 other than 408, 409 and 429: the investigation then fails at once, with `the investigator stopped with an error`.
+
+| `kind` | `status` | Likely meaning | What to do |
+|---|---|---|---|
+| `status` | 401 or 403 | The key is wrong or revoked, or may not do this | Check the key in the Claude Console, and replace it as below |
+| `status` | 404 | The API does not know the model, or the key may not use it | Correct `MODEL` |
+| `status` | 400 | The API does not accept the request: the schema of a tool in `COMPANY_MCP_TOOLS`, a prompt that is too long, or a `MODEL` that gives fewer than 32,000 output tokens; or, with a new organisation, no credit: check the billing in the Claude Console | If every investigation fails since `MODEL` was changed, choose another. If investigations of projects with repositories fail at their first request, before any step, take the tools out of `COMPANY_MCP_TOOLS`, then put them back one by one to find the one; each change needs `docker compose up -d`. If they fail after many steps, lower `INVESTIGATION_MAX_TOKENS` |
+| `status` | 429 | A limit of your organisation is reached | Wait. If it comes back, lower `INVESTIGATION_CONCURRENCY`, or have the limit raised |
+| `status` | 408, 409, or 500 and above | An outage or an overload of the API | Wait. If it lasts, look at Anthropic's status page |
+| `status` | another one from 400 to 499 | The API refuses the request for another reason | Look at the `error_type`: with `billing_error`, check the billing in the Claude Console. Otherwise ask Anthropic's support, with the `request_id` |
+| `connection` | none, or 200 | The API was not reached, or the connection broke off or went silent | Check the network of the host and [its proxy](#a-proxy-for-outgoing-traffic). The container must reach `https://api.anthropic.com` |
+| `not_a_stream` | below 400 | Something other than the answer of the API came back, such as a redirect or a page | Look for a proxy or a filter between the host and the API that answers in its place |
+| `stream`, `incomplete` or `too_large` | 200 | The answer reported an error, ended too early or was larger than 16 MiB | Wait, as for an outage. If it stays, ask Anthropic's support, with the `request_id` |
+| `refusal` | 200 | The model refused to answer. An alert that reads like an attack can cause it | Look into this alert yourself. If it happens often, try another `MODEL` |
+| `cut` | 200 | The answer reached a length limit before it could be used | If it happens only in long investigations, lower `INVESTIGATION_MAX_TOKENS`. Otherwise, if it stays, try another `MODEL` |
+| `unexpected` | 200 | The answer ended in a way this version does not know, or asked for a tool with an input that cannot be used | If it stays, try another `MODEL`; if that does not help, it needs a corrected image, which the updater installs by itself when there is one |
+
+To replace the key, change it in `ops-copilot.env`, then run:
+
+```sh
+cd /opt/ops-copilot && docker compose up -d
+```
+
+Revoke the old key in the Claude Console after that, not before.
+
 ### A proxy for outgoing traffic
 
 `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` in `ops-copilot.env` are for the container only. Images are pulled by Docker itself, which has its own proxy settings.
+
+In `api` mode the requests to the Anthropic API use these variables.
 
 The Claude CLI does not get these variables, because they can hold a password. So `cli` mode needs a direct route to the internet: on a host that has only a proxy, it does not work.
 

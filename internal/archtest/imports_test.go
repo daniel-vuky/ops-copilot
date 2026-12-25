@@ -44,6 +44,7 @@ const (
 	reasonCompanyNet   = "companymcp domain package imports net/http"
 	reasonOverview     = "a package under internal imports the dashboard's overview"
 	reasonOverviewConf = "overview imports the server configuration"
+	reasonAnthropicSDK = "the Anthropic SDK is imported outside internal/investigations/adapters/anthropicapi"
 	reasonTestKit      = "investigatortest is imported by a non-test file outside its own directory"
 	reasonTestKitTest  = "investigatortest is imported by a test file outside an external test package"
 )
@@ -68,6 +69,14 @@ var notifyNetImports = []string{"net/smtp", "net/http", "crypto/tls"}
 const (
 	cvssModule  = "github.com/pandatix/go-cvss"
 	cvssAdapter = "internal/cve/adapters/cvss"
+)
+
+// anthropicModule is the module path of the Anthropic SDK, of any major
+// version, which only anthropicAdapter, with its sub-packages, may import (ADR
+// 0033 decision 1).
+const (
+	anthropicModule  = "github.com/anthropics/anthropic-sdk-go"
+	anthropicAdapter = "internal/investigations/adapters/anthropicapi"
 )
 
 // cveDomain is the directory of the CVE domain, whose non-adapter packages
@@ -141,10 +150,12 @@ var skipPaths = map[string]bool{
 // every import that breaks the rules, in walk (lexical) order. module is
 // the module path from go.mod. Test files are held only to the
 // investigatortest rule (testKitViolation), which every file of every tree
-// is held to first. Under internal and cmd, no file outside cvssAdapter may import go-cvss (ADR 0020
-// decision 1) and no file under docstoolsTree may import the investigator
-// (ADR 0021 decision 1), the New Relic tools (ADR 0022 decision 1) or the
-// company MCP proxy (ADR 0023 decision 1). No file under overviewTree may
+// is held to first. Under internal and cmd, no file outside cvssAdapter may
+// import go-cvss (ADR 0020 decision 1), no file outside anthropicAdapter may
+// import the Anthropic SDK (ADR 0033 decision 1) and no file under
+// docstoolsTree may import the investigator (ADR 0021 decision 1), the New
+// Relic tools (ADR 0022 decision 1) or the company MCP proxy (ADR 0023
+// decision 1). No file under overviewTree may
 // import configPkg, and no other file under internal may import overviewTree
 // (ADR 0031 decision 1). Apart from that, files in an
 // adapters directory may import anything, and every other file there may not
@@ -201,6 +212,8 @@ func checkImports(fsys fs.FS, module string) ([]violation, error) {
 					reason = webImportViolation(imp, module)
 				case inTree(imp, cvssModule) && !inTree(dir, cvssAdapter):
 					reason = reasonCVSS
+				case inTree(imp, anthropicModule) && !inTree(dir, anthropicAdapter):
+					reason = reasonAnthropicSDK
 				case inTree(dir, docstoolsTree) && inTree(imp, module+"/"+investigatorTree):
 					reason = reasonInvestigator
 				case inTree(dir, docstoolsTree) && inTree(imp, module+"/"+nrtoolsTree):
@@ -360,7 +373,8 @@ func hasSegment(p, seg string) bool {
 // package imports net/smtp, net/http or crypto/tls, no CVE domain package
 // imports net/http or encoding/xml, no nrtools or companymcp domain package
 // imports net/http, no file outside an adapter or a cmd test imports the MCP
-// SDK, no file outside the CVSS adapter imports go-cvss, no file under
+// SDK, no file outside the CVSS adapter imports go-cvss, no file outside
+// the api investigator's adapter imports the Anthropic SDK, no file under
 // internal/docstools imports the investigator, the New Relic tools or the
 // company MCP proxy, no file under internal/overview imports the server
 // configuration, no other file under internal imports internal/overview, and
@@ -444,6 +458,25 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		"cmd/app/cvss_test.go":                goFile("main", "github.com/pandatix/go-cvss/31"),
 		"internal/cve/score_test.go":          goFile("cve", "github.com/pandatix/go-cvss/31", "net/http"),
 		"web/cvss.go":                         goFile("web", "github.com/pandatix/go-cvss/31"),
+		// The Anthropic SDK only under
+		// internal/investigations/adapters/anthropicapi (ADR 0033 decision
+		// 1): not in another adapter, a look-alike directory, a domain
+		// package or cmd; a look-alike module and test files are not the
+		// rule's concern.
+		"internal/investigations/adapters/anthropicapi/client.go": goFile("anthropicapi",
+			"github.com/anthropics/anthropic-sdk-go/v2",
+			"github.com/anthropics/anthropic-sdk-go/v2/option",
+		),
+		"internal/investigations/adapters/anthropicapi/sub/x.go": goFile("sub", "github.com/anthropics/anthropic-sdk-go/v2"),
+		"internal/investigations/adapters/anthropicapix/x.go":    goFile("anthropicapix", "github.com/anthropics/anthropic-sdk-go/v2"),
+		"internal/investigations/adapters/claudecli/sdk.go":      goFile("claudecli", "github.com/anthropics/anthropic-sdk-go/v2/option"),
+		// Any major version of the module, and its path without one.
+		"internal/investigations/adapters/claudecli/sdkv1.go": goFile("claudecli", "github.com/anthropics/anthropic-sdk-go"),
+		"internal/investigations/adapters/claudecli/sdkv3.go": goFile("claudecli", "github.com/anthropics/anthropic-sdk-go/v3/option"),
+		"internal/investigations/sdk.go":                      goFile("investigations", "github.com/anthropics/anthropic-sdk-go/v2"),
+		"internal/investigations/sdk_test.go":                 goFile("investigations", "github.com/anthropics/anthropic-sdk-go/v2"),
+		"internal/investigations/sdklike.go":                  goFile("investigations", "github.com/anthropics/anthropic-sdk-go-extra"),
+		"cmd/app/anthropic.go":                                goFile("main", "github.com/anthropics/anthropic-sdk-go/v2"),
 		// Non-adapter internal/cve code never imports net/http (or a
 		// sub-package) or encoding/xml (ADR 0020 decision 1, ADR 0018
 		// decision 2); its adapters, other domains and a look-alike
@@ -623,9 +656,15 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		{"nrtools in docstools", "internal/docstools/newrelic.go", module + "/internal/nrtools", reasonNewRelic},
 		{"overview in docstools", "internal/docstools/overview.go", module + "/internal/overview", reasonOverview},
 		{"investigator in docstools", "internal/docstools/tools.go", module + "/internal/investigator", reasonInvestigator},
+		{"Anthropic SDK in a look-alike adapter", "internal/investigations/adapters/anthropicapix/x.go", "github.com/anthropics/anthropic-sdk-go/v2", reasonAnthropicSDK},
 		{"investigatortest in an adapter", "internal/investigations/adapters/claudecli/cli.go", module + "/internal/investigations/investigatortest", reasonTestKit},
+		{"Anthropic SDK in another adapter", "internal/investigations/adapters/claudecli/sdk.go", "github.com/anthropics/anthropic-sdk-go/v2/option", reasonAnthropicSDK},
+		{"Anthropic SDK without a major version", "internal/investigations/adapters/claudecli/sdkv1.go", "github.com/anthropics/anthropic-sdk-go", reasonAnthropicSDK},
+		{"Anthropic SDK of another major version", "internal/investigations/adapters/claudecli/sdkv3.go", "github.com/anthropics/anthropic-sdk-go/v3/option", reasonAnthropicSDK},
 		{"investigatortest in an internal test package", "internal/investigations/inner_test.go", module + "/internal/investigations/investigatortest", reasonTestKitTest},
 		{"investigatortest in its own sub-package", "internal/investigations/investigatortest/sub/y.go", module + "/internal/investigations/investigatortest", reasonTestKit},
+		{"Anthropic SDK in a domain package", "internal/investigations/sdk.go", "github.com/anthropics/anthropic-sdk-go/v2", reasonAnthropicSDK},
+		{"look-alike of the Anthropic SDK in a domain", "internal/investigations/sdklike.go", "github.com/anthropics/anthropic-sdk-go-extra", reasonThirdParty},
 		{"investigatortest in a domain package", "internal/investigations/wiring.go", module + "/internal/investigations/investigatortest", reasonTestKit},
 		{"net/smtp in notify", "internal/notify/send.go", "net/smtp", reasonNotifyNet},
 		{"net/http in notify", "internal/notify/send.go", "net/http", reasonNotifyNet},
@@ -641,6 +680,7 @@ func TestImportRuleCatchesViolations(t *testing.T) {
 		{"overview in another domain", "internal/reports/view.go", module + "/internal/overview", reasonOverview},
 		{"look-alike of go-cvss in a domain", "internal/stacks/cvsslike.go", "github.com/pandatix/go-cvss-extra", reasonThirdParty},
 		{"go-cvss in another domain", "internal/stacks/score.go", "github.com/pandatix/go-cvss/31", reasonCVSS},
+		{"Anthropic SDK in a cmd file", "cmd/app/anthropic.go", "github.com/anthropics/anthropic-sdk-go/v2", reasonAnthropicSDK},
 		{"go-cvss in a cmd file", "cmd/app/cvss.go", "github.com/pandatix/go-cvss/31", reasonCVSS},
 		{"MCP SDK in a cmd file", "cmd/app/mcp.go", "github.com/modelcontextprotocol/go-sdk/mcp", reasonMCPSDK},
 		{"investigatortest in a cmd file", "cmd/app/runs.go", module + "/internal/investigations/investigatortest", reasonTestKit},

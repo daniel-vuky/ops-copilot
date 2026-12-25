@@ -1,10 +1,11 @@
 #!/bin/sh
 # Smoke test for one release image (ADR 0001 §15; ADR 0003 §4 for the cli
-# image; ADR 0029 decision 12), run by `make smoke-images` after `make
-# images`. The server starts as deploy/compose.yaml starts it: on a read-only
-# root, where only /data and the credential directory of the Claude CLI can
-# be written. Docker only: the HTTP probes and the distroless stat run in the
-# toolchain image, so the host needs no HTTP client.
+# image; ADR 0029 decision 12; ADR 0033 decision 13), run by `make
+# smoke-images` after `make images`. The server starts as deploy/compose.yaml
+# starts it: on a read-only root, where only /data and the credential
+# directory of the Claude CLI can be written. Docker only: the HTTP probes and
+# the distroless stat run in the toolchain image, so the host needs no HTTP
+# client.
 #
 # Environment:
 #   IMAGE            image to test, e.g. ops-copilot:local (required)
@@ -18,13 +19,16 @@
 #
 # Exits 0 when every check passes. On failure it prints the reason and the
 # logs of the server containers on stderr and exits non-zero. These are
-# always removed with their anonymous volumes: the server container, the cli
-# image's two more with INVESTIGATOR=cli, and the in-image check's. So are
-# the extract child's container and the temporary file that holds the child's
-# stderr, once the running `docker run` returns.
+# always removed with their anonymous volumes: the server container, the app
+# image's one more with INVESTIGATOR=api (oc-smoke-<pid>-api), the cli image's
+# two more with INVESTIGATOR=cli, and the in-image check's. So are the extract
+# child's container and the temporary file that holds the child's stderr, once
+# the running `docker run` returns.
 #
 # Some checks match texts or constants; keep them in step with
 # cmd/ops-copilot/main.go ("web UI not embedded"),
+# cmd/ops-copilot/runs.go (msgNoInvestigator, "investigations: no
+# investigator"),
 # internal/platform/adapters/sqlite/sqlite.go ("data dir is accessible by
 # group or others"), internal/knowledge/errors.go ("cannot be parsed"),
 # internal/knowledge/adapters/childproc/childproc.go (childEnv, childDir,
@@ -65,7 +69,7 @@ cleanup() {
 	if [ -n "$errfile" ]; then rm -f "$errfile"; fi
 	docker rm -f "$name-extract" >/dev/null 2>&1 || true
 	docker rm -fv "$name-check" >/dev/null 2>&1 || true
-	for server in "$name" "$name-cli" "$name-old"; do
+	for server in "$name" "$name-api" "$name-cli" "$name-old"; do
 		if [ "$status" -ne 0 ] && docker container inspect "$server" >/dev/null 2>&1; then
 			echo "--- logs of $server ($IMAGE) ---" >&2
 			docker logs "$server" >&2 2>&1 || true
@@ -87,12 +91,12 @@ pass() {
 	echo "smoke: $IMAGE: ok: $*"
 }
 
-# probe <path>: GET http://127.0.0.1:8080<path> from inside the container's
-# network namespace and print the body.
+# probe <container name> <path>: GET http://127.0.0.1:8080<path> from inside
+# the container's network namespace and print the body.
 probe() {
 	docker run --rm --pull=never --cap-drop ALL --security-opt no-new-privileges \
-		--network "container:$name" "$TOOLCHAIN_IMAGE" \
-		curl -fsS --max-time 5 "http://127.0.0.1:8080$1"
+		--network "container:$1" "$TOOLCHAIN_IMAGE" \
+		curl -fsS --max-time 5 "http://127.0.0.1:8080$2"
 }
 
 # 1. Start as the image's own user, with no capabilities, on a read-only
@@ -126,25 +130,30 @@ serve_old() {
 }
 serve "$name"
 
-# 2. Wait up to 60 s for /healthz to answer ok; stop early if the container
-#    exits.
-deadline=$(($(date +%s) + 60))
-while :; do
-	# Compare stdout only; a timeout probes once more to show the error.
-	if body=$(probe /healthz 2>/dev/null) && [ "$body" = ok ]; then break; fi
-	running=$(docker container inspect -f '{{.State.Running}}' "$name" 2>/dev/null || echo false)
-	if [ "$running" != true ]; then
-		fail "the container stopped before /healthz answered ok"
-	fi
-	if [ "$(date +%s)" -ge "$deadline" ]; then
-		fail "/healthz did not answer ok within 60 s; last probe: $(probe /healthz 2>&1 || true)"
-	fi
-	sleep 2
-done
+# 2. The server answers.
+#
+# wait_healthy <container name>: wait up to 60 s for /healthz to answer ok;
+# stop early if the container exits.
+wait_healthy() {
+	deadline=$(($(date +%s) + 60))
+	while :; do
+		# Compare stdout only; a timeout probes once more to show the error.
+		if body=$(probe "$1" /healthz 2>/dev/null) && [ "$body" = ok ]; then break; fi
+		running=$(docker container inspect -f '{{.State.Running}}' "$1" 2>/dev/null || echo false)
+		if [ "$running" != true ]; then
+			fail "$1 stopped before /healthz answered ok"
+		fi
+		if [ "$(date +%s)" -ge "$deadline" ]; then
+			fail "/healthz of $1 did not answer ok within 60 s; last probe: $(probe "$1" /healthz 2>&1 || true)"
+		fi
+		sleep 2
+	done
+}
+wait_healthy "$name"
 pass "/healthz answers ok"
 
 # 3. The binary embeds the built SPA, not the placeholder page.
-index=$(probe /) || fail "GET / failed"
+index=$(probe "$name" /) || fail "GET / failed"
 case "$index" in
 *'<div id="root">'*) pass 'GET / serves the SPA' ;;
 *) fail 'GET / does not contain <div id="root"> (placeholder page?)' ;;
@@ -157,6 +166,13 @@ case "$logs" in
 *'data dir is accessible by group or others'*) fail "the store says /data is open to group or others" ;;
 esac
 pass "no UI or data dir warning in the logs"
+# This server has no INVESTIGATOR, so its log must hold the text that step 12
+# wants absent: a text that changed cannot make that check pass.
+case "$logs" in
+*'investigations: no investigator'*) ;;
+*) fail "a server without INVESTIGATOR does not log 'investigations: no investigator', the text step 12 looks for" ;;
+esac
+pass "without INVESTIGATOR the log says that there is no investigator"
 
 # 4. Runtime user and revision label.
 user=$(docker image inspect -f '{{.Config.User}}' "$IMAGE")
@@ -354,6 +370,21 @@ if [ "$KIND" = cli ]; then
 	running=$(docker container inspect -f '{{.State.Running}}' "$name-old" 2>/dev/null || echo false)
 	[ "$running" = true ] || fail "the server on a writable root stopped after its start-up check"
 	pass "on a writable root the server disables the investigator (root_writable) and goes on"
+fi
+
+# 12. app image: the server starts with INVESTIGATOR=api and a key, has its
+#     investigator, and does not log the key (ADR 0033 decision 13). The key is
+#     made up and there is no network: the start asks nothing of the API.
+if [ "$KIND" = app ]; then
+	api_key=sk-ant-smoke-test-not-a-real-key
+	serve "$name-api" --network none -e INVESTIGATOR=api -e ANTHROPIC_API_KEY="$api_key"
+	wait_healthy "$name-api"
+	logs=$(docker logs "$name-api" 2>&1) || fail "the logs of $name-api cannot be read: $logs"
+	case "$logs" in
+	*'investigations: no investigator'*) fail "a server with INVESTIGATOR=api and a key has no investigator" ;;
+	*"$api_key"*) fail "a server with INVESTIGATOR=api logs its key" ;;
+	esac
+	pass "with INVESTIGATOR=api and a key /healthz answers ok, and the log does not hold the key"
 fi
 
 echo "smoke: $IMAGE: PASS"

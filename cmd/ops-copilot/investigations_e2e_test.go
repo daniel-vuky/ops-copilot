@@ -154,14 +154,11 @@ func TestRunBudget(t *testing.T) {
 
 // TestInvestigationsScreenE2E: the screen's reads are served behind the
 // /api guard to any member, with no CSRF token, and show the server's
-// settings; for an INVESTIGATOR this binary has no adapter for, the mode is
-// off and the run failed with investigator_off (ADR 0027 decisions 2 to 4,
-// 11).
+// settings; with INVESTIGATOR unset, the mode is off and the run failed with
+// investigator_off (ADR 0027 decisions 2 to 4, 11).
 func TestInvestigationsScreenE2E(t *testing.T) {
 	keepDefaultLogger(t)
-	env := runsEnv(t.TempDir())
-	env["INVESTIGATOR"] = "api" // configured, with no adapter in this binary
-	e := startRunsE2E(t, env)
+	e := startRunsE2E(t, runsEnv(t.TempDir()))
 	tok := e.newRelicToken()
 
 	for _, path := range screenPaths {

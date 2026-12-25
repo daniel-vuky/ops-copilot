@@ -84,7 +84,7 @@ describe("ServerConfigPanel", () => {
 
   it.each<[string, ServerConfigResponse["investigator"], string]>([
     ["with the pinned version for cli", { mode: "cli", cli_version: "2.1.326" }, "cli · claude -p, Claude Code 2.1.326"],
-    ["as the mode for api", { mode: "api", cli_version: null }, "api"],
+    ["with the SDK for api", { mode: "api", cli_version: null }, "api · Anthropic Go SDK"],
     ["as Off for off", { mode: "off", cli_version: null }, "Off"],
   ])("shows the Investigator row %s", async (_name, investigator, text) => {
     serve(() => json(200, config({ investigator })));

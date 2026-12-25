@@ -15,17 +15,18 @@ function listText(list: string[]): string {
 }
 
 /**
- * investigatorText is the Investigator row (ADR 0029 decision 13): the pinned
- * Claude CLI in cli mode, Off when there is no investigator, else the mode.
+ * investigatorText is the Investigator row (ADR 0029 decision 13, ADR 0033
+ * decision 12): the pinned Claude CLI in cli mode, the Anthropic Go SDK in api
+ * mode, Off when there is no investigator.
  */
 function investigatorText(row: ServerConfigResponse["investigator"]): string {
   switch (row.mode) {
     case "cli":
       return `cli · claude -p, Claude Code ${row.cli_version}`;
+    case "api":
+      return "api · Anthropic Go SDK";
     case "off":
       return "Off";
-    default:
-      return row.mode;
   }
 }
 

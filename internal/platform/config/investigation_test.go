@@ -84,7 +84,10 @@ func TestInvestigatorMode(t *testing.T) {
 	for _, mode := range []string{"cli", "api", ""} {
 		t.Run("accepts "+strconv.Quote(mode), func(t *testing.T) {
 			t.Parallel()
-			cfg, err := config.Load(env(withRequired(map[string]string{investigatorVar: mode})))
+			// The key is required for api and not used in the other modes.
+			cfg, err := config.Load(env(withRequired(map[string]string{
+				investigatorVar: mode, anthropicKeyVar: validAnthropicKey,
+			})))
 			if err != nil {
 				t.Fatalf("Load: unexpected error: %v", err)
 			}
@@ -186,6 +189,7 @@ func TestInvestigationErrorsInOrder(t *testing.T) {
 		maxTokensVar:        "999",
 		maxTurnsVar:         "0",
 		maxMinutesVar:       "61",
+		anthropicKeyVar:     "sk-ant-short",
 	})))
 	if err == nil {
 		t.Fatal("Load: want an error, got nil")
@@ -193,6 +197,7 @@ func TestInvestigationErrorsInOrder(t *testing.T) {
 	want := []string{
 		"ZERO_WIRE_ENABLED: must be true or false",
 		investigatorBad, modelBad, concurrencyBad, maxTokensBad, maxTurnsBad, maxMinutesBad,
+		anthropicKeyBad,
 	}
 	if got := strings.Split(err.Error(), "\n"); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("error lines = %q, want %q", got, want)
@@ -218,7 +223,8 @@ func TestLogAttrsInvestigation(t *testing.T) {
 		{
 			name: "api",
 			env: map[string]string{
-				investigatorVar: "api", modelVar: "claude-sonnet-5-5", concurrencyVar: "4",
+				investigatorVar: "api", anthropicKeyVar: validAnthropicKey,
+				modelVar: "claude-sonnet-5-5", concurrencyVar: "4",
 				maxTokensVar: "1234567", maxTurnsVar: "177", maxMinutesVar: "59",
 			},
 			want: map[string]string{

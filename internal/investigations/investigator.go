@@ -15,8 +15,10 @@ import (
 // Investigate plays one attempt of a run. A turn is one answer of the
 // model, whatever tool calls it holds; the adapter reports each with
 // req.Turn, which decides whether the run goes on. Every tool call goes
-// through req.Tools.Call with req.Run. The adapter stores, logs and filters
-// nothing: the domain does.
+// through req.Tools.Call with req.Run. The adapter stores and filters
+// nothing: the domain does. It logs nothing but the api adapter's warning of
+// a failed request (ADR 0033 decision 10), and the cli adapter's of a file it
+// could not remove or a broken lock (ADR 0029 decisions 4 and 5).
 //
 //   - When Turn refuses, the domain has closed req.Run already: the adapter
 //     asks the model nothing more and returns the text so far with an error
@@ -71,12 +73,15 @@ type Limits struct {
 	Tokens, Turns int64
 }
 
-// TurnReport is what the adapter learned of one answer (ADR 0024 §2).
+// TurnReport is what the adapter learned of one answer (ADR 0024 §2, as
+// amended by ADR 0033 decision 8).
 type TurnReport struct {
 	// Usage is what the adapter learned since the last Turn, a correction
 	// of an earlier figure included.
 	Usage Usage
-	// Final says the answer holds no tool call: the model is done.
+	// Final says that the model is done: the answer ends the run. It is
+	// false for an answer with tool calls to run, and for one after which the
+	// attempt ends with an error, such as a refusal.
 	Final bool
 	// Text is as Outcome.Text, after this answer.
 	Text string
@@ -94,10 +99,12 @@ func (u Usage) Counted() int64 {
 	return u.Input + u.CacheCreation + u.Output
 }
 
-// Outcome is what an attempt gives back (ADR 0024 §2).
+// Outcome is what an attempt gives back (ADR 0024 §2, as amended by ADR 0033
+// decision 8).
 type Outcome struct {
 	// Text is the text blocks, joined by a line break, of the latest
-	// answer that holds text; never thinking.
+	// answer that holds text; never thinking, nor the text of an answer the
+	// api adapter saw refused.
 	Text string
 }
 
