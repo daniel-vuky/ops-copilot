@@ -4,7 +4,7 @@ Date: 2026-11-27
 
 ## Status
 
-Amended by [0004](0004-settle-open-points-in-adrs-0001-0003.md)
+Amended by [0004](0004-settle-open-points-in-adrs-0001-0003.md) and [0029](0029-set-conventions-for-the-cli-investigator-and-the-read-only-root.md)
 
 ## Context
 

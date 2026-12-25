@@ -4,7 +4,7 @@ Date: 2026-12-24
 
 ## Status
 
-Accepted
+Amended by [0029](0029-set-conventions-for-the-cli-investigator-and-the-read-only-root.md)
 
 Applies [0001](0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) §1, §2, §3, §14 and §15, [0005](0005-set-conventions-for-the-sqlite-store.md) decision 3 ("Which one to restore", "How to restore"), [0006](0006-set-conventions-for-the-job-scheduler.md) §8, [0014](0014-set-conventions-for-the-public-mcp-endpoint-and-api-keys.md) decision 1 and [0024](0024-set-conventions-for-investigation-runs.md) decision 3 without changing them. Clarifies [0001](0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) §15: what "pinned by SHA" and "the running image" mean, and what happens when there is no previous image. Clarifies [0025](0025-set-conventions-for-daily-backups.md) decision 9: on a host set up by `install.sh`, the restore runbook first stops the update timer. Amends [0005](0005-set-conventions-for-the-sqlite-store.md) decisions 3 and 4: after a rollback the updater, too, deletes pre-migration snapshots (decision 8).
 
