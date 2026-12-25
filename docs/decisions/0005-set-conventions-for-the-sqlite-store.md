@@ -4,7 +4,7 @@ Date: 2026-11-28
 
 ## Status
 
-Amended by [0028](0028-set-conventions-for-the-host-install-and-the-updater.md)
+Amended by [0028](0028-set-conventions-for-the-host-install-and-the-updater.md) and [0029](0029-set-conventions-for-the-cli-investigator-and-the-read-only-root.md)
 
 Amends [0001](0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) §3, §4 and §15, and clarifies 0001 §2.
 

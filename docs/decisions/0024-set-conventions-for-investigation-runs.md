@@ -4,7 +4,7 @@ Date: 2026-12-18
 
 ## Status
 
-Amended by [0026](0026-name-the-step-time-column-called-at.md)
+Amended by [0026](0026-name-the-step-time-column-called-at.md) and [0029](0029-set-conventions-for-the-cli-investigator-and-the-read-only-root.md)
 
 Clarifies [0003](0003-investigate-through-a-locked-down-tool-surface.md) §1 (what an unset `INVESTIGATOR` means), §5 to §9 (how the payload, the report, runs, their states and budgets are built; a budget is reached when the run would have to go on), [0001](0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) §6 (the investigation job kind) and §10, [0004](0004-settle-open-points-in-adrs-0001-0003.md) §6 (how spend is recorded) and [0015](0015-set-conventions-for-alert-ingest.md) §1 and §9 (the seam to ingest is a port called inside the ingest `Write`, which queues the first run). Applies [0006](0006-set-conventions-for-the-job-scheduler.md), [0007](0007-set-conventions-for-web-sign-in-and-sessions.md) §6, [0012](0012-set-conventions-for-projects-webhook-urls-and-the-secret-filter.md) §8 and §10, [0017](0017-set-conventions-for-notifications.md) §10, [0019](0019-set-conventions-for-the-server-configuration-view.md) and [0021](0021-set-conventions-for-the-investigators-internal-endpoint-and-tools.md) without changing them.
 

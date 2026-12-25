@@ -21,7 +21,7 @@ func TestFromConfigCopiesTheRows(t *testing.T) {
 		// ZeroWireEnabled is copied as it is (ADR 0020 decision 21).
 		ZeroWireEnabled: true,
 	}
-	v := serverconfig.FromConfig(cfg, 20)
+	v := serverconfig.FromConfig(cfg, 20, serverconfig.Investigator{})
 	if !v.CompanyMCPTokenSet || v.CompanyMCPAllowedTools != 2 {
 		t.Errorf("CompanyMCPTokenSet = %v, CompanyMCPAllowedTools = %d; want true, 2", v.CompanyMCPTokenSet, v.CompanyMCPAllowedTools)
 	}
@@ -47,7 +47,7 @@ func TestFromConfigCopiesTheRows(t *testing.T) {
 }
 
 func TestFromConfigEmptyListsAreNotNil(t *testing.T) {
-	v := serverconfig.FromConfig(config.Config{}, 20)
+	v := serverconfig.FromConfig(config.Config{}, 20, serverconfig.Investigator{})
 	if v.CompanyMCPTokenSet || v.CompanyMCPAllowedTools != 0 {
 		t.Errorf("CompanyMCPTokenSet = %v, CompanyMCPAllowedTools = %d; want false, 0", v.CompanyMCPTokenSet, v.CompanyMCPAllowedTools)
 	}
@@ -77,7 +77,7 @@ func TestFromConfigCopiesTheInvestigationRows(t *testing.T) {
 		InvestigationMaxMinutes:  10,
 		InvestigationConcurrency: 2,
 	}
-	v := serverconfig.FromConfig(cfg, 7)
+	v := serverconfig.FromConfig(cfg, 7, serverconfig.Investigator{})
 	if v.Model != "claude-opus-5-5" {
 		t.Errorf("Model = %q, want claude-opus-5-5", v.Model)
 	}
@@ -86,5 +86,31 @@ func TestFromConfigCopiesTheInvestigationRows(t *testing.T) {
 	}
 	if v.ConcurrencyRunning != 2 || v.ConcurrencyWaiting != 7 {
 		t.Errorf("concurrency = %d running, %d waiting; want 2, 7", v.ConcurrencyRunning, v.ConcurrencyWaiting)
+	}
+}
+
+// TestFromConfigInvestigator: the Investigator row is the argument, never
+// INVESTIGATOR; no mode is off, and the CLI version is kept in cli mode only
+// (ADR 0029 decision 13).
+func TestFromConfigInvestigator(t *testing.T) {
+	tests := []struct {
+		name string
+		inv  serverconfig.Investigator
+		want serverconfig.Investigator
+	}{
+		{"cli", serverconfig.Investigator{Mode: "cli", CLIVersion: "2.1.326"}, serverconfig.Investigator{Mode: "cli", CLIVersion: "2.1.326"}},
+		{"api", serverconfig.Investigator{Mode: "api", CLIVersion: "2.1.326"}, serverconfig.Investigator{Mode: "api"}},
+		{"off", serverconfig.Investigator{Mode: "off", CLIVersion: "2.1.326"}, serverconfig.Investigator{Mode: "off"}},
+		{"no mode", serverconfig.Investigator{CLIVersion: "2.1.326"}, serverconfig.Investigator{Mode: "off"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, configured := range []string{"", "cli", "api"} {
+				v := serverconfig.FromConfig(config.Config{Investigator: configured}, 20, tt.inv)
+				if v.Investigator != tt.want {
+					t.Errorf("INVESTIGATOR=%q: Investigator = %+v, want %+v", configured, v.Investigator, tt.want)
+				}
+			}
+		})
 	}
 }

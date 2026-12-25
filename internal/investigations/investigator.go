@@ -31,6 +31,19 @@ type Investigator interface {
 	Investigate(ctx context.Context, req Request) (Outcome, error)
 }
 
+// Checker is the optional start-up check of an adapter (ADR 0029 decision
+// 6). The run service finds it by a type assertion on the Investigator, and
+// calls it with an open run of id 0 that has no recorder, fixed texts, no
+// Limits and a nil Turn.
+//
+// Check returns nil when the adapter may play runs, and stops when ctx
+// ends: the service waits for it. An error that wraps ErrPermanent, such as
+// a *CheckError, is not tried again. The texts of its errors are fixed, as
+// Investigate's are.
+type Checker interface {
+	Check(ctx context.Context, req Request) error
+}
+
 // Request is what one attempt gives the adapter (ADR 0024 §2).
 type Request struct {
 	// Run is the open run; UC-22 asks it for the token.
@@ -127,3 +140,27 @@ func (e *BudgetError) Error() string {
 
 // Unwrap returns ErrBudget.
 func (e *BudgetError) Unwrap() error { return ErrBudget }
+
+// CheckReason says why a check failed (ADR 0029 decision 6).
+type CheckReason string
+
+// The reasons of a failed check.
+const (
+	CheckLockBroken   CheckReason = "lock_broken"
+	CheckRunsAsRoot   CheckReason = "runs_as_root"
+	CheckRootWritable CheckReason = "root_writable"
+	CheckNotStarted   CheckReason = "cli_not_started"
+)
+
+// CheckError is a failed check that a retry cannot help (ADR 0029 decision
+// 6). It wraps ErrPermanent. Investigate returns one too, with
+// CheckLockBroken, when a run finds the lock broken (decision 7).
+type CheckError struct {
+	Reason CheckReason
+}
+
+// Error returns a fixed text, without the reason.
+func (e *CheckError) Error() string { return "investigations: the investigator's check failed" }
+
+// Unwrap returns ErrPermanent.
+func (e *CheckError) Unwrap() error { return ErrPermanent }

@@ -379,6 +379,12 @@ export type ServerConfigResponse = {
   allowed_domains: string[];
   /** admins is ADMIN_EMAILS, sorted; empty when none. */
   admins: string[];
+  /**
+   * investigator is the mode the runs have, off when the server has no
+   * investigator for INVESTIGATOR, and the pinned version of the Claude CLI,
+   * null in every mode but cli (ADR 0029 decision 13).
+   */
+  investigator: { mode: "cli"; cli_version: string } | { mode: "api" | "off"; cli_version: null };
   /** model is MODEL, the model every investigation run asks (ADR 0024 decision 15). */
   model: string;
   /**

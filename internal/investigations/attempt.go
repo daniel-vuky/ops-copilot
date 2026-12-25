@@ -40,7 +40,15 @@ var (
 // Write has left the run final, and an error otherwise: a failed state
 // Write, a shutdown, "any other error" of §12.5, or (permanent) a payload
 // or run it cannot use.
+//
+// It first waits for the start-up check of the investigator, with nothing
+// written or spent (ADR 0029 decision 7). When ctx ends before that, it
+// returns ctx's cause and writes nothing: a stop then ends the run through
+// the kind's hook, a shutdown through the next start.
 func (s *RunService) handle(ctx context.Context, job jobs.Job) error {
+	if err := s.waitForCheck(ctx); err != nil {
+		return err
+	}
 	id, err := decodeRunPayload(job.Payload)
 	if err != nil {
 		return jobs.Permanent(err)
@@ -83,13 +91,13 @@ type checked struct {
 }
 
 // check is the check step (ADR 0024 §12.1), one Write: a final run stays
-// as it is; a stop request makes it stopped; no investigator makes it
-// failed (investigator_off), clearing any report part an earlier attempt
-// left; a budget the recorded spend reached makes it failed with that
-// budget's reason, its provisional finding kept with the budget's
-// summary. Otherwise the run is started, which clears an earlier
-// attempt's steps and provisional report, and the prompt's inputs are
-// read. A missing run is a permanent error.
+// as it is; a stop request makes it stopped; no investigator, or a disabled
+// one (ADR 0029 decision 7), makes it failed (investigator_off), clearing
+// any report part an earlier attempt left; a budget the recorded spend
+// reached makes it failed with that budget's reason, its provisional
+// finding kept with the budget's summary. Otherwise the run is started,
+// which clears an earlier attempt's steps and provisional report, and the
+// prompt's inputs are read. A missing run is a permanent error.
 func (s *RunService) check(ctx context.Context, id int64) (checked, error) {
 	var c checked
 	err := s.stateWrite(ctx, func(ctx context.Context) error {
@@ -148,10 +156,11 @@ func (s *RunService) check(ctx context.Context, id int64) (checked, error) {
 // §12.1, or false when the attempt goes on. It never reads
 // s.toolRuns or s.tools: investigator_off comes before them.
 func (s *RunService) endAtCheck(run Run, now time.Time) (Finish, bool) {
+	state := s.InvestigatorState()
 	switch {
 	case run.StopRequestedAt != nil:
 		return Finish{State: RunStopped, At: now, BudgetSummary: SummaryStopped}, true
-	case s.investigator == nil:
+	case state == InvestigatorOff || state == InvestigatorDisabled:
 		// Not a budget or stopped end: no partial finding (ADR 0024 §12.5),
 		// so a finding an earlier attempt left is cleared.
 		return Finish{State: RunFailed, Reason: ReasonInvestigatorOff, At: now, Report: &Report{}}, true
@@ -288,6 +297,13 @@ func (a *attempt) play(c checked) error {
 		Turn:   a.turn,
 	})
 
+	// A broken lock disables the investigator whichever case ends this
+	// attempt, before the end Write, so the next run finds it off (ADR 0029
+	// decision 5). The admins are told after that Write.
+	if lockBroken(invErr) && s.disable(a.ctx, CheckLockBroken) {
+		defer s.tellDisabled(a.ctx, CheckLockBroken)
+	}
+
 	// Read in this order: our record of a refusal and of a final answer,
 	// whether the run ended under us, then the context's cause.
 	a.mu.Lock()
@@ -374,7 +390,11 @@ func (a *attempt) record(step investigator.Step) {
 // A Turn after a refusal (an adapter that spent one more answer, or
 // reports corrected figures, ADR 0024 §2) still adds its spend, which the
 // end Write records, and is refused again.
+//
+// Every Turn says that the model answered, so the credential works (ADR 0029
+// decision 8).
 func (a *attempt) turn(_ context.Context, t TurnReport) error {
+	a.s.status.answered()
 	now := a.s.clock.Now()
 	a.mu.Lock()
 	a.addRunning(now)
@@ -554,7 +574,8 @@ func report(text string) *Finish {
 // end is the end Write (ADR 0024 §12.5): it records the remaining running
 // time, spend and steps (the spend only for a shutdown), then the result
 // of p, and logs the run's end or its return to the queue after the Write
-// commits. It returns nil once the run is final.
+// commits. A run it ended with credential_expired is then told to the admins
+// (ADR 0029 decision 8). It returns nil once the run is final.
 func (a *attempt) end(p endPlan) error {
 	s := a.s
 	now := s.clock.Now()
@@ -608,6 +629,9 @@ func (a *attempt) end(p endPlan) error {
 	case run.State.Final():
 		if finished {
 			s.logRun(a.ctx, msgRunEnded, run, a.job.Attempt)
+			if run.EndReason == ReasonCredentialExpired {
+				s.tellCredentialExpired(a.ctx)
+			}
 		}
 		return nil
 	case requeued:

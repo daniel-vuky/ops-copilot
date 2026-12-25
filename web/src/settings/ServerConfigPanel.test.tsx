@@ -13,6 +13,7 @@ function config(over: Partial<ServerConfigResponse> = {}): ServerConfigResponse 
     allowed_people: 18,
     allowed_domains: [],
     admins: ["owner@example.com"],
+    investigator: { mode: "cli", cli_version: "2.1.326" },
     model: "claude-opus-5-5",
     budget: { tokens: 200000, turns: 30, minutes: 10 },
     concurrency: { running: 2, waiting: 20 },
@@ -81,6 +82,17 @@ describe("ServerConfigPanel", () => {
     expect(await value("Admins")).toBe("None");
   });
 
+  it.each<[string, ServerConfigResponse["investigator"], string]>([
+    ["with the pinned version for cli", { mode: "cli", cli_version: "2.1.326" }, "cli · claude -p, Claude Code 2.1.326"],
+    ["as the mode for api", { mode: "api", cli_version: null }, "api"],
+    ["as Off for off", { mode: "off", cli_version: null }, "Off"],
+  ])("shows the Investigator row %s", async (_name, investigator, text) => {
+    serve(() => json(200, config({ investigator })));
+    renderPanel();
+
+    expect(await value("Investigator")).toBe(text);
+  });
+
   it.each<[string, ServerConfigResponse["company_mcp"], string]>([
     ["with several tools", { token_set: true, allowed_tools: 4 }, "Token set · 4 read tools allowed"],
     ["with one tool", { token_set: true, allowed_tools: 1 }, "Token set · 1 read tool allowed"],
@@ -108,6 +120,7 @@ describe("ServerConfigPanel", () => {
       "Allowed people",
       "Allowed domains",
       "Admins",
+      "Investigator",
       "Model",
       "Budget per run",
       "Concurrency",
@@ -116,7 +129,7 @@ describe("ServerConfigPanel", () => {
     ]);
   });
 
-  it("shows the Model, Budget per run and Concurrency rows after Admins and before Company MCP", async () => {
+  it("shows the Investigator, Model, Budget per run and Concurrency rows after Admins and before Company MCP", async () => {
     serve(() => json(200, config()));
     renderPanel();
 
@@ -126,6 +139,7 @@ describe("ServerConfigPanel", () => {
     const terms = Array.from(panel().querySelectorAll("dt")).map((dt) => dt.textContent);
     expect(terms.slice(terms.indexOf("Admins"), terms.indexOf("Company MCP") + 1)).toEqual([
       "Admins",
+      "Investigator",
       "Model",
       "Budget per run",
       "Concurrency",
@@ -150,11 +164,22 @@ describe("ServerConfigPanel", () => {
   });
 
   it("renders values as text, never as markup", async () => {
-    serve(() => json(200, config({ allowed_domains: ["<b>bold</b>.example"], model: "<i>model</i>" })));
+    serve(() =>
+      json(
+        200,
+        config({
+          allowed_domains: ["<b>bold</b>.example"],
+          investigator: { mode: "cli", cli_version: "<u>1</u>" },
+          model: "<i>model</i>",
+        }),
+      ),
+    );
     renderPanel();
 
     expect(await value("Allowed domains")).toBe("<b>bold</b>.example");
+    expect(await value("Investigator")).toBe("cli · claude -p, Claude Code <u>1</u>");
     expect(await value("Model")).toBe("<i>model</i>");
+    expect(panel().querySelector("u")).toBeNull();
     expect(panel().querySelector("i")).toBeNull();
     expect(panel().querySelector("b")).toBeNull();
   });

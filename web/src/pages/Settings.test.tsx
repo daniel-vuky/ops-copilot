@@ -93,6 +93,7 @@ const serverConfig: ServerConfigResponse = {
   allowed_people: 18,
   allowed_domains: [],
   admins: ["ada.lovelace@example.com"],
+  investigator: { mode: "cli", cli_version: "2.1.326" },
   model: "claude-opus-5-5",
   budget: { tokens: 200000, turns: 30, minutes: 10 },
   concurrency: { running: 2, waiting: 20 },
@@ -1177,6 +1178,7 @@ describe("Settings for a member", () => {
     expect(within(server).getByText("Set in env · restart to change")).toBeInTheDocument();
     expect(await within(server).findByText("18")).toBeInTheDocument();
     expect(within(server).getByText("ada.lovelace@example.com")).toBeInTheDocument();
+    expect(within(server).getByText("cli · claude -p, Claude Code 2.1.326")).toBeInTheDocument();
     expect(within(server).getByText("On · not fetched yet")).toBeInTheDocument();
     expect(within(server).queryByRole("button")).toBeNull();
   });

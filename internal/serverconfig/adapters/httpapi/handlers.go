@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
+	"github.com/daniel-vuky/ops-copilot/internal/serverconfig"
 )
 
 // msgInternal is the message of a 500 answer. It quotes nothing.
@@ -15,15 +16,38 @@ const msgInternal = "internal error"
 // member (ADR 0019 decision 2, ADR 0020 decision 21). A ticket that adds a
 // row adds its member here and to the adapter test's row list.
 type serverBody struct {
-	AllowedPeople  int            `json:"allowed_people"`
-	AllowedDomains []string       `json:"allowed_domains"`
-	Admins         []string       `json:"admins"`
-	Model          string         `json:"model"`
-	Budget         budgetRow      `json:"budget"`
-	Concurrency    concurrencyRow `json:"concurrency"`
-	CompanyMCP     companyMCPRow  `json:"company_mcp"`
-	ZeroWire       zeroWireRow    `json:"zero_wire"`
-	DisplayTZ      string         `json:"display_tz"`
+	AllowedPeople  int             `json:"allowed_people"`
+	AllowedDomains []string        `json:"allowed_domains"`
+	Admins         []string        `json:"admins"`
+	Investigator   investigatorRow `json:"investigator"`
+	Model          string          `json:"model"`
+	Budget         budgetRow       `json:"budget"`
+	Concurrency    concurrencyRow  `json:"concurrency"`
+	CompanyMCP     companyMCPRow   `json:"company_mcp"`
+	ZeroWire       zeroWireRow     `json:"zero_wire"`
+	DisplayTZ      string          `json:"display_tz"`
+}
+
+// investigatorRow is the Investigator row (ADR 0029 decision 13): the mode
+// the runs have (cli, api or off) and the pinned version of the Claude CLI,
+// null in every mode but cli.
+type investigatorRow struct {
+	Mode       string  `json:"mode"`
+	CLIVersion *string `json:"cli_version"`
+}
+
+// newInvestigatorRow returns the row of inv. Like nonNil for the lists, it
+// holds for a View that FromConfig did not build: no mode is off, and a
+// version is shown in cli mode only.
+func newInvestigatorRow(inv serverconfig.Investigator) investigatorRow {
+	row := investigatorRow{Mode: inv.Mode}
+	if row.Mode == "" {
+		row.Mode = "off"
+	}
+	if row.Mode == "cli" && inv.CLIVersion != "" {
+		row.CLIVersion = &inv.CLIVersion
+	}
+	return row
 }
 
 // budgetRow is the Budget per run row (ADR 0024 decision 15): the token,

@@ -337,7 +337,11 @@ func (db *DB) openPools(ctx context.Context) error {
 // dsn returns the driver name for path. The path is escaped as a file URI,
 // so characters such as '?', '#', '%' or '&' in DATA_DIR stay part of the
 // path and cannot add DSN options. Only the driver's validated shorthand
-// keys are used, plus one constant _pragma that has no shorthand.
+// keys are used, plus two constant _pragma values that have no shorthand.
+//
+// temp_store(MEMORY) keeps statement journals and sorts in memory (ADR 0029
+// decision 11): on a read-only root SQLite has no directory for them, and a
+// large document could be neither indexed nor deleted.
 func dsn(path string, writer bool) string {
 	q := url.Values{}
 	q.Set("_busy_timeout", strconv.Itoa(busyTimeoutMS))
@@ -345,6 +349,7 @@ func dsn(path string, writer bool) string {
 	q.Set("_synchronous", "NORMAL")
 	q.Set("_time_integer_format", "unix_milli")
 	q.Set("_pragma", "journal_size_limit("+strconv.Itoa(journalSizeMax)+")")
+	q.Add("_pragma", "temp_store(MEMORY)") // Add: a second Set would drop the first
 	if writer {
 		q.Set("_journal_mode", "WAL")
 		q.Set("_txlock", "immediate")

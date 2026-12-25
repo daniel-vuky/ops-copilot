@@ -40,7 +40,7 @@ var realTools = []string{
 //	bin/          one symlink per fake command, to this test binary
 //	tools/        one symlink per command of realTools
 //	state.json    what the fakes know and record (fakeState)
-//	ops-copilot/  the install directory, with an empty data/
+//	ops-copilot/  the install directory, with an empty data/ and claude/
 //	units/        the unit directory of systemd, made by newInstallHost
 type host struct {
 	t *testing.T
@@ -78,6 +78,7 @@ func newHost(t *testing.T) *host {
 	mkdir(t, h.tools, 0o700)
 	mkdir(t, h.dir, 0o755)
 	mkdir(t, h.data(), 0o700)
+	mkdir(t, h.claude(), 0o700)
 
 	self, err := os.Executable()
 	if err != nil {
@@ -139,6 +140,11 @@ func (h *host) record(names ...string) {
 // data returns the data directory of the install directory.
 func (h *host) data() string {
 	return filepath.Join(h.dir, "data")
+}
+
+// claude returns the credential directory of the Claude CLI.
+func (h *host) claude() string {
+	return filepath.Join(h.dir, "claude")
 }
 
 // run executes a script to its end: one of the install directory by its

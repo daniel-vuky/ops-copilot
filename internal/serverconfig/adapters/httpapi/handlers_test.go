@@ -35,9 +35,15 @@ const testTZ = "Asia/Ho_Chi_Minh"
 // the configuration, as cmd/ops-copilot passes investigations.MaxWaitingRuns.
 const testMaxWaiting = 20
 
-// emptyInvestigationRows are the Model, Budget per run and Concurrency
-// members of the answer for an empty config.Config and testMaxWaiting.
-const emptyInvestigationRows = `"model":"","budget":{"tokens":0,"turns":0,"minutes":0},` +
+// testInvestigator is the investigator the tests that are not about its row
+// pass to FromConfig: none, which the answer shows as off.
+var testInvestigator = serverconfig.Investigator{}
+
+// emptyInvestigationRows are the Investigator, Model, Budget per run and
+// Concurrency members of the answer for testInvestigator, an empty
+// config.Config and testMaxWaiting.
+const emptyInvestigationRows = `"investigator":{"mode":"off","cli_version":null},` +
+	`"model":"","budget":{"tokens":0,"turns":0,"minutes":0},` +
 	`"concurrency":{"running":0,"waiting":20},`
 
 // lastFetched is the last Zero Wire fetch the fake port reports.
@@ -99,6 +105,10 @@ var rowFields = map[string]row{
 	"AllowedEmails":  {member: "allowed_people", verbatim: false},
 	"AllowedDomains": {member: "allowed_domains", verbatim: true},
 	"AdminEmails":    {member: "admins", verbatim: true},
+	// The Investigator row shows the mode the runs have, passed to
+	// FromConfig, and never INVESTIGATOR itself (ADR 0029 decision 13). The
+	// CLI version is a build constant, not a field.
+	"Investigator": {member: "investigator", verbatim: false},
 	// The Company MCP row says whether the token is set and counts the
 	// tools; it shows neither value (ADR 0023 decision 10).
 	"CompanyMCPToken": {member: "company_mcp", verbatim: false},
@@ -202,7 +212,8 @@ func TestAnswerHoldsOnlyTheRows(t *testing.T) {
 	sentinels["AdminEmails"] = cfg.AdminEmails
 
 	zw := &fakeStatus{at: lastFetched, ok: true}
-	rec, _ := serveWith(t, serverconfig.FromConfig(cfg, testMaxWaiting), zw, cfg.DisplayTZ, http.MethodGet)
+	inv := serverconfig.Investigator{Mode: "cli", CLIVersion: "2.1.326"}
+	rec, _ := serveWith(t, serverconfig.FromConfig(cfg, testMaxWaiting, inv), zw, cfg.DisplayTZ, http.MethodGet)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d, want 200; body %s", rec.Code, rec.Body)
 	}
@@ -225,8 +236,12 @@ func TestAnswerHoldsOnlyTheRows(t *testing.T) {
 		AllowedPeople  int      `json:"allowed_people"`
 		AllowedDomains []string `json:"allowed_domains"`
 		Admins         []string `json:"admins"`
-		Model          string   `json:"model"`
-		Budget         struct {
+		Investigator   struct {
+			Mode       string  `json:"mode"`
+			CLIVersion *string `json:"cli_version"`
+		} `json:"investigator"`
+		Model  string `json:"model"`
+		Budget struct {
 			Tokens  int64 `json:"tokens"`
 			Turns   int   `json:"turns"`
 			Minutes int   `json:"minutes"`
@@ -256,6 +271,10 @@ func TestAnswerHoldsOnlyTheRows(t *testing.T) {
 	}
 	if !answer.CompanyMCP.TokenSet || answer.CompanyMCP.AllowedTools != len(cfg.CompanyMCPTools) {
 		t.Errorf("company_mcp = %+v, want token set and %d tools", answer.CompanyMCP, len(cfg.CompanyMCPTools))
+	}
+	if answer.Investigator.Mode != inv.Mode || answer.Investigator.CLIVersion == nil ||
+		*answer.Investigator.CLIVersion != inv.CLIVersion {
+		t.Errorf("investigator = %+v, want mode %s and version %s", answer.Investigator, inv.Mode, inv.CLIVersion)
 	}
 	if answer.Model != cfg.Model {
 		t.Errorf("model = %q, want %q", answer.Model, cfg.Model)
@@ -299,7 +318,7 @@ func TestAnswerHoldsOnlyTheRows(t *testing.T) {
 }
 
 func TestEmptyListsAreEmptyArrays(t *testing.T) {
-	rec := serve(t, serverconfig.FromConfig(config.Config{}, testMaxWaiting), http.MethodGet)
+	rec := serve(t, serverconfig.FromConfig(config.Config{}, testMaxWaiting, testInvestigator), http.MethodGet)
 	want := `{"allowed_people":0,"allowed_domains":[],"admins":[],` + emptyInvestigationRows +
 		`"company_mcp":{"token_set":false,"allowed_tools":0},` +
 		`"zero_wire":{"enabled":false,"last_fetched_at":null},"display_tz":"Asia/Ho_Chi_Minh"}`
@@ -317,6 +336,7 @@ func TestEmptyListsAreEmptyArrays(t *testing.T) {
 func TestNilViewListsAreEmptyArrays(t *testing.T) {
 	rec := serve(t, serverconfig.View{AllowedPeople: 2}, http.MethodGet)
 	want := `{"allowed_people":2,"allowed_domains":[],"admins":[],` +
+		`"investigator":{"mode":"off","cli_version":null},` +
 		`"model":"","budget":{"tokens":0,"turns":0,"minutes":0},"concurrency":{"running":0,"waiting":0},` +
 		`"company_mcp":{"token_set":false,"allowed_tools":0},` +
 		`"zero_wire":{"enabled":false,"last_fetched_at":null},"display_tz":"Asia/Ho_Chi_Minh"}`
@@ -326,7 +346,7 @@ func TestNilViewListsAreEmptyArrays(t *testing.T) {
 }
 
 func TestOnlyGetAndHeadAreServed(t *testing.T) {
-	v := serverconfig.FromConfig(config.Config{AllowedEmails: []string{"a@example.com"}}, testMaxWaiting)
+	v := serverconfig.FromConfig(config.Config{AllowedEmails: []string{"a@example.com"}}, testMaxWaiting, testInvestigator)
 	if rec := serve(t, v, http.MethodHead); rec.Code != http.StatusOK {
 		t.Errorf("HEAD status %d, want 200", rec.Code)
 	}
@@ -361,7 +381,7 @@ func TestCompanyMCPRow(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rec := serve(t, serverconfig.FromConfig(tt.cfg, testMaxWaiting), http.MethodGet)
+			rec := serve(t, serverconfig.FromConfig(tt.cfg, testMaxWaiting, testInvestigator), http.MethodGet)
 			want := `{"allowed_people":0,"allowed_domains":[],"admins":[],` + emptyInvestigationRows +
 				`"company_mcp":` + tt.want +
 				`,"zero_wire":{"enabled":false,"last_fetched_at":null},"display_tz":"Asia/Ho_Chi_Minh"}`
@@ -395,14 +415,64 @@ func TestInvestigationRows(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rec := serve(t, serverconfig.FromConfig(cfg, tt.maxWaiting), http.MethodGet)
-			want := `{"allowed_people":0,"allowed_domains":[],"admins":[],"model":"claude-opus-5-5",` +
+			rec := serve(t, serverconfig.FromConfig(cfg, tt.maxWaiting, testInvestigator), http.MethodGet)
+			want := `{"allowed_people":0,"allowed_domains":[],"admins":[],` +
+				`"investigator":{"mode":"off","cli_version":null},"model":"claude-opus-5-5",` +
 				`"budget":{"tokens":200000,"turns":30,"minutes":10},` +
 				`"concurrency":{"running":2,"waiting":` + tt.wantWait + `},` +
 				`"company_mcp":{"token_set":false,"allowed_tools":0},` +
 				`"zero_wire":{"enabled":false,"last_fetched_at":null},"display_tz":"Asia/Ho_Chi_Minh"}`
 			if rec.Code != http.StatusOK || rec.Body.String() != want {
 				t.Errorf("status %d, body %s; want 200 %s", rec.Code, rec.Body, want)
+			}
+		})
+	}
+}
+
+// TestInvestigatorRow is the Investigator row of ADR 0029 decision 13,
+// between admins and model: both keys always, cli_version null in every mode
+// but cli, and the mode passed to FromConfig, whatever INVESTIGATOR says.
+func TestInvestigatorRow(t *testing.T) {
+	tests := []struct {
+		mode string
+		want string
+	}{
+		{"cli", `{"mode":"cli","cli_version":"2.1.326"}`},
+		{"api", `{"mode":"api","cli_version":null}`},
+		{"off", `{"mode":"off","cli_version":null}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.mode, func(t *testing.T) {
+			inv := serverconfig.Investigator{Mode: tt.mode, CLIVersion: "2.1.326"}
+			rec := serve(t, serverconfig.FromConfig(config.Config{Investigator: "cli"}, testMaxWaiting, inv), http.MethodGet)
+			want := `"admins":[],"investigator":` + tt.want + `,"model":`
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) {
+				t.Errorf("status %d, body %s; want 200 with %s", rec.Code, rec.Body, want)
+			}
+		})
+	}
+}
+
+// TestInvestigatorRowOfAnyView: the row keeps to ADR 0029 decision 13 for a
+// View that FromConfig did not build: no mode is off, and only cli has a
+// version.
+func TestInvestigatorRowOfAnyView(t *testing.T) {
+	tests := []struct {
+		name string
+		inv  serverconfig.Investigator
+		want string
+	}{
+		{"cli", serverconfig.Investigator{Mode: "cli", CLIVersion: "x"}, `{"mode":"cli","cli_version":"x"}`},
+		{"cli, no version", serverconfig.Investigator{Mode: "cli"}, `{"mode":"cli","cli_version":null}`},
+		{"api with a version", serverconfig.Investigator{Mode: "api", CLIVersion: "x"}, `{"mode":"api","cli_version":null}`},
+		{"no mode, with a version", serverconfig.Investigator{CLIVersion: "x"}, `{"mode":"off","cli_version":null}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := serve(t, serverconfig.View{Investigator: tt.inv}, http.MethodGet)
+			want := `"admins":[],"investigator":` + tt.want + `,"model":`
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) {
+				t.Errorf("status %d, body %s; want 200 with %s", rec.Code, rec.Body, want)
 			}
 		})
 	}
@@ -430,7 +500,7 @@ func TestZeroWireRow(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			v := serverconfig.FromConfig(config.Config{ZeroWireEnabled: tt.enabled}, testMaxWaiting)
+			v := serverconfig.FromConfig(config.Config{ZeroWireEnabled: tt.enabled}, testMaxWaiting, testInvestigator)
 			if v.ZeroWireEnabled != tt.enabled {
 				t.Fatalf("FromConfig: ZeroWireEnabled = %v, want %v", v.ZeroWireEnabled, tt.enabled)
 			}
@@ -456,7 +526,7 @@ func TestZeroWireRow(t *testing.T) {
 // partial answer, and its error is logged (ADR 0019 decision 1).
 func TestZeroWirePortError(t *testing.T) {
 	zw := &fakeStatus{err: errors.New("cve: last fetched: invented store failure")}
-	v := serverconfig.FromConfig(config.Config{ZeroWireEnabled: true, AdminEmails: []string{"a@example.test"}}, testMaxWaiting)
+	v := serverconfig.FromConfig(config.Config{ZeroWireEnabled: true, AdminEmails: []string{"a@example.test"}}, testMaxWaiting, testInvestigator)
 	rec, logs := serveWith(t, v, zw, testTZ, http.MethodGet)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status %d, body %s; want 500", rec.Code, rec.Body)
@@ -486,7 +556,7 @@ func TestZeroWirePortError(t *testing.T) {
 func TestZeroWirePortErrorAfterClientLeft(t *testing.T) {
 	zw := &fakeStatus{err: context.Canceled}
 	m := apiMux{mux: http.NewServeMux()}
-	httpapi.Register(m, serverconfig.FromConfig(config.Config{ZeroWireEnabled: true}, testMaxWaiting), zw, testTZ)
+	httpapi.Register(m, serverconfig.FromConfig(config.Config{ZeroWireEnabled: true}, testMaxWaiting, testInvestigator), zw, testTZ)
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	ctx, cancel := context.WithCancel(logging.WithLogger(context.Background(), logger))

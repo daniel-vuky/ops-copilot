@@ -32,12 +32,22 @@ services:
     ports:
       - "${OPS_COPILOT_BIND:-127.0.0.1:8080}:8080"
 
-    # install.sh makes data/ for the container's user. When it is missing the
-    # start fails, instead of Docker making one that belongs to root.
+    # The program writes only in the two directories mounted below.
+    read_only: true
+
+    # install.sh makes data/ and claude/ for the container's user. When one is
+    # missing the start fails, instead of Docker making one that belongs to
+    # root. claude/ holds the credential of the Claude CLI; only
+    # INVESTIGATOR=cli uses it.
     volumes:
       - type: bind
         source: ./data
         target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./claude
+        target: /home/ops-copilot/.claude
         bind:
           create_host_path: false
 

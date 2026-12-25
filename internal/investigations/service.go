@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/daniel-vuky/ops-copilot/internal/investigator"
@@ -72,8 +73,12 @@ type RunServiceDeps struct {
 	Tx store.Transactor
 	// Jobs queues, cancels and stops the run jobs; required.
 	Jobs RunJobs
-	// Notify queues the queue_full notification; required.
+	// Notify queues the queue_full notification and the notices to the
+	// admins; required.
 	Notify NotificationQueue
+	// Admins is ADMIN_EMAILS, the recipients of the notices to the admins
+	// (ADR 0029 decision 8).
+	Admins []string
 	// Projects names the project of a queue_full notification; required.
 	Projects ProjectNames
 	// Clock stamps every stored time; nil means clock.System.
@@ -82,7 +87,8 @@ type RunServiceDeps struct {
 	// slog.Default().
 	Logger *slog.Logger
 	// Investigator is the adapter; nil means investigations are off (ADR
-	// 0024 §3). ToolRuns and Tools are required with it.
+	// 0024 §3). ToolRuns and Tools are required with it. One that is a
+	// Checker is checked by CheckInvestigator before the first run.
 	Investigator Investigator
 	ToolRuns     *investigator.Runs
 	Tools        *investigator.Toolset
@@ -113,6 +119,13 @@ type RunService struct {
 	budget         Budget
 	concurrency    int
 	nonce          func() (string, error)
+	admins         []string
+	// status is the investigator's state and what the admins were told.
+	status *investigatorStatus
+	// checkPause and checkTimeout are the constants of the same name; tests
+	// shorten them through export_test.go.
+	checkPause   time.Duration
+	checkTimeout time.Duration
 }
 
 // NewRunService returns a RunService on d. It refuses a missing required
@@ -164,6 +177,10 @@ func NewRunService(d RunServiceDeps) (*RunService, error) {
 		budget:         d.Budget,
 		concurrency:    d.Concurrency,
 		nonce:          d.Nonce,
+		admins:         slices.Clone(d.Admins),
+		status:         newInvestigatorStatus(d.Investigator),
+		checkPause:     checkPause,
+		checkTimeout:   checkTimeout,
 	}, nil
 }
 

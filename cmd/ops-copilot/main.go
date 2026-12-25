@@ -9,8 +9,9 @@
 // the API key routes, the CVE findings routes, the document tools on /mcp
 // and the embedded SPA for every UI path, beside the investigator's
 // internal MCP endpoint on 127.0.0.1, the job scheduler, which also runs
-// the daily CVE scan, the daily backup and the investigation runs, and the
-// refresh of the company MCP's tools, until SIGINT or SIGTERM.
+// the daily CVE scan, the daily backup and the investigation runs, the
+// start-up check of the investigator, and the refresh of the company MCP's
+// tools, until SIGINT or SIGTERM.
 // "ops-copilot version" prints its version. "ops-copilot extract <type>
 // <max text bytes>" is the document extraction child of ADR 0008 §5.
 package main
@@ -49,6 +50,7 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/docstools"
 	"github.com/daniel-vuky/ops-copilot/internal/docstools/adapters/mcpsdk"
 	"github.com/daniel-vuky/ops-copilot/internal/investigations"
+	"github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/claudecli"
 	invhttp "github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/httpapi"
 	invsqlite "github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/sqlite"
 	"github.com/daniel-vuky/ops-copilot/internal/investigator"
@@ -153,13 +155,15 @@ func main() {
 // upload folder that cannot be set up or swept, webhook tokens that cannot
 // be loaded, a New Relic client that cannot be set up, a company MCP
 // client or proxy that cannot be set up, an
-// investigator endpoint that cannot be set up or listen, an investigation
-// run service that cannot be set up or reset at start, an HTTP handler
-// setup failure, a listen error, a server or shutdown error of either
-// listener, a scheduler error or a store close error, 2 for a usage error.
+// investigator endpoint that cannot be set up or listen, an investigator
+// adapter that cannot be made, an investigation run service that cannot be
+// set up or reset at start, an HTTP handler setup failure, a listen error, a
+// server or shutdown error of either listener, a scheduler error or a store
+// close error, 2 for a usage error.
 // A company MCP that cannot be reached is none of them (ADR 0023 decision 4),
 // nor is the lack of an investigator, which logs a warning (ADR 0024
-// decision 3).
+// decision 3), nor an investigator whose start-up check fails, which is
+// disabled (ADR 0029 decision 7).
 //
 // Every job kind is registered before the scheduler's Recover, as
 // jobs.Scheduler.Register and Recover require: the OAuth cleanup,
@@ -174,12 +178,12 @@ func main() {
 // process's oom_score_adj and returns extractor.Run's status for the file
 // on stdin.
 //
-// The server, the investigator's endpoint, the scheduler and, when it is
-// configured, the company MCP's refresh loop run side by side; when one
-// stops, the others are stopped too. The store is closed on every path after
-// it opens, once all have returned. The server serves the SPA embedded by
-// package web; a binary built without a frontend build logs a warning and
-// serves the placeholder page instead.
+// The server, the investigator's endpoint, the scheduler, the investigator's
+// start-up check and, when it is configured, the company MCP's refresh loop
+// run side by side; when one stops, the others are stopped too. The store is
+// closed on every path after it opens, once all have returned. The server
+// serves the SPA embedded by package web; a binary built without a frontend
+// build logs a warning and serves the placeholder page instead.
 func run(ctx context.Context, args []string, getenv func(string) string,
 	stdin io.Reader, stdout, stderr io.Writer,
 ) (code int) {
@@ -386,7 +390,9 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 	serve := func(ctx context.Context) error {
 		return serveSignalling(ctx, stopping, func(ctx context.Context) error { return srv.Run(ctx, ln) })
 	}
-	others := []func(context.Context) error{inv.Serve, sched.Run}
+	// The investigator's check needs the endpoint to be served. However it
+	// ends, it does not stop the server (ADR 0029 decision 6).
+	others := []func(context.Context) error{inv.Serve, sched.Run, runs.CheckInvestigator}
 	if company != nil {
 		// It asks for the tools now, without holding up the start (ADR 0023
 		// decision 4).
@@ -458,8 +464,9 @@ type httpDeps struct {
 	// 0027 decisions 3 to 5). nil mounts none of them.
 	Runs *investigations.RunService
 	// InvestigatorMode is the mode runsDeps returned with Runs: cli, api
-	// or off. The Investigations screen shows it (ADR 0027 decision 11);
-	// "" is shown as off.
+	// or off. The Investigations screen (ADR 0027 decision 11) and the
+	// server configuration view (ADR 0029 decision 13) show it; "" is shown
+	// as off.
 	InvestigatorMode string
 	// Stopping is closed when the server starts to shut down, so drains
 	// of refused /api bodies stop at once (ADR 0009 §3); nil means never.
@@ -560,7 +567,11 @@ func newHTTPHandler(d httpDeps) (http.Handler, error) {
 			DisplayTZ: d.Config.DisplayTZ,
 		}, logger)
 	}
-	serverconfighttp.Register(signIn, serverconfig.FromConfig(d.Config, investigations.MaxWaitingRuns), zwStatus, d.Config.DisplayTZ)
+	// The row's mode is the one the runs have, never INVESTIGATOR (ADR 0029
+	// decision 13).
+	view := serverconfig.FromConfig(d.Config, investigations.MaxWaitingRuns,
+		serverconfig.Investigator{Mode: d.InvestigatorMode, CLIVersion: claudecli.Version})
+	serverconfighttp.Register(signIn, view, zwStatus, d.Config.DisplayTZ)
 	api := httpserver.BodyLimits{
 		DrainLimit: drainLimit,
 		Base:       httpserver.DefaultBodyBase,

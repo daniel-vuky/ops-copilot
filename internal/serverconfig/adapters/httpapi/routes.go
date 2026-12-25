@@ -32,6 +32,7 @@ type APIMux interface {
 // display_tz:
 //
 //	{"allowed_people": 18, "allowed_domains": [], "admins": ["admin@example.com"],
+//	 "investigator": {"mode": "cli", "cli_version": "2.1.326"},
 //	 "model": "claude-opus-5-5", "budget": {"tokens": 200000, "turns": 30, "minutes": 10},
 //	 "concurrency": {"running": 2, "waiting": 20},
 //	 "company_mcp": {"token_set": true, "allowed_tools": 4},
@@ -40,7 +41,9 @@ type APIMux interface {
 //
 // allowed_people is the number of ALLOWED_EMAILS entries; the entries are
 // never returned. allowed_domains and admins are sorted, and [] when empty,
-// never null. model is MODEL; budget holds INVESTIGATION_MAX_TOKENS,
+// never null. investigator is the mode the runs have (cli, api or off), and
+// cli_version the pinned Claude CLI, null in every mode but cli (ADR 0029
+// decision 13). model is MODEL; budget holds INVESTIGATION_MAX_TOKENS,
 // INVESTIGATION_MAX_TURNS and INVESTIGATION_MAX_MINUTES; concurrency holds
 // INVESTIGATION_CONCURRENCY and the waiting bound passed to FromConfig (ADR
 // 0024 decision 15). company_mcp says whether COMPANY_MCP_TOKEN is set
@@ -57,6 +60,7 @@ func Register(h APIMux, v serverconfig.View, zw serverconfig.ZeroWireStatus, dis
 		AllowedPeople:  v.AllowedPeople,
 		AllowedDomains: nonNil(v.AllowedDomains),
 		Admins:         nonNil(v.Admins),
+		Investigator:   newInvestigatorRow(v.Investigator),
 		Model:          v.Model,
 		Budget:         budgetRow{Tokens: v.BudgetTokens, Turns: v.BudgetTurns, Minutes: v.BudgetMinutes},
 		Concurrency:    concurrencyRow{Running: v.ConcurrencyRunning, Waiting: v.ConcurrencyWaiting},
