@@ -73,12 +73,15 @@ type Limits struct {
 	Tokens, Turns int64
 }
 
-// TurnReport is what the adapter learned of one answer (ADR 0024 §2).
+// TurnReport is what the adapter learned of one answer (ADR 0024 §2, as
+// amended by ADR 0033 decision 8).
 type TurnReport struct {
 	// Usage is what the adapter learned since the last Turn, a correction
 	// of an earlier figure included.
 	Usage Usage
-	// Final says the answer holds no tool call: the model is done.
+	// Final says that the model is done: the answer ends the run. It is
+	// false for an answer with tool calls to run, and for one after which the
+	// attempt ends with an error, such as a refusal.
 	Final bool
 	// Text is as Outcome.Text, after this answer.
 	Text string
@@ -96,10 +99,12 @@ func (u Usage) Counted() int64 {
 	return u.Input + u.CacheCreation + u.Output
 }
 
-// Outcome is what an attempt gives back (ADR 0024 §2).
+// Outcome is what an attempt gives back (ADR 0024 §2, as amended by ADR 0033
+// decision 8).
 type Outcome struct {
 	// Text is the text blocks, joined by a line break, of the latest
-	// answer that holds text; never thinking.
+	// answer that holds text; never thinking, nor the text of an answer the
+	// api adapter saw refused.
 	Text string
 }
 
