@@ -69,13 +69,14 @@ func runBudget(cfg config.Config) investigations.Budget {
 
 // runsDeps returns the run service of ADR 0024 on db, with sched as its
 // queue, notifySvc for the queue_full notification (decision 8), the report
-// notifications (ADR 0030 decision 4) and the notices to cfg's admins (ADR
-// 0029 decision 8), projSvc for the project and recipients of the first two
-// (runProjects), and inv's runs and tool set for the attempts (decision
-// 12.3). Its investigator is newInvestigatorAdapter's for cfg and inv's URL;
-// with none it logs one warning, which names only the mode, and the service
-// fails each run with investigator_off. Its model, budget and concurrency
-// are cfg's (decision 4).
+// notifications (ADR 0030 decision 4), the channels a resend needs
+// (decision 6 there) and the notices to cfg's admins (ADR 0029 decision 8),
+// projSvc for the project and recipients of the first two (runProjects),
+// and inv's runs and tool set for the attempts (decision 12.3). Its
+// investigator is newInvestigatorAdapter's for cfg and inv's URL; with none
+// it logs one warning, which names only the mode, and the service fails
+// each run with investigator_off. Its model, budget and concurrency are
+// cfg's (decision 4).
 //
 // It also returns the investigatorMode of that one adapter choice, for
 // httpDeps.InvestigatorMode, so the screen never shows a mode the runs do
@@ -104,6 +105,7 @@ func runsDeps(ctx context.Context, cfg config.Config, db *sqlite.DB, clk clock.C
 		Tx:             db,
 		Jobs:           sched,
 		Notify:         notifySvc,
+		Channels:       notifySvc.Targets(),
 		Admins:         cfg.AdminEmails,
 		Projects:       runProjects{svc: projSvc},
 		Clock:          clk,

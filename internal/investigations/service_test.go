@@ -305,6 +305,7 @@ func (e *runEnv) deps() investigations.RunServiceDeps {
 		Tx:             e.db,
 		Jobs:           e.jobs,
 		Notify:         e.notify,
+		Channels:       []notify.ChannelTarget{emailTarget, chatTarget},
 		Projects:       e.projects,
 		Clock:          e.clock,
 		Logger:         slog.New(slog.NewJSONHandler(e.logs, nil)),

@@ -32,6 +32,25 @@ type ChannelStatus struct {
 	Pending bool
 }
 
+// ChannelTarget is a configured channel and its Notifier's non-secret
+// target (ADR 0017 decision 4).
+type ChannelTarget struct {
+	Channel Channel
+	Target  string
+}
+
+// Targets returns the configured channels with their targets, email first.
+// It is never nil and reads nothing from the store.
+func (s *Service) Targets() []ChannelTarget {
+	out := make([]ChannelTarget, 0, len(Channels))
+	for _, ch := range Channels {
+		if n := s.notifiers[ch]; n != nil {
+			out = append(out, ChannelTarget{Channel: ch, Target: n.Target()})
+		}
+	}
+	return out
+}
+
 // Channels returns the status of every channel, email first. A channel
 // without a Notifier is not_configured and is not read from the store.
 func (s *Service) Channels(ctx context.Context) ([]ChannelStatus, error) {

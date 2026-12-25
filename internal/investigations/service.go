@@ -26,7 +26,8 @@ const RunKind = "investigation.run"
 // budget ends.
 const attemptMargin = 2 * time.Minute
 
-// Errors of Rerun and Stop. Match them with errors.Is.
+// Errors of Rerun and Stop; Resend returns ErrNotFound too. Match them with
+// errors.Is.
 var (
 	// ErrNotFound: the investigation or the run does not exist.
 	ErrNotFound = errors.New("investigations: not found")
@@ -79,6 +80,9 @@ type RunServiceDeps struct {
 	// Notify queues the queue_full and report notifications and the notices
 	// to the admins; required.
 	Notify NotificationQueue
+	// Channels are the channels Notify sends on (notify.Service.Targets);
+	// empty means none, and then Resend refuses.
+	Channels []notify.ChannelTarget
 	// Admins is ADMIN_EMAILS, the recipients of the notices to the admins
 	// (ADR 0029 decision 8).
 	Admins []string
@@ -106,7 +110,8 @@ type RunServiceDeps struct {
 	Nonce func() (string, error)
 }
 
-// RunService queues, stops and runs investigation runs (ADR 0024 §7–§12).
+// RunService queues, stops and runs investigation runs (ADR 0024 §7–§12),
+// and sends their reports (ADR 0030).
 type RunService struct {
 	investigations Repository
 	runs           RunRepository
@@ -114,6 +119,7 @@ type RunService struct {
 	tx             store.Transactor
 	jobs           RunJobs
 	notify         NotificationQueue
+	channels       []notify.ChannelTarget
 	projects       ProjectNames
 	clock          clock.Clock
 	log            *slog.Logger
@@ -175,6 +181,7 @@ func NewRunService(d RunServiceDeps) (*RunService, error) {
 		tx:             d.Tx,
 		jobs:           d.Jobs,
 		notify:         d.Notify,
+		channels:       slices.Clone(d.Channels),
 		projects:       d.Projects,
 		clock:          d.Clock,
 		log:            d.Logger,

@@ -76,6 +76,36 @@ func TestChannelsStoreError(t *testing.T) {
 	}
 }
 
+func TestTargets(t *testing.T) {
+	t.Parallel()
+	email := ChannelTarget{Channel: Email, Target: "smtp.example.com:587 · " + testFrom}
+	chat := ChannelTarget{Channel: Chat, Target: "space AAAA"}
+	for _, tt := range []struct {
+		name      string
+		notifiers []Notifier
+		want      []ChannelTarget
+	}{
+		{"none", nil, []ChannelTarget{}},
+		{"email", []Notifier{newEmailNotifier()}, []ChannelTarget{email}},
+		{"chat", []Notifier{newChatNotifier()}, []ChannelTarget{chat}},
+		{"both, chat given first", []Notifier{newChatNotifier(), newEmailNotifier()}, []ChannelTarget{email, chat}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			svc, err := NewService(ServiceDeps{
+				Repo: newFakeRepo(), Tx: &fakeTx{}, Jobs: &fakeEnqueuer{}, Notifiers: tt.notifiers,
+				ReceivesMail: func(string) bool { return true }, PublicURL: testOrigin, MailFrom: testFrom,
+			})
+			if err != nil {
+				t.Fatalf("NewService: %v", err)
+			}
+			if got := svc.Targets(); got == nil || !slices.Equal(got, tt.want) {
+				t.Errorf("Targets = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
 func equalStatus(a, b ChannelStatus) bool {
 	if (a.LastAt == nil) != (b.LastAt == nil) || (a.LastAt != nil && !a.LastAt.Equal(*b.LastAt)) {
 		return false
