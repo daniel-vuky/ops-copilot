@@ -296,6 +296,14 @@ func TestReportNotifications(t *testing.T) {
 	if got := reportNotifications(t, db, s, a, b, bare); !slices.Equal(got, want) {
 		t.Errorf("ReportNotifications = %v, want %v", got, want)
 	}
+	// b is past the ids of the first statement, behind ones not stored.
+	long := []int64{a}
+	for i := range idsPerStatement {
+		long = append(long, bare+1000+int64(i))
+	}
+	if got := reportNotifications(t, db, s, append(long, b)...); !slices.Equal(got, want) {
+		t.Errorf("ReportNotifications of %d ids = %v, want %v", len(long)+1, got, want)
+	}
 	if got := reportNotifications(t, db, s, bare); len(got) != 0 {
 		t.Errorf("ReportNotifications without a delivery = %v, want none", got)
 	}
