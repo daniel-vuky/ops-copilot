@@ -175,12 +175,12 @@ func (e *overviewE2E) signedIn(email string) *stackBrowser {
 	return &stackBrowser{browser: b, csrf: b.me().CSRFToken}
 }
 
-// waitJobs waits until the job of every recurring kind has run and the store
-// holds running running jobs and queued queued ones, of which waiting were
-// never tried: nothing then starts before a retry is due.
+// waitJobs waits until the job of each of the four recurring kinds has run
+// and the store holds running running jobs and queued queued ones, of which
+// waiting were never tried: nothing then starts before a retry is due.
 func (e *overviewE2E) waitJobs(running, queued, waiting int) {
 	e.t.Helper()
-	want := [4]int{3, running, queued, waiting}
+	want := [4]int{4, running, queued, waiting}
 	var got [4]int
 	defer func() {
 		if got != want {
