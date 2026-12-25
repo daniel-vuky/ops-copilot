@@ -212,6 +212,7 @@ func TestLogAttrsInvestigation(t *testing.T) {
 			env:  nil,
 			want: map[string]string{
 				"investigator": "off", "model": defaultModel, "investigation_concurrency": "2",
+				"investigation_retention_days": "90",
 			},
 		},
 		{
@@ -222,6 +223,7 @@ func TestLogAttrsInvestigation(t *testing.T) {
 			},
 			want: map[string]string{
 				"investigator": "api", "model": "claude-sonnet-5-5", "investigation_concurrency": "4",
+				"investigation_retention_days": "90",
 			},
 		},
 		{
@@ -229,6 +231,7 @@ func TestLogAttrsInvestigation(t *testing.T) {
 			env:  map[string]string{investigatorVar: "cli"},
 			want: map[string]string{
 				"investigator": "cli", "model": defaultModel, "investigation_concurrency": "2",
+				"investigation_retention_days": "90",
 			},
 		},
 	}

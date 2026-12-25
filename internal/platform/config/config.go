@@ -203,6 +203,16 @@ type Config struct {
 	// InvestigationMaxMinutes is INVESTIGATION_MAX_MINUTES: the time budget
 	// of one run in minutes, 1 to 60, default 10 (ADR 0024 decision 4).
 	InvestigationMaxMinutes int
+	// InvestigationRetentionDays is INVESTIGATION_RETENTION_DAYS: how many
+	// days an investigation is kept, 2 to 3650, default 90 (ADR 0032 §3).
+	InvestigationRetentionDays int
+	// WebhookPayloadRetentionDays is WEBHOOK_PAYLOAD_RETENTION_DAYS: how
+	// many days the payload of an alert event is kept, 1 to 3650, default 30
+	// (ADR 0032 §3).
+	WebhookPayloadRetentionDays int
+	// TokenRetentionDays is TOKEN_RETENTION_DAYS: how many days an ended
+	// credential is kept, 1 to 3650, default 30 (ADR 0032 §3).
+	TokenRetentionDays int
 }
 
 // VarError reports one environment variable with a bad value.
@@ -230,7 +240,8 @@ func (e *VarError) Error() string {
 // COMPANY_MCP_URL, COMPANY_MCP_TOKEN, COMPANY_MCP_TOOLS,
 // COMPANY_MCP_REPO_ARG, INVESTIGATOR, MODEL, INVESTIGATION_CONCURRENCY,
 // INVESTIGATION_MAX_TOKENS, INVESTIGATION_MAX_TURNS,
-// INVESTIGATION_MAX_MINUTES.
+// INVESTIGATION_MAX_MINUTES, INVESTIGATION_RETENTION_DAYS,
+// WEBHOOK_PAYLOAD_RETENTION_DAYS, TOKEN_RETENTION_DAYS.
 func Load(getenv func(string) string) (Config, error) {
 	var (
 		cfg  Config
@@ -289,6 +300,7 @@ func Load(getenv func(string) string) (Config, error) {
 	errs = append(errs, parseNewRelic(getenv, &cfg)...)
 	errs = append(errs, parseCompanyMCP(getenv, &cfg)...)
 	errs = append(errs, parseInvestigation(getenv, &cfg)...)
+	errs = append(errs, parseRetention(getenv, &cfg)...)
 
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
@@ -303,7 +315,8 @@ func Load(getenv func(string) string) (Config, error) {
 // account or region. The company MCP appears as whether it is configured and
 // how many tools are allowed, without its URL, token, tool names or argument.
 // The investigator appears as its mode ("off" when there is none), its model
-// and how many runs may run at once; the run budgets are left out.
+// and how many runs may run at once; the run budgets are left out. The
+// retention periods appear in days.
 // A future secret field must be a Secret.
 func (c Config) LogAttrs() []slog.Attr {
 	return []slog.Attr{
@@ -328,6 +341,9 @@ func (c Config) LogAttrs() []slog.Attr {
 		slog.String("investigator", c.logInvestigator()),
 		slog.String("model", c.Model),
 		slog.Int("investigation_concurrency", c.InvestigationConcurrency),
+		slog.Int("investigation_retention_days", c.InvestigationRetentionDays),
+		slog.Int("webhook_payload_retention_days", c.WebhookPayloadRetentionDays),
+		slog.Int("token_retention_days", c.TokenRetentionDays),
 	}
 }
 
