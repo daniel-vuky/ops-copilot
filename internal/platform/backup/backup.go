@@ -147,21 +147,9 @@ func New(d Deps) (*Service, error) {
 		snaps:  d.Snapshots,
 		files:  d.Files,
 		clock:  d.Clock,
-		offset: dailyOffset(d.Clock.Now(), d.Location),
+		offset: jobs.DailyOffset(d.Clock.Now(), d.Location, startHour),
 		log:    d.Logger,
 	}, nil
-}
-
-// dailyOffset returns the offset from the Unix epoch that starts a 24 h
-// period at 03:00 in loc, with loc's UTC offset at now (ADR 0025 decision
-// 2, ADR 0006 §5): 20 h for Asia/Ho_Chi_Minh, 3 h for UTC.
-func dailyOffset(now time.Time, loc *time.Location) time.Duration {
-	_, secs := now.In(loc).Zone()
-	off := (startHour - time.Duration(secs)*time.Second) % every
-	if off < 0 {
-		off += every
-	}
-	return off
 }
 
 // BackupKind returns the platform.backup job kind (ADR 0025 decision 2):

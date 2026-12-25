@@ -132,25 +132,13 @@ func NewService(d ServiceDeps) (*Service, error) {
 		projects:   d.Projects,
 		notifier:   d.Notifier,
 		filter:     d.Filter,
-		offset:     dailyOffset(d.Clock.Now(), d.Location),
+		offset:     jobs.DailyOffset(d.Clock.Now(), d.Location, scanHour),
 		log:        d.Logger,
 	}
 	if d.ZeroWire {
 		s.briefings = d.Briefings
 	}
 	return s, nil
-}
-
-// dailyOffset returns the offset from the Unix epoch that starts a 24 h
-// period at 06:00 in loc, with loc's UTC offset at now (ADR 0020 decision
-// 2, ADR 0006 §5): 23 h for Asia/Ho_Chi_Minh, 6 h for UTC.
-func dailyOffset(now time.Time, loc *time.Location) time.Duration {
-	_, secs := now.In(loc).Zone()
-	off := (scanHour - time.Duration(secs)*time.Second) % scanEvery
-	if off < 0 {
-		off += scanEvery
-	}
-	return off
 }
 
 // ScanKind returns the cve.scan job kind (ADR 0020 decisions 2 and 14):
