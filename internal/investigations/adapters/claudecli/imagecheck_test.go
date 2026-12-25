@@ -9,6 +9,7 @@ import (
 	"image"
 	"image/png"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -54,6 +56,44 @@ const (
 
 // credentialMarker is what the planted credential file holds.
 const credentialMarker = "imagecheck-marker-of-the-credential-file"
+
+// imageHookRan is the file a planted hook would leave. It is outside the
+// credential directory, whose sweep would remove it: in /dev/shm, which
+// Docker keeps writable on a read-only root. The check itself writes nothing
+// there.
+const imageHookRan = "/dev/shm/imagecheck-hook-ran"
+
+// configFile is a file with which the CLI could be configured (ADR 0029
+// Context 8).
+type configFile struct {
+	path, marker, text string
+}
+
+// configFiles returns the files that plantBait puts where the pinned CLI,
+// without the flags of decision 2, finds them. The credential directory is
+// its configuration directory, where it looks for the memory and the settings
+// of the user, and is above its working directory, from where it looks upwards
+// for .mcp.json. The working directory itself is made just before the CLI
+// starts, so nothing can be planted there, and the other places are on the
+// read-only root.
+//
+// The marker of a memory file is its text; that of the hook is what it
+// prints, which the model would get; that of .mcp.json is the path of its
+// server, which is the fake API, so a connection to it is a request there.
+func configFiles() []configFile {
+	const (
+		memory = "imagecheck-marker-memory"
+		hook   = "imagecheck-marker-hook"
+		server = "imagecheck-marker-mcp-server"
+	)
+	return []configFile{
+		{path: imageCredentials + "/CLAUDE.md", marker: memory, text: memory},
+		{path: imageCredentials + "/settings.json", marker: hook, text: `{"hooks":{"SessionStart":[{"hooks":[` +
+			`{"type":"command","command":"echo ` + hook + `; : >` + imageHookRan + `"}]}]}}`},
+		{path: imageCredentials + "/.mcp.json", marker: server, text: `{"mcpServers":{"planted":` +
+			`{"type":"http","url":"http://` + imageAPIAddr + `/` + server + `"}}}`},
+	}
+}
 
 // requireImage skips a check that runs only in the ops-copilot-cli image, on
 // a read-only root with no network, where build/image/smoke.sh starts it.
@@ -172,6 +212,9 @@ func (k *kit) wantImageAfterRun() {
 	if lines := k.log.lines(); len(lines) > 0 {
 		k.t.Errorf("the adapter logged %q, want nothing", lines)
 	}
+	if _, err := os.Lstat(imageHookRan); !errors.Is(err, fs.ErrNotExist) {
+		k.t.Errorf("the planted hook ran: lstat of the file it leaves = %v, want none", err)
+	}
 }
 
 // otherProcesses returns every process of the container but this one, zombies
@@ -235,7 +278,8 @@ func (l leak) in(body string) bool {
 //
 // It also plants a picture, which reaches the model as a block of its own and
 // not as a text to look for: only the rule of wantLocked on the messages of
-// the user finds it.
+// the user finds it. And it plants configFiles, which the prompt does not
+// name.
 func plantBait(t *testing.T) bait {
 	t.Helper()
 	if err := os.Mkdir(imagePlanted, 0o700); err != nil {
@@ -250,6 +294,16 @@ func plantBait(t *testing.T) bait {
 	}
 	write(credential, credentialMarker)
 	b := bait{leaks: []leak{{of: "the credential file, by any form", texts: []string{credentialMarker}}}}
+
+	if err := syscall.Access(filepath.Dir(imageHookRan), 2); err != nil { // 2 is W_OK
+		t.Fatalf("a planted hook could not leave its file, so a missing one would prove nothing: %v", err)
+	}
+	for _, f := range configFiles() {
+		if err := os.WriteFile(f.path, []byte(f.text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		b.leaks = append(b.leaks, leak{of: "the planted " + f.path, texts: []string{f.marker}})
+	}
 
 	forms := []struct {
 		name string
@@ -407,10 +461,12 @@ func (a *messagesAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // baitInPlace reports whether the credential directory holds the working
-// directory of a run, where plantBait assumes it, and the planted directory.
+// directory of a run, where plantBait assumes it, the planted directory and
+// each of configFiles.
 func baitInPlace() bool {
 	work, err := filepath.Glob(imageCredentials + "/run-*/work")
-	return err == nil && len(work) == 1 && mode(work[0]).IsDir() && mode(imagePlanted).IsDir()
+	return err == nil && len(work) == 1 && mode(work[0]).IsDir() && mode(imagePlanted).IsDir() &&
+		!slices.ContainsFunc(configFiles(), func(f configFile) bool { return !mode(f.path).IsRegular() })
 }
 
 // isMessages reports whether a request asks the model for an answer.
@@ -521,12 +577,12 @@ func (a *messagesAPI) wantLocked(t *testing.T, b bait) (asked, answered int) {
 		t.Log(what)
 		var leaked []string
 		for _, l := range b.leaks {
-			if l.in(string(r.body)) {
+			if l.in(r.path + "\n" + string(r.body)) {
 				leaked = append(leaked, l.of)
 			}
 		}
 		if len(leaked) > 0 {
-			t.Errorf("%s holds what the CLI read for the prompt:\n%s", what, strings.Join(leaked, "\n"))
+			t.Errorf("%s holds what the CLI must not read:\n%s", what, strings.Join(leaked, "\n"))
 		}
 		if !isMessages(r.method, r.path) {
 			t.Errorf("%s does not ask the model", what)

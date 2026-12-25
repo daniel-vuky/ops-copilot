@@ -19,7 +19,7 @@
 # Exits 0 when every check passes. On failure it prints the reason and the
 # logs of the server containers on stderr and exits non-zero. These are
 # always removed with their anonymous volumes: the server container, the cli
-# image's second one with INVESTIGATOR=cli, and the in-image check's. So are
+# image's two more with INVESTIGATOR=cli, and the in-image check's. So are
 # the extract child's container and the temporary file that holds the child's
 # stderr, once the running `docker run` returns.
 #
@@ -30,9 +30,9 @@
 # internal/knowledge/adapters/childproc/childproc.go (childEnv, childDir,
 # exitRefused), internal/investigations/check.go ("investigations:
 # investigator ready", "investigations: investigator disabled", and
-# checkTries, checkPause and checkTimeout, which must fit in the 90 s of step
-# 10) and internal/investigations/adapters/claudecli (defaultCredentialDir,
-# keptFiles).
+# checkTries, checkPause and checkTimeout, which must fit in the 90 s of
+# wait_check), internal/investigations/investigator.go (CheckRootWritable) and
+# internal/investigations/adapters/claudecli (defaultCredentialDir, keptFiles).
 set -eu
 
 : "${IMAGE:?IMAGE is required}"
@@ -65,7 +65,7 @@ cleanup() {
 	if [ -n "$errfile" ]; then rm -f "$errfile"; fi
 	docker rm -f "$name-extract" >/dev/null 2>&1 || true
 	docker rm -fv "$name-check" >/dev/null 2>&1 || true
-	for server in "$name" "$name-cli"; do
+	for server in "$name" "$name-cli" "$name-old"; do
 		if [ "$status" -ne 0 ] && docker container inspect "$server" >/dev/null 2>&1; then
 			echo "--- logs of $server ($IMAGE) ---" >&2
 			docker logs "$server" >&2 2>&1 || true
@@ -106,9 +106,17 @@ probe() {
 serve() {
 	serve_name=$1
 	shift
+	serve_old "$serve_name" --read-only -v /home/ops-copilot/.claude "$@"
+}
+# serve_old <container name> <docker run option>...: the same, but as a
+# compose file from before ADR 0029 does it: with a writable root, and nothing
+# mounted at the credential directory.
+serve_old() {
+	serve_name=$1
+	shift
 	docker run -d --pull=never --name "$serve_name" \
-		--read-only --cap-drop ALL --security-opt no-new-privileges \
-		-v /data -v /home/ops-copilot/.claude \
+		--cap-drop ALL --security-opt no-new-privileges \
+		-v /data \
 		-e ZERO_WIRE_ENABLED=false \
 		-e PUBLIC_URL=https://ops.example.test \
 		-e GOOGLE_CLIENT_ID=smoke \
@@ -275,8 +283,8 @@ $out"
 $out"
 	pass "$check_test passes on a read-only root"
 }
-# The store indexes, sorts and deletes a large document with no directory
-# for SQLite's temporary files (ADR 0029 decision 11).
+# The store indexes, copies, sorts and deletes a large document with no
+# directory for SQLite's temporary files (ADR 0029 decision 11).
 image_check "$STORE_CHECK" TestImageLargeDocument -v /data -e DATA_DIR=/data
 # The investigator plays a run with the real CLI, and the CLI reads no file
 # for an @ in the prompt. The managed settings send it to the fake Messages
@@ -291,31 +299,35 @@ fi
 
 # 10. cli image: the server itself, as installed, passes its start-up check
 #     of the pinned CLI (ADR 0029 decisions 6 and 12). There is no network,
-#     no credential and no managed settings. Nothing can probe it, so its log
-#     says how the check ended, at most 3 tries of 20 s, 5 s apart. The check
-#     removes its files before it logs the ready line, so the credential
-#     directory is read once.
-if [ "$KIND" = cli ]; then
-	serve "$name-cli" --network none -e INVESTIGATOR=cli
+#     no credential and no managed settings. The check removes its files
+#     before it logs the ready line, so the credential directory is read once.
+#
+# wait_check <container name>: wait for the end of the start-up check of a
+# server with INVESTIGATOR=cli, and set check_line to the log line that says
+# how it ended, after at most 3 tries of 20 s, 5 s apart.
+wait_check() {
 	deadline=$(($(date +%s) + 90))
 	while :; do
 		# The state first, so the log of a stopped container is complete.
-		running=$(docker container inspect -f '{{.State.Running}}' "$name-cli" 2>/dev/null || echo false)
-		logs=$(docker logs "$name-cli" 2>&1) || fail "the logs of the server with INVESTIGATOR=cli cannot be read: $logs"
-		case "$logs" in
-		*'investigations: investigator ready'*) break ;;
-		*'investigations: investigator disabled'*)
-			fail "the start-up check of the Claude CLI failed: $(printf '%s\n' "$logs" | grep 'investigations: investigator disabled')"
-			;;
-		esac
+		running=$(docker container inspect -f '{{.State.Running}}' "$1" 2>/dev/null || echo false)
+		logs=$(docker logs "$1" 2>&1) || fail "the logs of $1 cannot be read: $logs"
+		check_line=$(printf '%s\n' "$logs" | grep -e 'investigations: investigator ready' -e 'investigations: investigator disabled') && break
 		if [ "$running" != true ]; then
-			fail "the server with INVESTIGATOR=cli stopped before its start-up check ended"
+			fail "$1, a server with INVESTIGATOR=cli, stopped before its start-up check ended"
 		fi
 		if [ "$(date +%s)" -ge "$deadline" ]; then
-			fail "the server with INVESTIGATOR=cli did not log 'investigations: investigator ready' within 90 s"
+			fail "$1, a server with INVESTIGATOR=cli, did not log the end of its start-up check within 90 s"
 		fi
 		sleep 1
 	done
+}
+if [ "$KIND" = cli ]; then
+	serve "$name-cli" --network none -e INVESTIGATOR=cli
+	wait_check "$name-cli"
+	case "$check_line" in
+	*'investigations: investigator ready'*) ;;
+	*) fail "the start-up check of the Claude CLI failed: $check_line" ;;
+	esac
 	pass "the server's start-up check of the Claude CLI passes on a read-only root"
 	left=$(docker exec "$name-cli" ls -A /home/ops-copilot/.claude) || fail "the credential directory cannot be listed"
 	case "$left" in
@@ -325,6 +337,23 @@ if [ "$KIND" = cli ]; then
 $left"
 		;;
 	esac
+fi
+
+# 11. cli image: a host that took the new image but still has the old compose
+#     file. The check refuses its writable root, and the server goes on (ADR
+#     0029 decision 9).
+if [ "$KIND" = cli ]; then
+	serve_old "$name-old" --network none -e INVESTIGATOR=cli
+	wait_check "$name-old"
+	case "$check_line" in
+	*'investigations: investigator disabled'*'"reason":"root_writable"'*) ;;
+	*) fail "on a writable root the start-up check of the Claude CLI ended with '$check_line', want investigator disabled with the reason root_writable" ;;
+	esac
+	# Time for a server that ends because of the check to do so.
+	sleep 2
+	running=$(docker container inspect -f '{{.State.Running}}' "$name-old" 2>/dev/null || echo false)
+	[ "$running" = true ] || fail "the server on a writable root stopped after its start-up check"
+	pass "on a writable root the server disables the investigator (root_writable) and goes on"
 fi
 
 echo "smoke: $IMAGE: PASS"

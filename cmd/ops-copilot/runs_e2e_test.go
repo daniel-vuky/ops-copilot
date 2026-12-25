@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1244,7 +1245,11 @@ func TestCLIRunEndToEnd(t *testing.T) {
 	// The first start is the check's, the second the run's.
 	starts := claude.starts()
 	if len(starts) != 2 || strings.Contains(starts[0].Prompt, runsTitle) || !strings.Contains(starts[1].Prompt, runsTitle) {
-		t.Errorf("starts of the CLI = %+v; want the check's, then the run's with the alert", starts)
+		t.Fatalf("starts of the CLI = %+v; want the check's, then the run's with the alert", starts)
+	}
+	args := starts[1].Args
+	if i := slices.Index(args, "--model"); !slices.Contains(args, "-p") || i < 0 || i+1 >= len(args) || args[i+1] != cliModel {
+		t.Errorf("the run started the CLI with %q; want -p and --model %s", args, cliModel)
 	}
 	if l := runLines(t, logs, "investigations: investigator ready"); len(l) != 1 {
 		t.Errorf("investigator ready lines = %v, want one", l)

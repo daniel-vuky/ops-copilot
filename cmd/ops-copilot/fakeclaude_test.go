@@ -235,6 +235,9 @@ func (f *fakeClaude) starts() []claudeStart {
 	return out
 }
 
+// cliModel is the MODEL of cliEnv, which is not the default.
+const cliModel = "claude-wombat-1"
+
 // secretMark is in every secret of cliSecrets and in no other value.
 const secretMark = "BILBYMARK"
 
@@ -249,15 +252,16 @@ func cliSecrets() map[string]string {
 	}
 }
 
-// cliEnv returns runsEnv for INVESTIGATOR=cli with cliSecrets, whose email
-// goes to a closed port of 127.0.0.1. It also puts the secrets in the
-// environment of this process, as they are in the real server's, so a child
-// that inherits it shows them.
+// cliEnv returns runsEnv for INVESTIGATOR=cli with cliModel and cliSecrets,
+// whose email goes to a closed port of 127.0.0.1. It also puts the secrets in
+// the environment of this process, as they are in the real server's, so a
+// child that inherits it shows them.
 func cliEnv(t *testing.T, dir string) map[string]string {
 	t.Helper()
 	env := runsEnv(dir)
 	maps.Copy(env, map[string]string{
 		"INVESTIGATOR":         "cli",
+		"MODEL":                cliModel,
 		"SMTP_HOST":            "127.0.0.1",
 		"SMTP_PORT":            strings.TrimPrefix(freeAddr(t), "127.0.0.1:"),
 		"SMTP_FROM":            "notify@example.test",

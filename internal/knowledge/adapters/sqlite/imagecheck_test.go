@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -12,12 +13,13 @@ import (
 	platformsqlite "github.com/daniel-vuky/ops-copilot/internal/platform/adapters/sqlite"
 )
 
-// TestImageLargeDocument indexes, sorts and deletes a document of 26,000
-// chunks, about the most a file of the default size limit gives, where only
-// DATA_DIR is writable (ADR 0029 decisions 11 and 12). build/image/smoke.sh
-// runs it inside the release images; anywhere else it skips.
+// TestImageLargeDocument indexes a document of 26,000 chunks, about the most
+// a file of the default size limit gives, takes a snapshot of the store, sorts
+// the chunks and deletes the document, where only DATA_DIR is writable (ADR
+// 0029 decisions 11 and 12). build/image/smoke.sh runs it inside the release
+// images; anywhere else it skips.
 //
-// The three steps report their failures and go on, so one run shows which
+// The four steps report their failures and go on, so one run shows which
 // of them needs a temporary file.
 func TestImageLargeDocument(t *testing.T) {
 	if os.Getenv("OC_IMAGE_CHECK") != "1" {
@@ -62,6 +64,20 @@ func TestImageLargeDocument(t *testing.T) {
 		if ok, err := markIndexed(t, db, r, id, 7, h, chunks); err != nil || !ok {
 			t.Errorf("MarkIndexed = %v, %v", ok, err)
 		}
+	}
+
+	// The daily backup's VACUUM INTO, on a connection without temp_store.
+	snapshot := filepath.Join(dir, "imagecheck-snapshot.db")
+	if _, err := db.Snapshot(t.Context(), snapshot); err != nil {
+		t.Errorf("snapshot: %v", err)
+	}
+	if info, err := os.Stat(snapshot); err != nil { //nolint:gosec // G703: a file in the DATA_DIR of the check
+		t.Errorf("snapshot: %v", err)
+	} else if info.Size() == 0 {
+		t.Error("snapshot: the file is empty")
+	}
+	if err := os.Remove(snapshot); err != nil { //nolint:gosec // G703: a file in the DATA_DIR of the check
+		t.Errorf("snapshot: remove: %v", err)
 	}
 
 	if n, err := sortBodies(t.Context(), db); err != nil {
