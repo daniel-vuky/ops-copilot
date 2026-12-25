@@ -25,7 +25,8 @@ const (
 // it.
 const checkPrompt = "This is the start-up check of Ops Copilot. There is nothing to investigate."
 
-// The log messages of the check (ADR 0029 decision 6).
+// The log messages of the check (ADR 0029 decision 6). build/image/smoke.sh
+// waits for the first two, longer than all tries take; keep it in step.
 const (
 	msgInvestigatorReady    = "investigations: investigator ready"
 	msgInvestigatorDisabled = "investigations: investigator disabled"

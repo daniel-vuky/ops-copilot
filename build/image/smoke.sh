@@ -1,8 +1,10 @@
 #!/bin/sh
 # Smoke test for one release image (ADR 0001 §15; ADR 0003 §4 for the cli
-# image), run by `make smoke-images` after `make images`. Docker only: the
-# HTTP probes and the distroless stat run in the toolchain image, so the host
-# needs no HTTP client.
+# image; ADR 0029 decision 12), run by `make smoke-images` after `make
+# images`. The server starts as deploy/compose.yaml starts it: on a read-only
+# root, where only /data and the credential directory of the Claude CLI can
+# be written. Docker only: the HTTP probes and the distroless stat run in the
+# toolchain image, so the host needs no HTTP client.
 #
 # Environment:
 #   IMAGE            image to test, e.g. ops-copilot:local (required)
@@ -15,17 +17,22 @@
 #   CLAUDE_VERSION   expected Claude CLI version (required when KIND=cli)
 #
 # Exits 0 when every check passes. On failure it prints the reason and the
-# container logs on stderr and exits non-zero. The container and its
-# anonymous /data volume are always removed, and so are the extract child's
-# container, the in-image check's container with its volume, and the temporary
-# file that holds the child's stderr, once the running `docker run` returns.
+# logs of the server containers on stderr and exits non-zero. These are
+# always removed with their anonymous volumes: the server container, the cli
+# image's second one with INVESTIGATOR=cli, and the in-image check's. So are
+# the extract child's container and the temporary file that holds the child's
+# stderr, once the running `docker run` returns.
 #
 # Some checks match texts or constants; keep them in step with
 # cmd/ops-copilot/main.go ("web UI not embedded"),
 # internal/platform/adapters/sqlite/sqlite.go ("data dir is accessible by
-# group or others"), internal/knowledge/errors.go ("cannot be parsed") and
+# group or others"), internal/knowledge/errors.go ("cannot be parsed"),
 # internal/knowledge/adapters/childproc/childproc.go (childEnv, childDir,
-# exitRefused).
+# exitRefused), internal/investigations/check.go ("investigations:
+# investigator ready", "investigations: investigator disabled", and
+# checkTries, checkPause and checkTimeout, which must fit in the 90 s of step
+# 10) and internal/investigations/adapters/claudecli (defaultCredentialDir,
+# keptFiles).
 set -eu
 
 : "${IMAGE:?IMAGE is required}"
@@ -46,11 +53,10 @@ if [ "$KIND" = cli ]; then
 fi
 
 name="oc-smoke-$$"
-started=0
 errfile=""
 
-# Prints the logs of a failed run, then removes the container and its
-# anonymous volume (-v). Runs on every exit, including INT and TERM; a second
+# Prints the logs of a failed run, then removes every container and its
+# anonymous volumes (-v). Runs on every exit, including INT and TERM; a second
 # signal or a failing command cannot skip the docker rm.
 cleanup() {
 	status=$?
@@ -59,14 +65,14 @@ cleanup() {
 	if [ -n "$errfile" ]; then rm -f "$errfile"; fi
 	docker rm -f "$name-extract" >/dev/null 2>&1 || true
 	docker rm -fv "$name-check" >/dev/null 2>&1 || true
-	if [ "$started" = 1 ]; then
-		if [ "$status" -ne 0 ]; then
-			echo "--- logs of $name ($IMAGE) ---" >&2
-			docker logs "$name" >&2 2>&1 || true
+	for server in "$name" "$name-cli"; do
+		if [ "$status" -ne 0 ] && docker container inspect "$server" >/dev/null 2>&1; then
+			echo "--- logs of $server ($IMAGE) ---" >&2
+			docker logs "$server" >&2 2>&1 || true
 			echo "--- end of logs ---" >&2
 		fi
-		docker rm -fv "$name" >/dev/null 2>&1 || true
-	fi
+		docker rm -fv "$server" >/dev/null 2>&1 || true
+	done
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -89,21 +95,28 @@ probe() {
 		curl -fsS --max-time 5 "http://127.0.0.1:8080$1"
 }
 
-# 1. Start as the image's own user, with no capabilities, on a fresh
-#    anonymous volume, so the image's /data ownership is what gets tested.
+# 1. Start as the image's own user, with no capabilities, on a read-only
+#    root and fresh anonymous volumes, so the image's ownership of the two
+#    directories is what gets tested. The app image has no credential
+#    directory; Docker makes the mount point, as it does on a host.
 #    Zero Wire is off: the scheduler queues the day's cve.scan at start,
 #    and no test may fetch the feed (ADR 0018 decision 13, ADR 0020
 #    decision 23). With no stack the scan makes no OSV query.
-started=1
-docker run -d --pull=never --name "$name" \
-	--cap-drop ALL --security-opt no-new-privileges \
-	-v /data \
-	-e ZERO_WIRE_ENABLED=false \
-	-e PUBLIC_URL=https://ops.example.test \
-	-e GOOGLE_CLIENT_ID=smoke \
-	-e GOOGLE_CLIENT_SECRET=smoke \
-	-e ALLOWED_EMAILS=smoke@example.test \
-	"$IMAGE" >/dev/null
+# serve <container name> <docker run option>...
+serve() {
+	serve_name=$1
+	shift
+	docker run -d --pull=never --name "$serve_name" \
+		--read-only --cap-drop ALL --security-opt no-new-privileges \
+		-v /data -v /home/ops-copilot/.claude \
+		-e ZERO_WIRE_ENABLED=false \
+		-e PUBLIC_URL=https://ops.example.test \
+		-e GOOGLE_CLIENT_ID=smoke \
+		-e GOOGLE_CLIENT_SECRET=smoke \
+		-e ALLOWED_EMAILS=smoke@example.test \
+		"$@" "$IMAGE" >/dev/null
+}
+serve "$name"
 
 # 2. Wait up to 60 s for /healthz to answer ok; stop early if the container
 #    exits.
@@ -274,6 +287,44 @@ if [ "$KIND" = cli ]; then
 		image_check "$CLI_CHECK" "$check" -v /home/ops-copilot/.claude \
 			--mount "type=bind,src=$managed,dst=/etc/claude-code/managed-settings.json,readonly"
 	done
+fi
+
+# 10. cli image: the server itself, as installed, passes its start-up check
+#     of the pinned CLI (ADR 0029 decisions 6 and 12). There is no network,
+#     no credential and no managed settings. Nothing can probe it, so its log
+#     says how the check ended, at most 3 tries of 20 s, 5 s apart. The check
+#     removes its files before it logs the ready line, so the credential
+#     directory is read once.
+if [ "$KIND" = cli ]; then
+	serve "$name-cli" --network none -e INVESTIGATOR=cli
+	deadline=$(($(date +%s) + 90))
+	while :; do
+		# The state first, so the log of a stopped container is complete.
+		running=$(docker container inspect -f '{{.State.Running}}' "$name-cli" 2>/dev/null || echo false)
+		logs=$(docker logs "$name-cli" 2>&1) || fail "the logs of the server with INVESTIGATOR=cli cannot be read: $logs"
+		case "$logs" in
+		*'investigations: investigator ready'*) break ;;
+		*'investigations: investigator disabled'*)
+			fail "the start-up check of the Claude CLI failed: $(printf '%s\n' "$logs" | grep 'investigations: investigator disabled')"
+			;;
+		esac
+		if [ "$running" != true ]; then
+			fail "the server with INVESTIGATOR=cli stopped before its start-up check ended"
+		fi
+		if [ "$(date +%s)" -ge "$deadline" ]; then
+			fail "the server with INVESTIGATOR=cli did not log 'investigations: investigator ready' within 90 s"
+		fi
+		sleep 1
+	done
+	pass "the server's start-up check of the Claude CLI passes on a read-only root"
+	left=$(docker exec "$name-cli" ls -A /home/ops-copilot/.claude) || fail "the credential directory cannot be listed"
+	case "$left" in
+	'' | .claude.json) pass "the check leaves nothing but .claude.json at most in the credential directory" ;;
+	*)
+		fail "the check left files in the credential directory:
+$left"
+		;;
+	esac
 fi
 
 echo "smoke: $IMAGE: PASS"
