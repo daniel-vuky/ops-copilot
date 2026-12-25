@@ -55,9 +55,9 @@ gh pr create --base main --assignee daniel-vuky \
 | `area:knowledge` | Document upload, extraction, FTS5 search (0001: 9; 0008; 0010; 0014: 6; 0021: 10) |
 | `area:monitoring` | Projects, severity, webhook ingest and dedupe (0001: 7, 8, 10; 0004: 2–3; 0012: 1–4; 0015: 1–12) |
 | `area:cve` | OSV scanning and stacks, Zero Wire enrichment (0001: 11; 0004: 4–5; 0016: 1–9, 11–15; 0018: 1–10, 12–13; 0020: 1–17, 20, 23) |
-| `area:investigation` | Investigator modes, cli lockdown, secret filter, reports, budgets, runs, New Relic tools (0003; 0004: 6; 0012: 10–13; 0013: 1–7; 0021: 9; 0022: 1–7; 0023: 1, 4, 6–9; 0024: 1–3, 5–14, 16–17; 0026: 1–3; 0027: 1–5; 0029: 1–8, 12) |
-| `area:notify` | SMTP and Google Chat, sanitiser, sends (0001: 12; 0017: 1–18; 0020: 13) |
-| `area:ui` | React SPA (0001: 13; 0012: 14–15; 0014: 11; 0015: 13; 0016: 16; 0017: 19; 0018: 11; 0019: 5; 0020: 18–19, 21; 0023: 10; 0024: 15; 0027: 6–19; 0029: 13) |
+| `area:investigation` | Investigator modes, cli lockdown, secret filter, reports, budgets, runs, New Relic tools (0003; 0004: 6; 0012: 10–13; 0013: 1–7; 0021: 9; 0022: 1–7; 0023: 1, 4, 6–9; 0024: 1–3, 5–14, 16–17; 0026: 1–3; 0027: 1–5; 0029: 1–8, 12; 0030: 1–7) |
+| `area:notify` | SMTP and Google Chat, sanitiser, sends (0001: 12; 0017: 1–18; 0020: 13; 0030: 2–5) |
+| `area:ui` | React SPA (0001: 13; 0012: 14–15; 0014: 11; 0015: 13; 0016: 16; 0017: 19; 0018: 11; 0019: 5; 0020: 18–19, 21; 0023: 10; 0024: 15; 0027: 6–19; 0029: 13; 0030: 8–10) |
 | `area:platform` | Binary shape, HTTP, SQLite, backups, retention, scheduler, server configuration view (0001: 1–6; 0004: 7; 0005; 0006; 0009; 0016: 10; 0019: 1–4; 0020: 1, 22; 0022: 8; 0023: 2; 0024: 4; 0025: 1–9; 0029: 11, 13) |
 | `area:delivery` | Toolchain, images, CI, install and updater (0001: 14–15; 0028: 1–11; 0029: 9–10, 12) |
 | `adr` | Adds or changes an ADR (with `documentation`) |

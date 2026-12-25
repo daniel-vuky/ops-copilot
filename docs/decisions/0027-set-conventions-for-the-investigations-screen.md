@@ -4,7 +4,7 @@ Date: 2026-12-24
 
 ## Status
 
-Accepted
+Amended by [0030](0030-set-conventions-for-report-notifications.md)
 
 Clarifies [0003](0003-investigate-through-a-locked-down-tool-surface.md) §6 (which parts of a report the two transforms apply to, and exactly how text in backticks and `doc N` are recognised), [0001](0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) §9 (how a citation of a deleted document is shown) and §13 (the URLs of an investigation and its runs). Settles what [0024](0024-set-conventions-for-investigation-runs.md) §14 leaves to UC-23: the `GET` routes. Applies [0001](0001-build-ops-copilot-as-one-go-binary-on-sqlite.md) §2, [0003](0003-investigate-through-a-locked-down-tool-surface.md) §7 and §9, [0005](0005-set-conventions-for-the-sqlite-store.md) decision 2, [0007](0007-set-conventions-for-web-sign-in-and-sessions.md) §5 and §6, [0008](0008-set-conventions-for-documents.md) §2 and §7, [0009](0009-set-a-read-deadline-for-api-request-bodies-and-drain-refused-ones.md), [0015](0015-set-conventions-for-alert-ingest.md) §2 and §9, [0021](0021-set-conventions-for-the-investigators-internal-endpoint-and-tools.md) §3, [0023](0023-set-conventions-for-the-company-mcp-proxy.md) (the `company_` tool names), [0024](0024-set-conventions-for-investigation-runs.md) §3, §5, §6, §8, §9, §10, §12, §13, §15 and §16 and [0026](0026-name-the-step-time-column-called-at.md) without changing them.
 
