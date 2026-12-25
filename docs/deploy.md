@@ -1,0 +1,480 @@
+# Install and run Ops Copilot on a host
+
+These notes take you from an empty Linux host to a running Ops Copilot, and out of each state the updater can stop in. The reasons behind the design are in [ADR 0028](decisions/0028-set-conventions-for-the-host-install-and-the-updater.md).
+
+- [What you get](#what-you-get)
+- [What the host needs](#what-the-host-needs)
+- [Install](#install)
+- [The proxy in front](#the-proxy-in-front)
+- [Alert sources](#alert-sources)
+- [Settings](#settings)
+- [What the updater does](#what-the-updater-does)
+- [When something is wrong](#when-something-is-wrong)
+- [Backups](#backups)
+- [Remove the install](#remove-the-install)
+
+Run every command as root, in a root shell (`sudo -i`). The notes use the default install directory, `/opt/ops-copilot`, and `ops.example.org` as the public host name.
+
+## What you get
+
+One container, `ops-copilot`, and a systemd timer that keeps it on the newest image of the `main` branch. Every 5 minutes the timer looks for a new image, installs it, and goes back to the previous image and its database when the new one does not answer.
+
+So whoever can push to `main`, or publish the images, runs code on this host within minutes. No signature is checked.
+
+Everything is in `/opt/ops-copilot`:
+
+| Path | What it is |
+|---|---|
+| `ops-copilot.env` | The configuration of Ops Copilot, **secrets included**. Yours to edit |
+| `.env` | What Docker Compose fills into `compose.yaml`: image, registry, address. No secrets: every user of the host can read it |
+| `compose.override.yaml` | Your own changes to the container, if you need any. You make this file |
+| `compose.yaml`, `update.sh`, `snapshots.sh` | Replaced by every run of `install.sh`. Do not edit them |
+| `data/` | The database, the uploads, the daily backups and the snapshots |
+| `state/` | The notes the updater keeps for itself, see [below](#the-files-in-state) |
+
+The units `ops-copilot-update.timer` and `ops-copilot-update.service` are in `/etc/systemd/system`. `install.sh` replaces them too.
+
+## What the host needs
+
+- Linux on amd64 (`uname -m` prints `x86_64`), run by systemd.
+- Docker Engine, and Docker Compose 2.30 or later as the plugin `docker compose`.
+- `bash`, `curl`, `flock` and `setpriv` (both from util-linux), and the usual GNU tools. `install.sh` names what is missing. You also need `git` to get the repository.
+- Docker and these tools in a directory systemd looks in: `/usr/local/sbin`, `/usr/local/bin`, `/usr/sbin` or `/usr/bin`. The updater runs with systemd's default `PATH`, not the one of your shell. A `docker` in `/snap/bin`, for example, passes the installer's check, and then the updater does not find it.
+- Access to `ghcr.io`, where the images are, and to Google for sign-in.
+
+These hosts are **not supported**:
+
+- rootless Docker, or Docker with `userns-remap`: the files in `data/` would belong to the wrong user;
+- arm64 and every other architecture: there are no images for them;
+- hosts without systemd: nothing would start the updater.
+
+`install.sh` checks for these before it writes anything.
+
+## Install
+
+1. **Make an OAuth client in the Google Cloud console**, of the type "Web application". Its redirect URI is your public address followed by `/oauth/google/callback`:
+
+   ```text
+   https://ops.example.org/oauth/google/callback
+   ```
+
+2. **Get the repository and run the installer.** Without settings it writes the files, says what to fill in and starts nothing.
+
+   ```sh
+   cd /root
+   git clone https://github.com/daniel-vuky/ops-copilot.git
+   /root/ops-copilot/deploy/install.sh
+   ```
+
+   To install somewhere else, add `--dir /srv/ops-copilot`, and give the same `--dir` on every later run.
+
+3. **Fill in `/opt/ops-copilot/ops-copilot.env`.** The file explains each variable. These are required:
+
+   | Variable | Value |
+   |---|---|
+   | `PUBLIC_URL` | The address people open, `https://ops.example.org`. It is the address of the proxy, with `https` and no path |
+   | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | From step 1 |
+   | `ALLOWED_EMAILS` or `ALLOWED_DOMAINS` | Who may sign in |
+
+   Set `ADMIN_EMAILS` as well, or nobody can create the webhook URLs. Each admin must also be in `ALLOWED_EMAILS`. Behind a proxy, set `TRUSTED_IP_HEADER` too, see [below](#trusted_ip_header).
+
+4. **Run the installer again.** It turns the timer on and runs the first update, which can take some minutes.
+
+   ```sh
+   /root/ops-copilot/deploy/install.sh
+   ```
+
+5. **Check that it answers.** This prints `ok`:
+
+   ```sh
+   curl http://127.0.0.1:8080/healthz
+   ```
+
+6. **Set up [the proxy](#the-proxy-in-front)**, open `https://ops.example.org` and sign in. Then connect [the alert sources](#alert-sources).
+
+If step 4 fails, see [The first install failed](#the-first-install-failed).
+
+### Run install.sh again
+
+You can run it at any time. It never changes `ops-copilot.env`, `.env`, `compose.override.yaml` or what is in `data/`.
+
+Changes to `compose.yaml`, the scripts or the units reach the host only this way, because the updater replaces the image and nothing else. When a release says so:
+
+```sh
+cd /root/ops-copilot && git pull
+/root/ops-copilot/deploy/install.sh
+```
+
+When it ended with `done`, and only then, run:
+
+```sh
+cd /opt/ops-copilot && docker compose up -d
+```
+
+If `install.sh` says `an update is not finished` or `the update failed`, read [When something is wrong](#when-something-is-wrong) first, and never run `docker compose up -d` while `/opt/ops-copilot/state/update` is there: the database may be half restored.
+
+This second step matters. When the image is unchanged, `install.sh` alone leaves the old container running, with the old `compose.yaml` and the old settings.
+
+A run with complete settings also turns the timer on and runs an update, **even if you had disabled the timer**.
+
+## The proxy in front
+
+Ops Copilot speaks plain HTTP on `127.0.0.1:8080`. TLS belongs to the proxy in front of it, and `PUBLIC_URL` is the proxy's external `https` address, not the address of the container.
+
+The proxy must:
+
+- **not log paths under `/hooks/`**, in the access log or the error log. The last part of such a path is a secret token: whoever reads it can send false alerts;
+- let uploads through. The largest document is 20 MB unless you raise `DOCUMENT_MAX_FILE_MB`;
+- send the client's address in a header of its own, for `TRUSTED_IP_HEADER`.
+
+This block for nginx is an example to adapt, not a finished configuration: the names, the certificate paths and the TLS settings are yours to choose.
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name ops.example.org;
+    ssl_certificate     /etc/ssl/ops.example.org.pem;
+    ssl_certificate_key /etc/ssl/ops.example.org.key;
+
+    # A little more than DOCUMENT_MAX_FILE_MB. The default of nginx is 1m.
+    client_max_body_size 25m;
+
+    proxy_set_header Host      $host;
+    # Replaces whatever the client sent under this name. A location that sets
+    # a header of its own must repeat both lines: nginx inherits them only
+    # into a level that has no proxy_set_header.
+    proxy_set_header X-Real-IP $remote_addr;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    # The path holds a secret token: no access log and no error log. Keep
+    # proxy_pass without a path, and add no error_page here: it would end the
+    # request in another location, which logs it.
+    location ^~ /hooks/ {
+        access_log off;
+        error_log  /dev/null;
+        proxy_pass http://127.0.0.1:8080;
+    }
+}
+```
+
+With this example, set `TRUSTED_IP_HEADER=X-Real-IP`. If another server block answers for the same name on port 80, keep `/hooks/` out of its logs too.
+
+If the proxy runs on another machine or in a container, it cannot reach `127.0.0.1` of this host. Set `OPS_COPILOT_BIND` in `.env` to an address the proxy can reach, and let nothing else reach that port: the connection is not encrypted. Do not count on `ufw` for that, because ports published by Docker pass around its rules.
+
+### TRUSTED_IP_HEADER
+
+Ops Copilot limits how often one address may try to sign in or connect. Behind a proxy every request comes from the proxy's address, so without this setting all people share one limit, and one busy caller can lock everybody out.
+
+Set it to the name of the header in which your proxy sends the client's address, such as `CF-Connecting-IP` behind a Cloudflare Tunnel. Two rules:
+
+- Name only a header the proxy **always sets itself**. If it passes on what the client sent, a client can choose its own address and avoid the limits.
+- The header must hold exactly one address. A list, as `X-Forwarded-For` often is, is ignored.
+
+## Alert sources
+
+An admin creates the webhook URLs in Ops Copilot, under Settings, "Webhooks". Each URL is shown once. "Rotate token" makes a new one and stops the old one at once.
+
+| Source | URL | What to set there |
+|---|---|---|
+| New Relic | `https://ops.example.org/hooks/newrelic/<token>` | In the workflow's webhook, keep the default payload template. Ops Copilot reads `id`, `priority`, `state`, `title` and `impactedEntities` |
+| Azure Monitor | `https://ops.example.org/hooks/azure/<token>` | In the action group's webhook, enable the common alert schema. The payload then says `"schemaId": "azureMonitorCommonAlertSchema"`; any other format is refused |
+
+What the source gets back:
+
+| Answer | Meaning |
+|---|---|
+| `202` | Accepted |
+| `400` | Wrong format. The alert is **not retried and is lost**: fix the template or the schema setting |
+| `404` | Wrong or old token, or no URL was created for this source |
+| `413` | The payload is larger than 256 KiB |
+| `503` | Busy or not ready; the source should send it again |
+
+Send a test alert from each source after you set it up. When its format is refused, `docker logs ops-copilot` says why.
+
+## Settings
+
+There are two files, and the installer never overwrites either.
+
+- **`ops-copilot.env`** configures Ops Copilot and holds **all the secrets**. It belongs to root with mode `0600`; keep it so. `docker inspect ops-copilot` and `docker compose config` print every value of it: do not paste their output anywhere. The comments in the file explain every variable. A newer version can know more variables than your file lists: they are in `deploy/.env.example` of the repository.
+- **`.env`** holds three values for Docker Compose and the updater. Never put a secret in it.
+
+  | Variable | Default | Meaning |
+  |---|---|---|
+  | `OPS_COPILOT_IMAGE` | empty | The image that runs. The updater writes this line; leave it alone |
+  | `OPS_COPILOT_REGISTRY` | `ghcr.io/daniel-vuky` | Where the updater looks for images |
+  | `OPS_COPILOT_BIND` | `127.0.0.1:8080` | The IPv4 address **and** port the proxy connects to |
+
+In both files everything after `=` is the value: no quotes, no blanks around it and no comment behind it.
+
+### Apply a change
+
+A change in `ops-copilot.env`, `.env`, `compose.yaml` or `compose.override.yaml` reaches the container only with this command. `docker restart` is not enough.
+
+```sh
+cd /opt/ops-copilot && docker compose up -d
+```
+
+Then check it:
+
+```sh
+docker logs --tail 50 ops-copilot
+curl http://127.0.0.1:8080/healthz
+```
+
+With a wrong value the program does not start, and its log names the variable. Do not leave a change unapplied: the next update applies it, and a mistake in it then looks like a bad image.
+
+### Switch the investigator mode
+
+`INVESTIGATOR` in `ops-copilot.env` also picks the image: `cli` runs `ops-copilot-cli`, `api` or empty runs `ops-copilot`. After changing it, let the updater replace the image instead of running `docker compose up -d` yourself:
+
+```sh
+systemctl start ops-copilot-update.service
+```
+
+Between `api` and empty the image stays the same, so there `docker compose up -d` is the right command.
+
+### A proxy for outgoing traffic
+
+`HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` in `ops-copilot.env` are for the container only. Images are pulled by Docker itself, which has its own proxy settings.
+
+## What the updater does
+
+See what it did, and when it runs next:
+
+```sh
+journalctl -u ops-copilot-update.service -n 50
+systemctl list-timers ops-copilot-update.timer
+```
+
+Each run does this:
+
+1. It takes a lock. If another run holds it, this one ends.
+2. It finishes an update that was cut off, if there is one.
+3. It looks at the container (table below).
+4. It pulls the newest image and compares it with the one that runs. If they are the same, it says `up to date` and ends.
+5. It checks that Docker Compose accepts the files with the new image. If not, nothing is changed.
+6. It starts the new image and asks `/healthz` every 2 seconds, for at most 60 seconds.
+7. If `/healthz` answers `ok`, the update is done. The image it replaced stays on the host; the one before that is removed.
+8. If not, it goes back, see [A new image failed](#a-new-image-failed).
+
+Every update restarts the container. An alert that arrives in that moment is lost unless its source sends it again.
+
+What it does with the container it finds depends on its state, which `docker inspect -f '{{.State.Status}}' ops-copilot` prints:
+
+| State of the container | The updater |
+|---|---|
+| running or restarting | Goes on to look for a new image. A container that crashes and restarts again and again **counts as running**, so `up to date` does not mean healthy. Let your monitoring ask `https://ops.example.org/healthz` |
+| exited or paused | Leaves it alone: someone stopped it |
+| no container | Installs one if `.env` names no image. Otherwise leaves it alone: someone removed it |
+| created | Starts it, then goes on |
+| anything else, such as dead | Fails and says how to remove the container |
+
+### The files in state
+
+The directory `state/` holds at most these files. All but `state/failed` are the updater's own business.
+
+| File | Meaning |
+|---|---|
+| `state/lock` | Locked while a run is in progress. The file itself is always there |
+| `state/update` | An update is not finished. The next run finishes it. Its `phase` is `start` (the new image is being started), `rollback` (it failed, and the database may be half restored) or `restored` (the database is back, the previous image comes next) |
+| `state/failed` | The image that failed last. It is not tried again while this file is there |
+| `state/previous` | The image before the one that runs |
+
+### Stop and start updates
+
+```sh
+systemctl disable --now ops-copilot-update.timer
+```
+
+A run already in progress still goes on to its end. To turn updates on again:
+
+```sh
+systemctl enable --now ops-copilot-update.timer
+```
+
+A run of `install.sh` turns them on again as well.
+
+### Stop the container
+
+`docker stop ops-copilot` is safe: the updater does not start it again. Start it with `cd /opt/ops-copilot && docker compose up -d`.
+
+## When something is wrong
+
+Start with these. The last lines of the journal say what happened, and mostly what to run.
+
+```sh
+systemctl status ops-copilot-update.service
+journalctl -u ops-copilot-update.service -n 50
+docker ps --all --filter name=ops-copilot
+ls /opt/ops-copilot/state
+docker logs --tail 50 ops-copilot
+```
+
+Start a run by hand instead of waiting for the timer:
+
+```sh
+systemctl start ops-copilot-update.service
+```
+
+### The first install failed
+
+The journal says `is the first image, so there is nothing to go back to, and it stays`. Mostly a setting is wrong.
+
+1. Find the reason: `docker logs --tail 50 ops-copilot`.
+2. Fix `/opt/ops-copilot/ops-copilot.env`.
+3. Apply it: `cd /opt/ops-copilot && docker compose up -d`.
+4. Check it: `curl http://127.0.0.1:8080/healthz`.
+
+The timer is already on, so there is nothing else to do. Do not trust the unit here: the next run finds a container that keeps restarting, counts it as running, says `up to date` and ends well.
+
+**When the log speaks of a failed migration, or says `already failed 3 times in the last hour`:** before it changes the database, the program writes a copy of it to `data/snapshots/`. After 3 such copies for the same change within an hour it refuses to start, even when the cause is fixed. After a failed first install nothing removes them. On a new install with no data of yours, remove them before you try again:
+
+```sh
+docker stop ops-copilot
+rm -rf /opt/ops-copilot/data/snapshots
+cd /opt/ops-copilot && docker compose up -d
+```
+
+If you had put an older database in `data/`, those copies may be the only good ones here: move the directory away instead of deleting it.
+
+### A new image failed
+
+The updater went back by itself. The journal shows the last lines of the failed container's log and then `back on` the previous image. More users of the host may read the journal than Docker's logs. It has:
+
+- stopped the new image;
+- if that image had begun to change the database, put back the copy made just before. **Everything written since that copy is lost**: alerts, investigations, settings. The journal then says `restored`, and `what was written since then is gone`;
+- started the previous image, and deleted the copies the failed update made once that image answered;
+- kept the name of the failed image in `state/failed`.
+
+The unit now **stays failed until a newer image arrives**, so `systemctl --failed` lists it. That is on purpose. The newer image is installed by itself.
+
+What to do:
+
+1. Read the log lines in the journal to see why it failed.
+2. If the database was restored, revoke again what was revoked since the copy: sessions, OAuth tokens and API keys are valid again.
+3. If the image was not to blame, for example because of a wrong setting, fix the cause, run `docker compose up -d` in `/opt/ops-copilot`, and have the same image tried again:
+
+   ```sh
+   rm /opt/ops-copilot/state/failed
+   systemctl start ops-copilot-update.service
+   ```
+
+An image that needs more than 60 seconds to answer counts as failed too.
+
+### The previous image failed as well
+
+The journal says `failed too; it stays in place`, or that the previous image `was not started`. Then the cause is mostly a change in `ops-copilot.env` or `compose.override.yaml` that both images meet.
+
+1. Look at `docker logs --tail 50 ops-copilot`, and fix the file.
+2. Run `cd /opt/ops-copilot && docker compose up -d`, and check `/healthz`.
+3. To have the new image tried again, delete `state/failed` as above. The copies in `data/snapshots/` were kept this time. If there are 3 or more from the last hour, wait until the hour is over, or the new image refuses to start.
+
+If the log says that the database schema `is newer than this binary knows`, the updater found no copy to put back, for example because the host's clock was set back. The journal of that update then says `the failed image made no snapshot`. Restore the copy by hand with [the restore steps](restore-a-backup.md): do "Before you start" and steps 1 and 2, in step 3 use this line in place of the first `cp -p` line, leave out step 4, and do step 5.
+
+```sh
+cp -p "${DATA_DIR:?}/snapshots/<snapshot>" "${DATA_DIR:?}/ops-copilot.db.restore"
+```
+
+The names are `pre-migration-v<from>-to-v<to>-<UTC time>.db`. Look at those written since the failed image started: `ls -l` shows when each was written, and the journal line `new image` shows the start. Of them take the one with the lowest `<from>`, and of these the earliest.
+
+### The updater could not finish going back
+
+The journal says `cannot stop the container` or `the database was not restored`, and `state/update` is there. Do **not** start the container: the database may be half restored. Fix the reason in the journal and start a run by hand; it goes on where the last one stopped.
+
+- `no room to restore`: free some room on the volume. Leave `data/snapshots/` alone.
+- `is later than the clock`: the host's clock is wrong. Correct it.
+- `cannot stop the container`: run the `docker stop` command of the message to see why.
+
+### An update was cut off
+
+A reboot, a kill or the limit of 15 minutes can cut an update off. The next run finishes it, or goes back. You need to do nothing.
+
+That run also removes a container that an interrupted `docker compose up` left under a temporary name, `<12 hex>_ops-copilot`: 12 digits or letters from a to f before the real name.
+
+**When there is no `state/update`**, because you ran `docker compose up` yourself and it was cut off, the updater does not remove that container. Look at the list first:
+
+```sh
+docker ps --all --filter name=ops-copilot
+```
+
+If it shows a `<12 hex>_ops-copilot`, remove that one, then start the right one:
+
+```sh
+docker rm -f <id of the container with the temporary name>
+cd /opt/ops-copilot && docker compose up -d
+```
+
+Nothing is lost with it: the data is in `data/`.
+
+What the journal says in this case depends on what else is there:
+
+- With only the temporary container left, or after the updater tried to start an `ops-copilot` in the state `created` beside it, it says `a docker compose up was cut off` and names the same commands.
+- With the old `ops-copilot` still there but stopped, it says only `someone stopped the container`. So look at the list before you follow that message.
+
+### Other messages of the updater
+
+| The journal says | What to do |
+|---|---|
+| `cannot pull` | Nothing was changed, and the next run tries again. Run the `docker pull` command of the message to see the reason: the network, the registry or a full disk |
+| `commands are missing` | Install them, or link them into `/usr/local/bin`: systemd's `PATH` is not the one of your shell |
+| `Docker Compose does not accept the files` | Run the command of the message to see why, and fix `ops-copilot.env`, `.env` or `compose.override.yaml`. Do not paste its output anywhere: it can hold a secret |
+| `must be`, with `INVESTIGATOR`, `OPS_COPILOT_BIND`, `OPS_COPILOT_REGISTRY` or `OPS_COPILOT_IMAGE` | Correct that line. Mostly there is a quote or a blank in it |
+| `someone stopped the container`, `someone removed the container` | If it was not on purpose, look for a [container with a temporary name](#an-update-was-cut-off), then run `cd /opt/ops-copilot && docker compose up -d` |
+| `the container is in the state` | `docker rm -f ops-copilot`, then `cd /opt/ops-copilot && docker compose up -d` |
+| `is damaged` | A file of `state/` cannot be read. If the container runs and answers, delete that file. If it is `state/update` and the container is stopped, the database may be half restored: check it or [restore a backup](restore-a-backup.md) before you start the container. In both cases delete `state/update` first, because the updater does nothing while it cannot read it |
+| `cannot delete the snapshots` | The previous image runs. Delete the files in `data/snapshots/` the message speaks of, or a corrected image may be refused for an hour |
+
+### install.sh refuses
+
+It says why, and what to do. The ones that need a word more:
+
+- **`an update is not finished`**: run `systemctl start ops-copilot-update.service`, then `install.sh` again. If the run fails, look for its message above.
+- **`can be changed by someone other than root`**: `.env` or a Compose override file belongs to another user, or others may write to it. Docker Compose reads these files as root, so whoever can change them can take over the host. Read the file first and remove what you did not write. Then, for the file the message names:
+
+  ```sh
+  chown root:root /opt/ops-copilot/.env && chmod go-w /opt/ops-copilot/.env
+  ```
+
+- **`does not belong to root`**, for a file of `state/`: someone else owns it. Delete it and run `install.sh` again. If it is `state/update`, first check that the container runs and answers.
+- **`must be a directory, and not a symlink`** or **`must be a regular file, and not a symlink`**: put the real directory or file there. To keep the data on another disk, mount the disk at `/opt/ops-copilot/data`.
+- **`holds other files and is not an install of Ops Copilot`**: choose an empty directory with `--dir`.
+
+It only warns when `ops-copilot.env` can be read by others. Run the command it prints: the file holds your secrets.
+
+## Backups
+
+Every day the program writes a backup to `/opt/ops-copilot/data/backups/` and keeps it 14 days. They are on the same disk as the database, so **copy them to another machine**, for example every day with:
+
+```sh
+rsync -aH --exclude='*.tmp' /opt/ops-copilot/data/backups/ backup.example.org:/srv/ops-copilot-backups/
+```
+
+The copies hold your documents and alerts, so protect them as you protect the host. Nothing deletes old copies there. `ops-copilot.env` is not in a backup: keep a copy of it where you keep other secrets.
+
+To restore one, follow [Restore a backup](restore-a-backup.md).
+
+## Remove the install
+
+The last command deletes the database, the uploads **and the backups**. It cannot be undone, so copy what you want to keep first. Run the lines one by one. Before the last one, `docker ps --all --filter name=ops-copilot` must list nothing: if `docker compose down` failed, remove what it lists with `docker rm -f`.
+
+```sh
+systemctl disable --now ops-copilot-update.timer
+systemctl stop ops-copilot-update.service
+cd /opt/ops-copilot && docker compose down
+rm /etc/systemd/system/ops-copilot-update.timer /etc/systemd/system/ops-copilot-update.service
+systemctl daemon-reload
+cd / && rm -rf /opt/ops-copilot
+```
+
+If `systemctl --failed` still lists the unit, run `systemctl reset-failed ops-copilot-update.service`.
+
+List the images that are left, and remove them with `docker image rm`:
+
+```sh
+docker image ls --digests | grep ops-copilot
+```
+
+Then remove the site from the proxy, the webhooks from New Relic and Azure, and the OAuth client from Google.

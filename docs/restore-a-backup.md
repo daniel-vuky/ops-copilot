@@ -16,7 +16,23 @@ docker run --rm -it -v <volume>:/data -e DATA_DIR=/data <image with a shell and 
 
 Run the commands as root (on the host, with `sudo`).
 
+On a host set up by `install.sh` ([deployment notes](deploy.md)), the container is `ops-copilot` and the data directory is `/opt/ops-copilot/data`, unless you chose another directory with `--dir`. Open a root shell with `sudo -i` and set it there:
+
+```sh
+export DATA_DIR=/opt/ops-copilot/data
+```
+
 ## Before you start
+
+On a host set up by `install.sh`, first stop the timer, so that no update starts while you restore. An update that is already running must have ended too: the second command waits for it, at most 15 minutes. The third must say that there is no such file.
+
+```sh
+systemctl stop ops-copilot-update.timer
+flock /opt/ops-copilot/state/lock true
+ls /opt/ops-copilot/state/update
+```
+
+If `state/update` is there, an update was cut off, and the next run could put a snapshot over the backup you restore. Finish it first with `systemctl start ops-copilot-update.service`, then run the `ls` again, and go on only when the file is gone. The run ends as failed whenever it went back to the previous image, also when it finished; what it did, and what to do when the file stays, is in [the deployment notes](deploy.md#when-something-is-wrong).
 
 Check that the backup holds `ops-copilot.db` and that the volume has room for one more copy of it. Step 2 removes the live database's `-wal` file, which can hold its latest changes, before step 3 copies the backup; if step 3 then fails, those changes are lost and the backup is not in place.
 
@@ -74,6 +90,7 @@ df -h "${DATA_DIR:?}"
 
 ## After a restore
 
+- On a host set up by `install.sh`, start the timer again once the container answers `/healthz`: `systemctl start ops-copilot-update.timer`.
 - The backup's name time is its period start, not the moment of the snapshot. The snapshot can be later (a host that was down at 03:00, a retried run), so changes made after the name time may be in it.
 - Jobs that were queued in the backup run again, so a notification may be sent twice.
 - Revocations made after the backup must be made again: sessions, OAuth tokens and API keys revoked since then are valid again ([ADR 0005](decisions/0005-set-conventions-for-the-sqlite-store.md), Consequences). Revoke them again.
