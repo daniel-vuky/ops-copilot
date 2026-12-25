@@ -24,6 +24,10 @@ const batchSize = 100
 // every insert (AUTOINCREMENT).
 const latestOKExpr = `coalesce((SELECT id FROM cve_scans WHERE outcome = 'ok' ORDER BY id DESC LIMIT 1), 0)`
 
+// newExpr says whether the finding aliased f is New (ADR 0020 decision
+// 12).
+const newExpr = `f.state = 'open' AND f.new_scan_id = ` + latestOKExpr
+
 // The cve_scans statements (ADR 0020 decisions 3.2, 11.1, 14 and 16).
 const (
 	scanRowQuery = `SELECT id, job_id, started_at, finished_at, outcome,
@@ -59,7 +63,7 @@ FROM cve_findings WHERE state = 'open' GROUP BY project_id ORDER BY project_id`
 type Store struct {
 	db *platformsqlite.DB
 	// observe, when set by a test, sees every statement run on the write
-	// transaction and its number of bound values.
+	// transaction or through read, and its number of bound values.
 	observe func(query string, args int)
 }
 
@@ -85,6 +89,10 @@ func (s *Store) writeTx(ctx context.Context) (platformsqlite.Querier, error) {
 // carries one, else one read transaction on the reader pool, whose WAL
 // snapshot no concurrent Write changes.
 func (s *Store) read(ctx context.Context, fn func(q platformsqlite.Querier) error) error {
+	if s.observe != nil {
+		run := fn
+		fn = func(q platformsqlite.Querier) error { return run(observed{q: q, fn: s.observe}) }
+	}
 	if q, err := s.db.WriteTx(ctx); err == nil {
 		return fn(q)
 	}

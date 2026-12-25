@@ -81,6 +81,14 @@ type Repository interface {
 	ScanStatus(ctx context.Context) (ScanStatus, error)
 	// ProjectCounts returns every project with at least one open finding.
 	ProjectCounts(ctx context.Context) ([]ProjectCount, error)
+	// Overview returns the New findings per band and the limit findings
+	// that became New last, in the order of Overview.Findings and never
+	// nil, from one consistent state of the store (ADR 0031 decisions 1, 7
+	// and 9). limit is at least 1.
+	Overview(ctx context.Context, limit int) (NewCounts, []RecentFinding, error)
+	// NewUrgentCount returns the number of New findings that are high or
+	// critical (ADR 0031 decision 3).
+	NewUrgentCount(ctx context.Context) (int64, error)
 	// LastFetched returns MAX(fetched_at) of the stored briefings, or
 	// false when there are none.
 	LastFetched(ctx context.Context) (time.Time, bool, error)

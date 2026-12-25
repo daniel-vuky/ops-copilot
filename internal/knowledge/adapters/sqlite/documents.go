@@ -139,6 +139,20 @@ func (r *Documents) LiveTextBytes(ctx context.Context) (int64, error) {
 	return n, nil
 }
 
+// Totals implements knowledge.Repository. It scans the live documents, as
+// ListLive does (ADR 0031 decision 13).
+func (r *Documents) Totals(ctx context.Context) (knowledge.Totals, error) {
+	var t knowledge.Totals
+	err := r.db.Querier(ctx).QueryRowContext(ctx, `SELECT count(*), COALESCE(SUM(size_bytes), 0),
+		count(*) FILTER (WHERE state = ?)
+		FROM documents WHERE deleted_at IS NULL`, string(knowledge.StateNoText)).
+		Scan(&t.Count, &t.SizeBytes, &t.WithoutText)
+	if err != nil {
+		return knowledge.Totals{}, fmt.Errorf("documents store: totals: %w", err)
+	}
+	return t, nil
+}
+
 // sumLive sums column, a constant of this file, over the live documents.
 func (r *Documents) sumLive(ctx context.Context, column string) (int64, error) {
 	var n int64

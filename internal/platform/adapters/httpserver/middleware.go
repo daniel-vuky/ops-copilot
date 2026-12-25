@@ -34,6 +34,14 @@ const (
 	contentSecurityPolicy = "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 )
 
+// The two routes every open page polls (ADR 0031 decision 2), registered by
+// the overview adapter behind the /api guard, which copies the pattern the
+// request matched there back to the request the access log reads.
+const (
+	overviewStatusPattern    = "GET /api/status"
+	overviewDashboardPattern = "GET /api/dashboard"
+)
+
 // requestID gives each request a fresh random id, sets it on the response and
 // puts it, with a logger that carries it, into the request context. The
 // incoming X-Request-Id header is ignored. This is the only layer that calls
@@ -89,10 +97,10 @@ func newRequestID() string {
 }
 
 // accessLog writes one line per request once the inner handler is done, even
-// when it panics. A 200 from /healthz is logged at debug level, every other
-// response at info level. A line written while a panic is passing through
-// (such as a re-panicked http.ErrAbortHandler) carries aborted=true, and
-// status 0 when no response was started.
+// when it panics. A complete 200 from a polled route (accessLevel) is logged at
+// debug level, every other response at info level. A line written while a panic
+// is passing through (such as a re-panicked http.ErrAbortHandler) carries
+// aborted=true, and status 0 when no response was started.
 func accessLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -106,10 +114,6 @@ func accessLog(next http.Handler) http.Handler {
 				// sent at all, so status stays 0.
 				status = http.StatusOK
 			}
-			level := slog.LevelInfo
-			if r.Pattern == healthzPattern && status == http.StatusOK {
-				level = slog.LevelDebug
-			}
 			attrs := []slog.Attr{
 				slog.String("method", r.Method),
 				slog.String("route", r.Pattern),
@@ -122,11 +126,28 @@ func accessLog(next http.Handler) http.Handler {
 				// The inner handler did not return: a panic is passing through.
 				attrs = append(attrs, slog.Bool("aborted", true))
 			}
-			logging.FromContext(r.Context()).LogAttrs(r.Context(), level, accessLogMessage, attrs...)
+			logging.FromContext(r.Context()).LogAttrs(r.Context(), accessLevel(r.Pattern, status, completed), accessLogMessage, attrs...)
 		}()
 		next.ServeHTTP(rw, r)
 		completed = true
 	})
+}
+
+// accessLevel returns the level of the access-log line of a request that
+// matched pattern and was answered with status: debug for a 200 from
+// /healthz, GET /api/status or GET /api/dashboard, so that polling does not
+// push other lines out of the host's log (ADR 0031 decision 2), else info. A
+// request whose handler did not return (completed is false) is info whatever
+// its status.
+func accessLevel(pattern string, status int, completed bool) slog.Level {
+	if !completed || status != http.StatusOK {
+		return slog.LevelInfo
+	}
+	switch pattern {
+	case healthzPattern, overviewStatusPattern, overviewDashboardPattern:
+		return slog.LevelDebug
+	}
+	return slog.LevelInfo
 }
 
 // logPath returns the form of a request path that may be logged, given the

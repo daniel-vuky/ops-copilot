@@ -85,6 +85,13 @@ type Scheduler struct {
 	// lastSweep is when the orphan sweep last ran (Recover counts as one,
 	// since it requeues every running job).
 	lastSweep time.Time
+	// lastDueRead is when the due-kinds read last succeeded, for Status;
+	// the end of Recover stands in for the first one (ADR 0031 decision
+	// 12).
+	lastDueRead time.Time
+	// lastRun is when a job last started, for Status: read from the store
+	// by Recover, then the claim time of each job started. Zero for never.
+	lastRun time.Time
 	// handlers counts the job goroutines started and not yet returned, as
 	// jobWG does, for Run's shutdown report.
 	handlers int
@@ -617,7 +624,8 @@ func (s *Scheduler) runHook(ctx context.Context, k *kindState, job Job, reason R
 // the last error "interrupted by a restart" and its attempts kept. It logs
 // "jobs requeued" when it requeued any, and warns once about queued jobs
 // of kinds that are not registered, which would otherwise stay queued
-// silently. After it, Register fails. An error should fail the start.
+// silently. It also reads when a job last started, for Status (ADR 0031
+// decision 12). After it, Register fails. An error should fail the start.
 func (s *Scheduler) Recover(ctx context.Context) error {
 	s.mu.Lock()
 	if s.recovered || s.recovering {
@@ -658,6 +666,10 @@ func (s *Scheduler) requeueAtStart(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("jobs: recover: %w", err)
 	}
+	lastRun, _, err := s.st.LastStarted(ctx) // zero when no job ever started
+	if err != nil {
+		return fmt.Errorf("jobs: recover: %w", err)
+	}
 
 	s.mu.Lock()
 	var unknown []any
@@ -669,6 +681,8 @@ func (s *Scheduler) requeueAtStart(ctx context.Context) error {
 	s.recovered = true
 	s.recovering = false
 	s.lastSweep = now
+	s.lastDueRead = s.clock.Now()
+	s.lastRun = lastRun
 	s.mu.Unlock()
 
 	if len(unknown) > 0 {

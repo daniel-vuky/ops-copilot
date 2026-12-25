@@ -1,11 +1,15 @@
 import { render, screen, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it } from "vitest";
-import type { InvestigatorMode } from "./placeholder";
+import type { InvestigatorMode } from "../api/types";
 import { modeLabel, Topbar } from "./Topbar";
 
 /** Renders the Topbar in a memory router (its search box is a router Form). */
-function renderTopbar(mode: InvestigatorMode, section: string | null = "Operate") {
+function renderTopbar(
+  mode: InvestigatorMode | null,
+  section: string | null = "Operate",
+  timeZoneLabel: string | null = "Asia/Ho_Chi_Minh · UTC+7",
+) {
   const router = createMemoryRouter(
     [
       {
@@ -15,7 +19,7 @@ function renderTopbar(mode: InvestigatorMode, section: string | null = "Operate"
             section={section}
             title="Dashboard"
             mode={mode}
-            timeZoneLabel="ICT · UTC+7"
+            timeZoneLabel={timeZoneLabel}
             user={{ name: "Ada Lovelace", initials: "AL" }}
           />
         ),
@@ -38,16 +42,30 @@ describe("Topbar", () => {
     expect(screen.getByText("Production · api")).toHaveClass("mode");
   });
 
+  it("shows the chip of a server with no investigator", () => {
+    renderTopbar("off");
+    expect(screen.getByText("Investigator off")).toHaveClass("mode");
+  });
+
+  it("shows no chip and no note before the first answer", () => {
+    const { container } = renderTopbar(null, "Operate", null);
+    expect(container.querySelector(".mode")).toBeNull();
+    expect(screen.queryByText(/All times are in/)).toBeNull();
+    expect(container.textContent).not.toMatch(/UTC|POC|Production|Investigator/);
+    expect(screen.getByRole("heading", { level: 1, name: "Dashboard" })).toBeInTheDocument();
+  });
+
   it("maps each mode to its label", () => {
     expect(modeLabel("cli")).toBe("POC · cli");
     expect(modeLabel("api")).toBe("Production · api");
+    expect(modeLabel("off")).toBe("Investigator off");
   });
 
   it("shows the crumb, title and time-zone note", () => {
     const { container } = renderTopbar("cli");
     expect(container.querySelector(".crumb")?.textContent).toBe("Operate");
     expect(screen.getByRole("heading", { level: 1, name: "Dashboard" })).toBeInTheDocument();
-    expect(screen.getByText("ICT · UTC+7")).toBeInTheDocument();
+    expect(screen.getByText("Asia/Ho_Chi_Minh · UTC+7")).toBeInTheDocument();
   });
 
   it("omits the crumb when there is no section", () => {

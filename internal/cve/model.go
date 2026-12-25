@@ -261,7 +261,8 @@ type ListPage struct {
 	ZeroWireFetchedAt *time.Time
 }
 
-// ScanInfo is the scan part of the list answer (ADR 0020 decision 16).
+// ScanInfo is the scan part of the list answer (ADR 0020 decision 16) and
+// of the dashboard (ADR 0031 decision 7).
 type ScanInfo struct {
 	LastAt   *time.Time
 	FailedAt *time.Time

@@ -2,15 +2,21 @@ import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it, vi } from "vitest";
+import type { StatusResponse } from "../api/types";
+import { testStatus } from "../test/fetch";
 import { Sidebar, type SidebarProps } from "./Sidebar";
 
 /** The person the Sidebar tests show. */
 const person: SidebarProps["user"] = { name: "Ada Lovelace", initials: "AL", role: "Admin" };
 
+/** What the Sidebar tests may set; the rest is a healthy server that has started no job. */
+type Shown = Partial<Pick<SidebarProps, "onSignOut" | "status" | "lastRun">>;
+
 /** Renders the Sidebar alone in a memory router at path. */
-function renderAt(path: string, onSignOut: SidebarProps["onSignOut"] = async () => {}) {
+function renderAt(path: string, shown: Shown = {}) {
+  const props = { onSignOut: async () => {}, status: testStatus, lastRun: null, ...shown };
   const router = createMemoryRouter(
-    [{ path: "*", element: <Sidebar user={person} onSignOut={onSignOut} /> }],
+    [{ path: "*", element: <Sidebar user={person} {...props} /> }],
     { initialEntries: [path] },
   );
   render(<RouterProvider router={router} />);
@@ -78,17 +84,128 @@ describe("Sidebar", () => {
     expect(currentLinks(nav)[0]).toHaveAccessibleName("Knowledge");
   });
 
-  it("shows the System panel without fake health", () => {
-    const nav = renderAt("/");
+  /** The value and the dot class of each System row, by its label. */
+  function systemRows(nav: HTMLElement) {
     const panel = within(nav).getByRole("region", { name: "System" });
-    for (const label of ["Investigator", "Scheduler", "Company MCP", "Secret filter"]) {
-      expect(within(panel).getByText(label)).toBeInTheDocument();
+    const rows = [...panel.querySelectorAll(".oc-sys-row")].map((row) => [
+      row.querySelector(".oc-sys-label")?.textContent,
+      [row.querySelector(".oc-sys-value")?.textContent, row.querySelector(".dot")?.className],
+    ]);
+    return Object.fromEntries(rows) as Record<string, [string, string]>;
+  }
+
+  it("shows a healthy server, each row with its second value", () => {
+    const nav = renderAt("/", { lastRun: "09:38" });
+    expect(systemRows(nav)).toEqual({
+      Investigator: ["Ready · cli", "dot dot-ok"],
+      Scheduler: ["Running · 09:38", "dot dot-ok"],
+      "Company MCP": ["Reachable", "dot dot-ok"],
+      "Secret filter": ["On", "dot dot-ok"],
+    });
+    expect(within(nav).getByText("cli")).toHaveClass("mono");
+    expect(within(nav).getByText("09:38")).toHaveClass("mono");
+    for (const dot of nav.querySelectorAll(".dot")) {
+      expect(dot).toHaveAttribute("aria-hidden", "true");
     }
+  });
+
+  it.each<[StatusResponse["investigator"], string, string]>([
+    [{ state: "ready", mode: "api" }, "Ready · api", "dot dot-ok"],
+    [{ state: "checking", mode: "cli" }, "Checking · cli", "dot dot-off"],
+    [{ state: "disabled", mode: "cli" }, "Disabled · cli", "dot dot-bad"],
+    [{ state: "off", mode: "off" }, "Off", "dot dot-off"],
+  ])("shows the investigator %o as %s", (investigator, value, dot) => {
+    const nav = renderAt("/", { status: { ...testStatus, investigator } });
+    expect(systemRows(nav).Investigator).toEqual([value, dot]);
+  });
+
+  it.each<[StatusResponse["scheduler"]["state"], string | null, string, string]>([
+    ["running", "24 Dec", "Running · 24 Dec", "dot dot-ok"],
+    ["running", null, "Running", "dot dot-ok"],
+    ["stalled", "09:38", "Stalled · 09:38", "dot dot-bad"],
+    ["stalled", null, "Stalled", "dot dot-bad"],
+  ])("shows a %s scheduler that last ran at %s as %s", (state, lastRun, value, dot) => {
+    const scheduler = { ...testStatus.scheduler, state };
+    const nav = renderAt("/", { status: { ...testStatus, scheduler }, lastRun });
+    expect(systemRows(nav).Scheduler).toEqual([value, dot]);
+  });
+
+  it.each<[StatusResponse["company_mcp"]["state"], string, string]>([
+    ["reachable", "Reachable", "dot dot-ok"],
+    ["checking", "Checking", "dot dot-off"],
+    ["unreachable", "Unreachable", "dot dot-bad"],
+    ["off", "Not configured", "dot dot-off"],
+  ])("shows the company MCP state %s as %s", (state, value, dot) => {
+    const nav = renderAt("/", { status: { ...testStatus, company_mcp: { state } } });
+    expect(systemRows(nav)["Company MCP"]).toEqual([value, dot]);
+  });
+
+  it("shows a state it does not know as Unknown, never as healthy", () => {
+    const status = {
+      ...testStatus,
+      investigator: { state: "new-state", mode: "cli" },
+      secret_filter: { state: "new-state" },
+    } as unknown as StatusResponse;
+    const rows = systemRows(renderAt("/", { status }));
+    expect(rows.Investigator).toEqual(["Unknown", "dot dot-off"]);
+    expect(rows["Secret filter"]).toEqual(["Unknown", "dot dot-off"]);
+  });
+
+  it("shows four Unknown with neutral dots and no badge after a failed fetch", () => {
+    const nav = renderAt("/", { status: "unknown", lastRun: "09:38" });
+    const unknown = ["Unknown", "dot dot-off"];
+    expect(systemRows(nav)).toEqual({
+      Investigator: unknown,
+      Scheduler: unknown,
+      "Company MCP": unknown,
+      "Secret filter": unknown,
+    });
+    expect(nav.querySelector(".nav-badge")).toBeNull();
+  });
+
+  it("claims no state before the first answer", () => {
+    const nav = renderAt("/", { status: null });
+    const panel = within(nav).getByRole("region", { name: "System" });
     expect(within(panel).getAllByText("—")).toHaveLength(4);
-    expect(within(panel).getAllByText("not connected yet")).toHaveLength(4);
-    expect(panel.textContent).not.toMatch(/Reachable|Running|Ready/);
+    expect(within(panel).getAllByText("loading")).toHaveLength(4);
+    expect(panel.textContent).not.toMatch(
+      /Ready|Checking|Disabled|Off|Running|Stalled|Reachable|Unreachable|Not configured|On|Unknown/,
+    );
     expect(panel.querySelectorAll(".dot.dot-off")).toHaveLength(4);
-    expect(panel.querySelector(".dot-ok")).toBeNull();
+    expect(nav.querySelector(".nav-badge")).toBeNull();
+  });
+
+  it.each([1, 2])("shows both badges at %d", (n) => {
+    const badges = { investigating: n, new_urgent_findings: n };
+    const nav = renderAt("/", { status: { ...testStatus, badges } });
+
+    const investigations = within(nav).getByRole("link", {
+      name: `Investigations, ${n} investigating`,
+    });
+    const plain = investigations.querySelector(".nav-badge");
+    expect(plain).not.toHaveClass("nav-badge-urgent");
+    expect(plain?.querySelector("[aria-hidden=true]")?.textContent).toBe(String(n));
+
+    const cve = within(nav).getByRole("link", { name: `CVE, ${n} new high or critical findings` });
+    const urgent = cve.querySelector(".nav-badge");
+    expect(urgent).toHaveClass("nav-badge-urgent");
+    expect(urgent?.querySelector("[aria-hidden=true]")?.textContent).toBe(String(n));
+
+    expect(nav.querySelectorAll(".nav-badge")).toHaveLength(2);
+  });
+
+  it("shows no badge at 0", () => {
+    const nav = renderAt("/");
+    expect(nav.querySelector(".nav-badge")).toBeNull();
+    expect(within(nav).getByRole("link", { name: "Investigations" })).toBeInTheDocument();
+    expect(within(nav).getByRole("link", { name: "CVE" })).toBeInTheDocument();
+  });
+
+  it("shows one badge without the other", () => {
+    const badges = { investigating: 0, new_urgent_findings: 2 };
+    const nav = renderAt("/", { status: { ...testStatus, badges } });
+    expect(nav.querySelectorAll(".nav-badge")).toHaveLength(1);
+    expect(within(nav).getByRole("link", { name: "Investigations" })).toBeInTheDocument();
   });
 
   it("shows the person and an enabled Sign out", () => {
@@ -108,7 +225,7 @@ describe("Sidebar", () => {
           finish = resolve;
         }),
     );
-    const nav = renderAt("/", onSignOut);
+    const nav = renderAt("/", { onSignOut });
     const button = within(nav).getByRole("button", { name: "Sign out" });
 
     await user.click(button);
@@ -128,7 +245,7 @@ describe("Sidebar", () => {
       .fn<() => Promise<void>>()
       .mockRejectedValueOnce(new Error("boom-secret-detail"))
       .mockResolvedValueOnce(undefined);
-    const nav = renderAt("/", onSignOut);
+    const nav = renderAt("/", { onSignOut });
 
     await user.click(within(nav).getByRole("button", { name: "Sign out" }));
     const alert = await within(nav).findByRole("alert");

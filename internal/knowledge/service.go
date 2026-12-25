@@ -500,6 +500,16 @@ func (s *Service) List(ctx context.Context) ([]Document, Usage, error) {
 	return docs, Usage{UsedBytes: used, LimitBytes: s.maxTotal, MaxFileBytes: s.maxFile}, nil
 }
 
+// Totals returns how many live documents there are, their size and how many
+// have no text, for the dashboard (ADR 0031 decision 8).
+func (s *Service) Totals(ctx context.Context) (Totals, error) {
+	t, err := s.repo.Totals(ctx)
+	if err != nil {
+		return Totals{}, fmt.Errorf("knowledge: totals: %w", err)
+	}
+	return t, nil
+}
+
 // Search returns at most MaxHits hits for a member's input q, best first
 // (ADR 0010 §4). q becomes FTS5 phrases by QueryPhrases; when it gives
 // none, Search returns an empty slice and runs no query.

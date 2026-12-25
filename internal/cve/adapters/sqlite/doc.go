@@ -2,7 +2,8 @@
 // internal/cve in SQLite, on the cve_scans, cve_findings, finding_cves,
 // zero_wire_briefings and zero_wire_cves tables of migration 0012 (ADR
 // 0020 decision 15, ADR 0018 decision 7), and reads the CVE screen's lists
-// from them and from the stack tables (ADR 0020 decision 16).
+// from them and from the stack tables (ADR 0020 decision 16), and the
+// dashboard's counts and recent findings (ADR 0031 decisions 3, 7 and 9).
 //
 // Writes use the write transaction of the caller's Write (ADR 0005 §2)
 // and fail with an error matching store.ErrNoWriteTx outside one; so do

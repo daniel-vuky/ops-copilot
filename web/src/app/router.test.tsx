@@ -8,13 +8,13 @@ import {
 } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UserProvider } from "../auth/UserContext";
-import { json, mockFetch, never, testMe } from "../test/fetch";
+import { json, mockPageFetch, never, testMe } from "../test/fetch";
 import { queryClient } from "./queryClient";
 import { routes } from "./router";
 
 // Screens that load data (Knowledge, Projects) stay loading: no request is answered.
 beforeEach(() => {
-  mockFetch(() => never());
+  mockPageFetch(() => never());
 });
 
 /** Renders the app's routes in a memory router at path, as the gate does for a signed-in person. */
@@ -38,24 +38,23 @@ function crumb(container: HTMLElement) {
 }
 
 describe("routes", () => {
-  const table: [path: string, section: string, title: string][] = [["/", "Operate", "Dashboard"]];
+  it("/ renders the dashboard in the shell", () => {
+    const calls = mockPageFetch(() => never());
+    const { container } = renderAt("/");
 
-  it.each(table)("%s renders %s / %s in the shell", (path, section, title) => {
-    const { container } = renderAt(path);
-
-    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(title);
-    expect(crumb(container)).toHaveTextContent(section);
-    expect(crumb(container)?.textContent).toBe(section);
-    expect(document.title).toBe(`${title} · Ops Copilot`);
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Dashboard");
+    expect(crumb(container)?.textContent).toBe("Operate");
+    expect(document.title).toBe("Dashboard · Ops Copilot");
     expect(screen.getByRole("navigation", { name: "Main navigation" })).toBeInTheDocument();
-    expect(screen.getByText("This screen is not built yet.")).toBeInTheDocument();
+    expect(screen.getByText("Loading the dashboard…")).toBeInTheDocument();
+    expect(calls.map((c) => c.url)).toEqual(["/api/dashboard"]);
   });
 
   it.each([
     ["/investigations", "Investigations", ["/api/investigations"]],
     ["/investigations/42", "Investigation", ["/api/investigations", "/api/investigations/42"]],
   ])("%s renders the Investigations screen in the shell", (path, title, requests) => {
-    const calls = mockFetch(() => never());
+    const calls = mockPageFetch(() => never());
     const { container } = renderAt(path);
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(title);
@@ -65,24 +64,22 @@ describe("routes", () => {
     expect(
       screen.getByRole("heading", { level: 2, name: "Queue and history" }),
     ).toBeInTheDocument();
-    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
     expect(calls.map((c) => c.url).sort()).toEqual(requests);
   });
 
   it("/cve renders the CVE screen in the shell", () => {
-    const calls = mockFetch(() => never());
+    const calls = mockPageFetch(() => never());
     const { container } = renderAt("/cve");
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("CVE");
     expect(crumb(container)?.textContent).toBe("Operate");
     expect(document.title).toBe("CVE · Ops Copilot");
     expect(screen.getByText("Loading the findings…")).toBeInTheDocument();
-    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
     expect(calls.map((c) => c.url).sort()).toEqual(["/api/cve/findings", "/api/projects"]);
   });
 
   it("/cve/projects/:projectId renders the CVE screen for that project", () => {
-    const calls = mockFetch(() => never());
+    const calls = mockPageFetch(() => never());
     const { container } = renderAt("/cve/projects/3?state=new");
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("CVE");
@@ -96,7 +93,7 @@ describe("routes", () => {
   });
 
   it("/cve/projects/abc renders the CVE screen's not-found message", () => {
-    const calls = mockFetch(() => never());
+    const calls = mockPageFetch(() => never());
     renderAt("/cve/projects/abc");
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("CVE");
@@ -105,19 +102,18 @@ describe("routes", () => {
   });
 
   it("/cve/findings/:findingId renders the finding page in the shell", () => {
-    const calls = mockFetch(() => never());
+    const calls = mockPageFetch(() => never());
     const { container } = renderAt("/cve/findings/7");
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("CVE finding");
     expect(crumb(container)?.textContent).toBe("Operate");
     expect(document.title).toBe("CVE finding · Ops Copilot");
     expect(screen.getByText("Loading the finding…")).toBeInTheDocument();
-    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
     expect(calls.map((c) => c.url)).toEqual(["/api/cve/findings/7"]);
   });
 
   it("/cve/findings/abc renders the finding page's not-found message with no request", () => {
-    const calls = mockFetch(() => never());
+    const calls = mockPageFetch(() => never());
     renderAt("/cve/findings/abc");
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("CVE finding");
@@ -132,11 +128,10 @@ describe("routes", () => {
     expect(crumb(container)?.textContent).toBe("Operate");
     expect(document.title).toBe("Knowledge · Ops Copilot");
     expect(screen.getByRole("heading", { level: 2, name: "Add documents" })).toBeInTheDocument();
-    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
   });
 
   it("/projects renders the Projects screen in the shell", async () => {
-    const calls = mockFetch((url) =>
+    const calls = mockPageFetch((url) =>
       url === "/api/projects"
         ? json(200, {
             projects: [
@@ -161,12 +156,11 @@ describe("routes", () => {
     expect(document.title).toBe("Projects · Ops Copilot");
     expect(await screen.findByText("Unassigned")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "New project" })).toBeInTheDocument();
-    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
     expect(calls.map((c) => c.url).sort()).toEqual(["/api/cve/projects", "/api/projects"]);
   });
 
   it("/settings renders the Settings screen in the shell", async () => {
-    const calls = mockFetch((url) => {
+    const calls = mockPageFetch((url) => {
       if (url === "/api/webhooks") {
         return json(200, {
           webhooks: [
@@ -197,7 +191,6 @@ describe("routes", () => {
     expect(document.title).toBe("Settings · Ops Copilot");
     expect(await screen.findByText("New Relic")).toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 2, name: "Webhooks" })).toBeInTheDocument();
-    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
     expect(calls.map((c) => c.url).sort()).toEqual([
       "/api/connections",
       "/api/keys",
@@ -209,14 +202,13 @@ describe("routes", () => {
   });
 
   it("/knowledge/documents/:documentId renders the document page in the shell", () => {
-    const calls = mockFetch(() => never());
+    const calls = mockPageFetch(() => never());
     const { container } = renderAt("/knowledge/documents/42?page=2&offset=10");
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Document");
     expect(crumb(container)?.textContent).toBe("Operate");
     expect(document.title).toBe("Document · Ops Copilot");
     expect(screen.getByText("Loading the document…")).toBeInTheDocument();
-    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
     expect(calls.map((c) => c.url)).toEqual(["/api/documents/42"]);
   });
 
@@ -225,7 +217,6 @@ describe("routes", () => {
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Document");
     expect(screen.getByText("Document not found")).toBeInTheDocument();
-    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
   });
 
   it("an unknown path renders Page not found with no crumb", () => {

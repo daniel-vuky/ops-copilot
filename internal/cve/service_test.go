@@ -364,6 +364,13 @@ type fakeRepo struct {
 	fetchCalls  int
 	finding     *cve.FindingView
 	findingArgs []bool
+
+	statusErr      error
+	newCounts      cve.NewCounts
+	recent         []cve.RecentFinding
+	urgent         int64
+	overviewErr    error // of Overview and NewUrgentCount
+	overviewLimits []int
 }
 
 type listArgs struct {
@@ -395,7 +402,18 @@ func (r *fakeRepo) List(_ context.Context, f cve.ListFilter, zeroWire bool) (cve
 	return r.list, nil
 }
 
-func (r *fakeRepo) ScanStatus(context.Context) (cve.ScanStatus, error) { return r.status, nil }
+func (r *fakeRepo) ScanStatus(context.Context) (cve.ScanStatus, error) {
+	return r.status, r.statusErr
+}
+
+func (r *fakeRepo) Overview(_ context.Context, limit int) (cve.NewCounts, []cve.RecentFinding, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.overviewLimits = append(r.overviewLimits, limit)
+	return r.newCounts, r.recent, r.overviewErr
+}
+
+func (r *fakeRepo) NewUrgentCount(context.Context) (int64, error) { return r.urgent, r.overviewErr }
 
 func (r *fakeRepo) ProjectCounts(context.Context) ([]cve.ProjectCount, error) { return r.counts, nil }
 

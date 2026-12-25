@@ -1,5 +1,6 @@
 // Display helpers for the Settings screen. Times are shown in DISPLAY_TZ
 // (ADR 0001 §2), with the day as the Knowledge screen shows it.
+import type { NotifyChannel } from "../api/types";
 import { formatDay } from "../knowledge/format";
 
 /** clockParts reads the 24-hour hour and minute of t in timeZone; it throws for an unknown zone. */
@@ -47,4 +48,16 @@ export function formatTokens(tokens: number): string {
     return `${tokens / 1000}k`;
   }
   return String(tokens).replace(/\B(?=(\d{3})+(?!\d))/g, THIN_SPACE);
+}
+
+/** channelLabel names a channel as the design does. */
+export function channelLabel(channel: NotifyChannel): string {
+  switch (channel) {
+    case "email":
+      return "Email (SMTP)";
+    case "chat":
+      return "Google Chat";
+    default:
+      return String(channel);
+  }
 }

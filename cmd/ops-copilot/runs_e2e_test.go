@@ -285,7 +285,7 @@ func (e *runsE2E) newRelicToken() string {
 // alert posts a New Relic alert with incident id, title and the impacted
 // entities to the hook route of tok, and fails unless it is ingested (an
 // empty 202).
-func (e *runsE2E) alert(tok, id, title string, entities ...string) {
+func (e *stackE2E) alert(tok, id, title string, entities ...string) {
 	e.t.Helper()
 	body := map[string]any{"id": id, "priority": "HIGH", "state": "ACTIVATED", "title": title}
 	if len(entities) > 0 {
