@@ -1,6 +1,7 @@
 // The Investigations screen's /api calls (ADR 0027 decisions 3-5 and 16, ADR
-// 0024 §9) and their queries. Every query sits under investigationsQueryKey,
-// so invalidating that root after a stop or a rerun fetches them all again.
+// 0024 §9, ADR 0030 decision 6) and their queries. Every query sits under
+// investigationsQueryKey, so invalidating that root after a stop, a rerun or
+// a resend fetches them all again.
 import {
   keepPreviousData,
   useInfiniteQuery,
@@ -206,4 +207,11 @@ export function stopRun(id: number, number: number): Promise<InvestigationRunAcc
 /** rerunInvestigation starts a new run of investigation id; the answer is skipped when the queue is full. */
 export function rerunInvestigation(id: number): Promise<InvestigationRunAccepted> {
   return apiFetch<InvestigationRunAccepted>(`/api/investigations/${id}/runs`, { method: "POST" });
+}
+
+/** resendReport sends the report of run number of investigation id again; it names the run, so it never sends another report. */
+export function resendReport(id: number, number: number): Promise<InvestigationRunAccepted> {
+  return apiFetch<InvestigationRunAccepted>(`/api/investigations/${id}/runs/${number}/resend`, {
+    method: "POST",
+  });
 }

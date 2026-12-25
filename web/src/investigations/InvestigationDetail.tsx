@@ -37,13 +37,15 @@ function changeText(
 
 /**
  * InvestigationDetail is one investigation (ADR 0027 decisions 10-13, 16 and
- * 17, ADR 0030 decision 8): its header, Stop or Run again, the run history
- * and the shown run, then, in a card of its own, the delivery of that run's
- * report. The page renders it with the investigation's id as key, so nothing
- * here passes to another one. The header, the action and the history show the
- * newest answer whichever run it was asked for, so they stay, with the focus
- * in them, while another run loads. A change of the latest run between two
- * answers is announced politely. A successful Retry moves focus to the title.
+ * 17, ADR 0030 decisions 8 and 9): its header, Stop or Run again, Resend
+ * report, the run history and the shown run, then, in a card of its own, the
+ * delivery of that run's report. The page renders it with the investigation's
+ * id as key, so nothing here passes to another one. The header, Stop or Run
+ * again and the history show the newest answer whichever run it was asked
+ * for, so they stay, with the focus in them, while another run loads. Resend
+ * report needs the shown run, so it waits for that one. A change of the
+ * latest run between two answers is announced politely. A successful Retry
+ * moves focus to the title.
  */
 export function InvestigationDetail({ id, run, filter }: InvestigationDetailProps) {
   const loaded = useInvestigation(id, run, true);
@@ -108,9 +110,17 @@ export function InvestigationDetail({ id, run, filter }: InvestigationDetailProp
     );
   }
   const shown = newest.data;
+  const shownRun = run ?? shown.investigation.latest_run;
+  const loadedRun = data?.run?.number ?? null;
   return (
     <>
-      <DetailCard detail={shown} headingRef={headingRef} announcement={announcement}>
+      <DetailCard
+        detail={shown}
+        shownRun={shownRun}
+        resendRun={loadedRun === shown.resend_run ? loadedRun : null}
+        headingRef={headingRef}
+        announcement={announcement}
+      >
         {hasData && loaded.isError && (
           <p className="small muted oc-inv-msg">
             {detailPollMs(data, loaded.error) === false
@@ -123,7 +133,7 @@ export function InvestigationDetail({ id, run, filter }: InvestigationDetailProp
           filter={filter}
           runs={shown.runs}
           total={shown.runs_total}
-          shown={run ?? shown.investigation.latest_run}
+          shown={shownRun}
           displayTZ={shown.display_tz}
         />
         {failure ?? <ShownRun detail={data} id={id} run={run} />}
@@ -135,9 +145,15 @@ export function InvestigationDetail({ id, run, filter }: InvestigationDetailProp
   );
 }
 
-/** DetailCardProps feed the card: the newest answer, and what goes under its header. */
+/**
+ * DetailCardProps feed the card: the newest answer, the run in the address,
+ * that run when its report can be resent (else null), and what goes under the
+ * card's header.
+ */
 type DetailCardProps = {
   detail: InvestigationDetailResponse;
+  shownRun: number | null;
+  resendRun: number | null;
   headingRef: RefObject<HTMLHeadingElement | null>;
   announcement: string;
   children: ReactNode;
@@ -148,7 +164,14 @@ type DetailCardProps = {
  * project name and the incident reference come from alerts and people, so
  * each is isolated: a bidi override in one cannot reorder what is around it.
  */
-function DetailCard({ detail, headingRef, announcement, children }: DetailCardProps) {
+function DetailCard({
+  detail,
+  shownRun,
+  resendRun,
+  headingRef,
+  announcement,
+  children,
+}: DetailCardProps) {
   const titleId = useId();
   const { investigation: inv, display_tz: tz, investigator } = detail;
   const severity = severityPill(inv.severity);
@@ -191,7 +214,13 @@ function DetailCard({ detail, headingRef, announcement, children }: DetailCardPr
             </span>
           )}
         </div>
-        <Actions id={inv.id} latestRun={inv.latest_run} state={inv.state} />
+        <Actions
+          id={inv.id}
+          latestRun={inv.latest_run}
+          state={inv.state}
+          shownRun={shownRun}
+          resendRun={resendRun}
+        />
       </div>
       <div className="sr" aria-live="polite">
         {announcement}

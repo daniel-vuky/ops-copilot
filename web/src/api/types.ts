@@ -697,7 +697,7 @@ export type InvestigationDetailResponse = {
 /** InvestigationStepResponse is the answer of GET /api/investigations/{id}/runs/{number}/steps/{seq}. */
 export type InvestigationStepResponse = { display_tz: string; step: InvestigationStep };
 
-/** InvestigationRunAccepted is the answer of a stop or a rerun; run.id is the run's own id. */
+/** InvestigationRunAccepted is the answer of a stop, a rerun or a resend; run.id is the run's own id. */
 export type InvestigationRunAccepted = {
   run: { id: number; number: number; state: InvestigationRunState };
 };

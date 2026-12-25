@@ -23,6 +23,7 @@ import {
   nextOffset,
   pollMs,
   rerunInvestigation,
+  resendReport,
   stepPath,
   stepQueryKey,
   stopRun,
@@ -185,17 +186,19 @@ describe("detailPollMs", () => {
 });
 
 describe("calls", () => {
-  it("posts stop and rerun with the CSRF token", async () => {
+  it("posts stop, rerun and resend with the CSRF token", async () => {
     queryClient.setQueryData(meQueryKey, testMe);
     const accepted = { run: { id: 7, number: 2, state: "stopped" } };
     const calls = mockFetch(() => json(202, accepted));
 
     await expect(stopRun(42, 2)).resolves.toEqual(accepted);
     await expect(rerunInvestigation(42)).resolves.toEqual(accepted);
+    await expect(resendReport(42, 2)).resolves.toEqual(accepted);
 
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       "POST /api/investigations/42/runs/2/stop",
       "POST /api/investigations/42/runs",
+      "POST /api/investigations/42/runs/2/resend",
     ]);
     for (const c of calls) {
       expect(c.headers.get("X-CSRF-Token")).toBe("csrf-test-token");

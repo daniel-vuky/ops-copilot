@@ -252,7 +252,7 @@ a.cite-deleted:hover { background: var(--slate-200, #E2E8F0); }
 .oc-inv-tag { white-space: normal; overflow-wrap: anywhere; }
 /* Focused by script after a Retry; it is not a control. */
 .oc-inv-title:focus { outline: none; }
-/* What came of Stop or Run again: a line of its own under the header. */
+/* What came of Stop, Run again or Resend report: a line of its own under the header. */
 .oc-inv-status, .oc-inv-problem { flex: 1 0 100%; margin: 0; overflow-wrap: anywhere; }
 /* Empty, it leaves the layout but stays in the accessibility tree (see .oc-pj-status). */
 .oc-inv-status:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
