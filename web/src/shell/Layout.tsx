@@ -2,8 +2,9 @@ import { useEffect, useRef, type MouseEvent } from "react";
 import { Outlet, useLocation, useMatches, type UIMatch } from "react-router";
 import { initials, roleLabel } from "../auth/person";
 import { useUser } from "../auth/UserContext";
-import { placeholder } from "./placeholder";
 import { Sidebar } from "./Sidebar";
+import { useStatus } from "./status";
+import { lastRunText, timeZoneNote } from "./time";
 import { Topbar } from "./Topbar";
 
 /** RouteHandle is the `handle` of every route: the Topbar crumb and title. */
@@ -40,7 +41,8 @@ function deepestHandle(matches: UIMatch[]): RouteHandle {
  * the page. Page errors are caught by the pathless route under it (see
  * app/router.tsx), so the shell stays mounted and ErrorPanel renders in the
  * Outlet. Errors in the shell itself fall through to RootError. The signed-in
- * person comes from the gate's UserProvider.
+ * person comes from the gate's UserProvider, the server's live state from
+ * GET /api/status (ADR 0031 decisions 14 to 17).
  */
 export function Layout() {
   const { section, title } = deepestHandle(useMatches());
@@ -50,6 +52,17 @@ export function Layout() {
     initials: initials(user.name, user.email),
     role: roleLabel(user.role),
   };
+  const status = useStatus();
+  const live = status.data;
+  // After a failed fetch the System panel shows Unknown, while the chip and
+  // the time zone note keep the last answer's values. A server that never
+  // answered goes back to pending while it is asked again; isFetched keeps
+  // that Unknown too.
+  const failed = status.isError || (status.isPending && status.isFetched);
+  // The browser's clock when the answer came. Reading it also renders again
+  // after an answer equal to the last one, so a time turns into a day once
+  // midnight passes.
+  const answeredAt = new Date(status.dataUpdatedAt);
   const { pathname } = useLocation();
   const titleRef = useRef<HTMLHeadingElement>(null);
   const mainRef = useRef<HTMLElement>(null);
@@ -82,14 +95,23 @@ export function Layout() {
       </a>
       <div className="oc-shell">
         <div className="oc-side-wrap">
-          <Sidebar user={person} onSignOut={signOut} />
+          <Sidebar
+            user={person}
+            onSignOut={signOut}
+            status={failed ? "unknown" : (live ?? null)}
+            lastRun={
+              live === undefined
+                ? null
+                : lastRunText(live.scheduler.last_run_at, answeredAt, live.display_tz)
+            }
+          />
         </div>
         <main className="oc-main" id="main" ref={mainRef} tabIndex={-1}>
           <Topbar
             section={section}
             title={title}
-            mode={placeholder.mode}
-            timeZoneLabel={placeholder.timeZoneLabel}
+            mode={live === undefined ? null : live.investigator.mode}
+            timeZoneLabel={live === undefined ? null : timeZoneNote(live.display_tz, answeredAt)}
             user={person}
             titleRef={titleRef}
           />

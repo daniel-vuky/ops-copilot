@@ -8,13 +8,13 @@ import {
 } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UserProvider } from "../auth/UserContext";
-import { json, mockFetch, never, testMe } from "../test/fetch";
+import { json, mockPageFetch, never, testMe } from "../test/fetch";
 import { queryClient } from "./queryClient";
 import { routes } from "./router";
 
 // Screens that load data (Knowledge, Projects) stay loading: no request is answered.
 beforeEach(() => {
-  mockFetch(() => never());
+  mockPageFetch(() => never());
 });
 
 /** Renders the app's routes in a memory router at path, as the gate does for a signed-in person. */
@@ -55,7 +55,7 @@ describe("routes", () => {
     ["/investigations", "Investigations", ["/api/investigations"]],
     ["/investigations/42", "Investigation", ["/api/investigations", "/api/investigations/42"]],
   ])("%s renders the Investigations screen in the shell", (path, title, requests) => {
-    const calls = mockFetch(() => never());
+    const calls = mockPageFetch(() => never());
     const { container } = renderAt(path);
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(title);
@@ -70,7 +70,7 @@ describe("routes", () => {
   });
 
   it("/cve renders the CVE screen in the shell", () => {
-    const calls = mockFetch(() => never());
+    const calls = mockPageFetch(() => never());
     const { container } = renderAt("/cve");
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("CVE");
@@ -82,7 +82,7 @@ describe("routes", () => {
   });
 
   it("/cve/projects/:projectId renders the CVE screen for that project", () => {
-    const calls = mockFetch(() => never());
+    const calls = mockPageFetch(() => never());
     const { container } = renderAt("/cve/projects/3?state=new");
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("CVE");
@@ -96,7 +96,7 @@ describe("routes", () => {
   });
 
   it("/cve/projects/abc renders the CVE screen's not-found message", () => {
-    const calls = mockFetch(() => never());
+    const calls = mockPageFetch(() => never());
     renderAt("/cve/projects/abc");
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("CVE");
@@ -105,7 +105,7 @@ describe("routes", () => {
   });
 
   it("/cve/findings/:findingId renders the finding page in the shell", () => {
-    const calls = mockFetch(() => never());
+    const calls = mockPageFetch(() => never());
     const { container } = renderAt("/cve/findings/7");
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("CVE finding");
@@ -117,7 +117,7 @@ describe("routes", () => {
   });
 
   it("/cve/findings/abc renders the finding page's not-found message with no request", () => {
-    const calls = mockFetch(() => never());
+    const calls = mockPageFetch(() => never());
     renderAt("/cve/findings/abc");
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("CVE finding");
@@ -136,7 +136,7 @@ describe("routes", () => {
   });
 
   it("/projects renders the Projects screen in the shell", async () => {
-    const calls = mockFetch((url) =>
+    const calls = mockPageFetch((url) =>
       url === "/api/projects"
         ? json(200, {
             projects: [
@@ -166,7 +166,7 @@ describe("routes", () => {
   });
 
   it("/settings renders the Settings screen in the shell", async () => {
-    const calls = mockFetch((url) => {
+    const calls = mockPageFetch((url) => {
       if (url === "/api/webhooks") {
         return json(200, {
           webhooks: [
@@ -209,7 +209,7 @@ describe("routes", () => {
   });
 
   it("/knowledge/documents/:documentId renders the document page in the shell", () => {
-    const calls = mockFetch(() => never());
+    const calls = mockPageFetch(() => never());
     const { container } = renderAt("/knowledge/documents/42?page=2&offset=10");
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Document");

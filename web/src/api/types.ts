@@ -701,3 +701,128 @@ export type InvestigationStepResponse = { display_tz: string; step: Investigatio
 export type InvestigationRunAccepted = {
   run: { id: number; number: number; state: InvestigationRunState };
 };
+
+// ---------- The live shell and the dashboard (ADR 0031 decisions 3, 4) ----------
+
+/** InvestigatorMode is the investigator a deployment runs; off when it has none (ADR 0027 decision 11). */
+export type InvestigatorMode = "cli" | "api" | "off";
+
+/** InvestigatorState is whether the investigator can run (ADR 0029 decision 7). */
+export type InvestigatorState = "off" | "checking" | "ready" | "disabled";
+
+/** SchedulerState is whether the scheduler starts jobs as it should (ADR 0031 decision 12). */
+export type SchedulerState = "running" | "stalled";
+
+/** CompanyMcpState is the last try to reach the company MCP; off when it is not configured (ADR 0023 decision 9). */
+export type CompanyMcpState = "off" | "checking" | "reachable" | "unreachable";
+
+/** StatusResponse is the answer of GET /api/status, which the shell polls on every page. */
+export type StatusResponse = {
+  /** display_tz is the IANA zone times are shown in (DISPLAY_TZ, ADR 0001 §2). */
+  display_tz: string;
+  investigator: { state: InvestigatorState; mode: InvestigatorMode };
+  /** last_run_at is when a job last started, RFC 3339 in UTC; null when none ever did. */
+  scheduler: { state: SchedulerState; last_run_at: string | null };
+  company_mcp: { state: CompanyMcpState };
+  /** secret_filter is always on: the filter has no switch. */
+  secret_filter: { state: "on" };
+  badges: {
+    /** investigating is the number of runs in state investigating. */
+    investigating: number;
+    /** new_urgent_findings is the number of New findings of severity high or critical. */
+    new_urgent_findings: number;
+  };
+};
+
+/** DashboardRun is a run being investigated, with its spend so far. */
+export type DashboardRun = {
+  investigation_id: number;
+  /** title may be empty. */
+  title: string;
+  source: string;
+  number: number;
+  started_at: string | null;
+  turns: number;
+  tokens: number;
+  running_ms: number;
+};
+
+/** DashboardAlert is a firing alert event of Recent activity. Every string is shown as text. */
+export type DashboardAlert = {
+  event_id: number;
+  at: string;
+  /** severity is the event's own. */
+  severity: string;
+  investigation_id: number;
+  /** title is the investigation's; it may be empty. */
+  title: string;
+  source: string;
+  project_id: number;
+  project: string;
+  /** first is true for the event that opened the investigation. */
+  first: boolean;
+  /** state, end_reason, turns and has_fix are the latest run's; state is null when there is no run. */
+  state: InvestigationRunState | null;
+  end_reason: string | null;
+  turns: number;
+  has_fix: boolean;
+};
+
+/** DashboardFinding is a finding of Recent activity. Every string is shown as text. */
+export type DashboardFinding = {
+  finding_id: number;
+  /** at is the finish of the scan the finding became New in. */
+  at: string;
+  severity: CveSeverity;
+  advisory_id: string;
+  package: string;
+  installed: string;
+  fixed: string | null;
+  /** source is the stack file name, or "by_hand" for a hand entry. */
+  source: string;
+  project_id: number;
+  project: string;
+  state: CveState;
+  /** new is true for an open finding first seen, or found again, in the latest scan. */
+  new: boolean;
+};
+
+/** DashboardWebhook is an alert source: whether it is set and its last accepted call, never its path. */
+export type DashboardWebhook = Pick<Webhook, "source" | "state" | "last_accepted_at">;
+
+/** DashboardChannel is a notification channel, without its target. */
+export type DashboardChannel = Pick<
+  ChannelStatus,
+  "channel" | "state" | "failed_attempts" | "last_at"
+>;
+
+/** DashboardResponse is the answer of GET /api/dashboard; times are RFC 3339 in UTC. */
+export type DashboardResponse = {
+  display_tz: string;
+  /** now is the server's clock, which "today" and the last 24 hours are measured from. */
+  now: string;
+  /** alerts counts the firing alert events of the last 24 hours, by source. */
+  alerts: Record<WebhookSource, number>;
+  runs: {
+    investigating: number;
+    queued: number;
+    /** limit is INVESTIGATION_CONCURRENCY. */
+    limit: number;
+    /** current holds at most 8 investigating runs, the latest started first. */
+    current: DashboardRun[];
+  };
+  /** budget is the server's current setting for one run. */
+  budget: { tokens: number; turns: number; minutes: number };
+  cves: {
+    /** new counts the New findings by severity. */
+    new: Record<CveSeverity, number>;
+    scan: Pick<CveScan, "last_at" | "failed_at" | "active">;
+  };
+  documents: { count: number; size_bytes: number; without_text: number };
+  /** activity holds at most 20 alerts and 20 findings, the newest first. */
+  activity: { alerts: DashboardAlert[]; findings: DashboardFinding[] };
+  /** webhooks are the alert sources, New Relic first. */
+  webhooks: DashboardWebhook[];
+  /** channels are the notification channels, email first. */
+  channels: DashboardChannel[];
+};

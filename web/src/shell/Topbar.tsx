@@ -1,18 +1,30 @@
 import type { Ref } from "react";
 import { Form } from "react-router";
-import type { InvestigatorMode } from "./placeholder";
+import type { InvestigatorMode } from "../api/types";
 
-/** modeLabel is the mode chip text for an investigator mode. */
+/** modeLabel is the mode chip text for an investigator mode (ADR 0031 decision 16). */
 export function modeLabel(mode: InvestigatorMode): string {
-  return mode === "api" ? "Production · api" : "POC · cli";
+  switch (mode) {
+    case "cli":
+      return "POC · cli";
+    case "api":
+      return "Production · api";
+    case "off":
+      return "Investigator off";
+    default:
+      return String(mode);
+  }
 }
 
-/** TopbarProps holds what the Topbar shows; section is null on pages outside the nav. */
+/**
+ * TopbarProps holds what the Topbar shows; section is null on pages outside
+ * the nav, mode and timeZoneLabel until the server's first answer.
+ */
 export type TopbarProps = {
   section: string | null;
   title: string;
-  mode: InvestigatorMode;
-  timeZoneLabel: string;
+  mode: InvestigatorMode | null;
+  timeZoneLabel: string | null;
   user: { name: string; initials: string };
   /** titleRef receives the h1, which takes focus after navigation. */
   titleRef?: Ref<HTMLHeadingElement>;
@@ -60,14 +72,18 @@ export function Topbar({ section, title, mode, timeZoneLabel, user, titleRef }: 
             placeholder="Search documents…"
           />
         </Form>
-        <span className="mode">
-          <span className="sr">Environment and investigator mode: </span>
-          {modeLabel(mode)}
-        </span>
-        <span className="muted small mono">
-          <span className="sr">All times are in </span>
-          {timeZoneLabel}
-        </span>
+        {mode !== null && (
+          <span className="mode">
+            <span className="sr">Environment and investigator mode: </span>
+            {modeLabel(mode)}
+          </span>
+        )}
+        {timeZoneLabel !== null && (
+          <span className="muted small mono">
+            <span className="sr">All times are in </span>
+            {timeZoneLabel}
+          </span>
+        )}
         <span className="avatar" aria-hidden="true">
           {user.initials}
         </span>

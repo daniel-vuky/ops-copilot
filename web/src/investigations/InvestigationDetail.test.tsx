@@ -13,7 +13,7 @@ import type {
 import { meQueryKey, queryClient } from "../app/queryClient";
 import { routes } from "../app/router";
 import { UserProvider } from "../auth/UserContext";
-import { apiError, json, mockFetch, never, testMe, type FetchCall } from "../test/fetch";
+import { apiError, json, mockFetch, mockPageFetch, never, testMe, type FetchCall } from "../test/fetch";
 import { pollMs } from "./api";
 import { readFilter, readRun } from "./format";
 import { InvestigationDetail } from "./InvestigationDetail";
@@ -430,7 +430,7 @@ describe("InvestigationDetail actions", () => {
       total: 2,
       investigations: [detail().investigation, other.investigation],
     };
-    mockFetch((url, init) => {
+    mockPageFetch((url, init) => {
       if (init.method === "POST") {
         return apiError(409, "duplicate");
       }

@@ -6,6 +6,7 @@ import {
   apiError,
   json,
   mockFetch,
+  mockPageFetch,
   never,
   noContent,
   testMe,
@@ -56,7 +57,7 @@ async function findSignIn() {
 
 describe("Gate", () => {
   it("shows a neutral loading screen while /api/me is in flight", () => {
-    mockFetch(() => never());
+    mockPageFetch(() => never());
     render(<App />);
 
     expect(screen.getByRole("status")).toHaveTextContent("Loading");
@@ -66,7 +67,7 @@ describe("Gate", () => {
   });
 
   it("shows SignIn on 401 after exactly one /api/me request", async () => {
-    const calls = mockFetch(withResult(() => apiError(401, "unauthenticated")));
+    const calls = mockPageFetch(withResult(() => apiError(401, "unauthenticated")));
     render(<App />);
 
     const title = await findSignIn();
@@ -81,7 +82,7 @@ describe("Gate", () => {
 
   it("shows Cannot reach the server with Retry on 500, then the shell after a retry", async () => {
     let meAnswer = () => apiError(500, "internal");
-    const calls = mockFetch(withResult(() => meAnswer()));
+    const calls = mockPageFetch(withResult(() => meAnswer()));
     const user = userEvent.setup();
     render(<App />);
 
@@ -102,7 +103,7 @@ describe("Gate", () => {
 
   it("keeps the panel and focus on Retry while a retry is in flight", async () => {
     let meAnswer: () => Response | Promise<Response> = () => apiError(500, "internal");
-    const calls = mockFetch(withResult(() => meAnswer()));
+    const calls = mockPageFetch(withResult(() => meAnswer()));
     const user = userEvent.setup();
     render(<App />);
     const { retry } = await findUnreachable();
@@ -122,7 +123,7 @@ describe("Gate", () => {
   });
 
   it("shows the panel again when the retry fails too", async () => {
-    const calls = mockFetch(withResult(() => apiError(500, "internal")));
+    const calls = mockPageFetch(withResult(() => apiError(500, "internal")));
     const user = userEvent.setup();
     render(<App />);
     const { retry } = await findUnreachable();
@@ -135,7 +136,7 @@ describe("Gate", () => {
   });
 
   it("shows Cannot reach the server when the network fails", async () => {
-    mockFetch(withResult(() => Promise.reject(new TypeError("Failed to fetch"))));
+    mockPageFetch(withResult(() => Promise.reject(new TypeError("Failed to fetch"))));
     render(<App />);
     const { alert } = await findUnreachable();
     expect(alert).toHaveTextContent("Cannot reach the server");
@@ -143,7 +144,7 @@ describe("Gate", () => {
 
   it("replaces the shell with the Retry panel when a refetch of me answers 500", async () => {
     let meAnswer = () => json(200, testMe);
-    mockFetch(withResult(() => meAnswer()));
+    mockPageFetch(withResult(() => meAnswer()));
     render(<App />);
     await screen.findByRole("navigation", { name: "Main navigation" });
 
@@ -156,7 +157,7 @@ describe("Gate", () => {
 
   it("replaces the shell with SignIn when a refetch of me answers 401", async () => {
     let meAnswer = () => json(200, testMe);
-    mockFetch(withResult(() => meAnswer()));
+    mockPageFetch(withResult(() => meAnswer()));
     render(<App />);
     await screen.findByRole("navigation", { name: "Main navigation" });
 
@@ -168,7 +169,7 @@ describe("Gate", () => {
   });
 
   it("does not refetch me when the browser comes back online", async () => {
-    const calls = mockFetch(withResult(() => json(200, testMe)));
+    const calls = mockPageFetch(withResult(() => json(200, testMe)));
     render(<App />);
     await screen.findByRole("navigation", { name: "Main navigation" });
 
@@ -183,7 +184,7 @@ describe("Gate", () => {
   it("refreshes the CSRF token after a 403 csrf and keeps the shell", async () => {
     let meAnswer = () => json(200, testMe);
     let postAnswer = () => apiError(403, "csrf");
-    const calls = mockFetch(
+    const calls = mockPageFetch(
       withResult((url) => (url === "/api/me" ? meAnswer() : postAnswer())),
     );
     render(<App />);
@@ -214,7 +215,7 @@ describe("Gate", () => {
   });
 
   it("shows the shell with the person's name, role and initials", async () => {
-    mockFetch(withResult(() => json(200, testMe)));
+    mockPageFetch(withResult(() => json(200, testMe)));
     render(<App />);
 
     expect(await screen.findByRole("heading", { level: 1, name: "Dashboard" })).toBeInTheDocument();
@@ -231,14 +232,14 @@ describe("Gate", () => {
   });
 
   it("shows Member for a member", async () => {
-    mockFetch(withResult(() => json(200, { ...testMe, role: "member" })));
+    mockPageFetch(withResult(() => json(200, { ...testMe, role: "member" })));
     render(<App />);
     expect(await within(await screen.findByRole("navigation")).findByText("Member")).toBeInTheDocument();
   });
 
   it("shows SignIn when another /api call answers 401 after a successful me", async () => {
     let meAnswer = () => json(200, testMe);
-    const calls = mockFetch(
+    const calls = mockPageFetch(
       withResult((url) => (url === "/api/me" ? meAnswer() : apiError(401, "unauthenticated"))),
     );
     render(<App />);
@@ -254,9 +255,28 @@ describe("Gate", () => {
     expect(calls.filter((c) => c.url === "/api/me")).toHaveLength(2);
   });
 
-  it("signs out with the CSRF header and shows SignIn", async () => {
+  it("shows SignIn when the shell's own poll answers 401, and stops polling", async () => {
     let meAnswer = () => json(200, testMe);
     const calls = mockFetch(
+      withResult((url) => {
+        if (url === "/api/me") {
+          return meAnswer();
+        }
+        meAnswer = () => apiError(401, "unauthenticated");
+        return apiError(401, "unauthenticated");
+      }),
+    );
+    render(<App />);
+
+    await findSignIn();
+    expect(screen.queryByRole("navigation")).toBeNull();
+    expect(meCalls(calls)).toBe(2);
+    expect(calls.filter((c) => c.url === "/api/status")).toHaveLength(1);
+  });
+
+  it("signs out with the CSRF header and shows SignIn", async () => {
+    let meAnswer = () => json(200, testMe);
+    const calls = mockPageFetch(
       withResult((url) => (url === "/api/me" ? meAnswer() : noContent())),
     );
     const user = userEvent.setup();
@@ -276,7 +296,7 @@ describe("Gate", () => {
 
   it("drops the cached document list on sign-out", async () => {
     let meAnswer = () => json(200, testMe);
-    mockFetch(withResult((url) => (url === "/api/me" ? meAnswer() : noContent())));
+    mockPageFetch(withResult((url) => (url === "/api/me" ? meAnswer() : noContent())));
     const user = userEvent.setup();
     render(<App />);
     const sidebar = await screen.findByRole("navigation", { name: "Main navigation" });
@@ -294,7 +314,7 @@ describe("Gate", () => {
     // cached token is stale and only the fresh one is accepted.
     let signedOut = false;
     let meAnswer = () => json(200, testMe);
-    const calls = mockFetch(
+    const calls = mockPageFetch(
       withResult((url, init) => {
         if (url === "/api/me") {
           return signedOut ? apiError(401, "unauthenticated") : meAnswer();
@@ -324,7 +344,7 @@ describe("Gate", () => {
 
   it("shows SignIn when sign-out answers 401", async () => {
     let meAnswer = () => json(200, testMe);
-    const calls = mockFetch(
+    const calls = mockPageFetch(
       withResult((url) =>
         url === "/api/me" ? meAnswer() : apiError(401, "unauthenticated"),
       ),
@@ -341,7 +361,7 @@ describe("Gate", () => {
   });
 
   it("stays signed in and says so when sign-out fails", async () => {
-    const calls = mockFetch(
+    const calls = mockPageFetch(
       withResult((url) => (url === "/api/me" ? json(200, testMe) : apiError(500, "internal"))),
     );
     const user = userEvent.setup();

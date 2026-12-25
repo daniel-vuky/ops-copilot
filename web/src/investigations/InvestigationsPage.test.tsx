@@ -7,7 +7,7 @@ import type { InvestigationsResponse, InvestigationSummary, Me } from "../api/ty
 import { queryClient } from "../app/queryClient";
 import { routes } from "../app/router";
 import { UserProvider } from "../auth/UserContext";
-import { apiError, json, mockFetch, never, testMe, type FetchCall } from "../test/fetch";
+import { apiError, json, mockPageFetch, never, testMe, type FetchCall } from "../test/fetch";
 import { pollMs } from "./api";
 
 /** summary builds a list row with sensible defaults. */
@@ -50,7 +50,7 @@ function list(over: Partial<InvestigationsResponse> = {}): InvestigationsRespons
 
 /** serve answers the list with answer; a detail stays loading. */
 function serve(answer: (url: string) => Response | Promise<Response> = () => json(200, list())) {
-  return mockFetch((url) => (/^\/api\/investigations(\?|$)/.test(url) ? answer(url) : never()));
+  return mockPageFetch((url) => (/^\/api\/investigations(\?|$)/.test(url) ? answer(url) : never()));
 }
 
 /** urls are the requested URLs, in order. */
