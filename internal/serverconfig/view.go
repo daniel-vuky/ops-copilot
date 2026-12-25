@@ -29,6 +29,9 @@ type View struct {
 	AllowedDomains []string
 	// Admins is ADMIN_EMAILS, normalised and sorted; never nil.
 	Admins []string
+	// Investigator is the Investigator row, between Admins and Model (ADR
+	// 0029 decision 13).
+	Investigator Investigator
 	// Model is MODEL, the model every investigation run asks (ADR 0024
 	// decision 15).
 	Model string
@@ -56,6 +59,17 @@ type View struct {
 	ZeroWireEnabled bool
 }
 
+// Investigator is the Investigator row (ADR 0029 decision 13). It is passed
+// to FromConfig beside the configuration: INVESTIGATOR alone does not say
+// whether this binary has an adapter for the mode (ADR 0027 decision 11).
+type Investigator struct {
+	// Mode is the mode the runs have: cli, api or off.
+	Mode string
+	// CLIVersion is the pinned version of the Claude CLI, a build constant;
+	// "" in every mode but cli.
+	CLIVersion string
+}
+
 // ZeroWireStatus is the run-time part of the Zero Wire row (ADR 0019
 // decision 1, ADR 0020 decision 21), implemented by internal/cve and
 // wired in cmd/ops-copilot. It is called only when Zero Wire is on.
@@ -68,14 +82,23 @@ type ZeroWireStatus interface {
 
 // FromConfig returns the View of cfg. maxWaitingRuns is the waiting bound
 // of the investigation.run kind (investigations.MaxWaitingRuns), a build
-// constant passed beside the configuration (ADR 0019 decision 1). Its
-// slices are copies, empty rather than nil when the list is empty, so the
-// answer has [] and never null.
-func FromConfig(cfg config.Config, maxWaitingRuns int) View {
+// constant passed beside the configuration (ADR 0019 decision 1). inv is
+// the investigator in use, never read from cfg: an empty Mode becomes off,
+// and CLIVersion is kept only when Mode is cli (ADR 0029 decision 13). The
+// view's slices are copies, empty rather than nil when the list is empty,
+// so the answer has [] and never null.
+func FromConfig(cfg config.Config, maxWaitingRuns int, inv Investigator) View {
+	if inv.Mode == "" {
+		inv.Mode = "off"
+	}
+	if inv.Mode != "cli" {
+		inv.CLIVersion = ""
+	}
 	return View{
 		AllowedPeople:          len(cfg.AllowedEmails),
 		AllowedDomains:         copyList(cfg.AllowedDomains),
 		Admins:                 copyList(cfg.AdminEmails),
+		Investigator:           inv,
 		Model:                  cfg.Model,
 		BudgetTokens:           cfg.InvestigationMaxTokens,
 		BudgetTurns:            cfg.InvestigationMaxTurns,

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
 
 	"github.com/daniel-vuky/ops-copilot/internal/auth"
+	"github.com/daniel-vuky/ops-copilot/internal/investigations/adapters/claudecli"
 )
 
 // TestServerConfigurationView checks GET /api/settings/server through the
@@ -15,6 +17,7 @@ func TestServerConfigurationView(t *testing.T) {
 	const (
 		path = "/api/settings/server"
 		want = `{"allowed_people":2,"allowed_domains":["example.org"],"admins":["owner@example.com"],` +
+			`"investigator":{"mode":"off","cli_version":null},` +
 			`"model":"claude-opus-5-5","budget":{"tokens":200000,"turns":30,"minutes":10},` +
 			`"concurrency":{"running":2,"waiting":20},` +
 			`"company_mcp":{"token_set":false,"allowed_tools":0},` +
@@ -23,6 +26,9 @@ func TestServerConfigurationView(t *testing.T) {
 	cfg := e2eConfig()
 	cfg.AllowedDomains = []string{"example.org"}
 	cfg.DisplayTZ = "Asia/Ho_Chi_Minh"
+	// Configured, but no mode comes from runsDeps here, so the row is off
+	// (ADR 0029 decision 13).
+	cfg.Investigator = "cli"
 	// The investigation rows (ADR 0024 decision 15); waiting is
 	// investigations.MaxWaitingRuns, passed by the wiring.
 	cfg.Model = "claude-opus-5-5"
@@ -85,4 +91,38 @@ func TestServerConfigurationView(t *testing.T) {
 		"allowed domain": "example.org",
 		"admin email":    e2eAdmin,
 	})
+}
+
+// TestServerConfigurationInvestigatorRow: the Investigator row shows the
+// mode the runs have, and the pinned CLI version in cli mode; a mode this
+// binary has no adapter for is off (ADR 0029 decision 13).
+func TestServerConfigurationInvestigatorRow(t *testing.T) {
+	for _, tc := range []struct{ configured, want string }{
+		{"cli", `{"mode":"cli","cli_version":"` + claudecli.Version + `"}`},
+		{"api", `{"mode":"off","cli_version":null}`},
+	} {
+		t.Run(tc.configured, func(t *testing.T) {
+			keepDefaultLogger(t)
+			if tc.configured == "cli" {
+				useFakeClaude(t)
+			}
+			env := runsEnv(t.TempDir())
+			env["INVESTIGATOR"] = tc.configured
+			e := startRunsE2E(t, env)
+
+			res, body := e.signedIn(stackMember).call(http.MethodGet, "/api/settings/server", nil)
+			if res.StatusCode != http.StatusOK {
+				t.Fatalf("GET /api/settings/server: status %d, body %s", res.StatusCode, body)
+			}
+			var got struct {
+				Investigator json.RawMessage `json:"investigator"`
+			}
+			if err := json.Unmarshal(body, &got); err != nil {
+				t.Fatalf("body %s: %v", body, err)
+			}
+			if string(got.Investigator) != tc.want {
+				t.Errorf("investigator = %s, want %s", got.Investigator, tc.want)
+			}
+		})
+	}
 }

@@ -15,6 +15,21 @@ function listText(list: string[]): string {
 }
 
 /**
+ * investigatorText is the Investigator row (ADR 0029 decision 13): the pinned
+ * Claude CLI in cli mode, Off when there is no investigator, else the mode.
+ */
+function investigatorText(row: ServerConfigResponse["investigator"]): string {
+  switch (row.mode) {
+    case "cli":
+      return `cli · claude -p, Claude Code ${row.cli_version}`;
+    case "off":
+      return "Off";
+    default:
+      return row.mode;
+  }
+}
+
+/**
  * zeroWireText is the Zero Wire row (ADR 0020 decision 21, ADR 0018 decision
  * 3): on with the last successful fetch in DISPLAY_TZ, on and not fetched
  * yet, or off.
@@ -86,6 +101,8 @@ function Rows({ config }: { config: ServerConfigResponse }) {
       <dd>{listText(config.allowed_domains)}</dd>
       <dt>Admins</dt>
       <dd>{listText(config.admins)}</dd>
+      <dt>Investigator</dt>
+      <dd className="mono">{investigatorText(config.investigator)}</dd>
       <dt>Model</dt>
       <dd className="mono">{config.model}</dd>
       <dt>Budget per run</dt>
