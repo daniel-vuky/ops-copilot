@@ -23,6 +23,10 @@
 // cmd included, may import github.com/pandatix/go-cvss or a package of it
 // (ADR 0020 decision 1).
 //
+// No package outside internal/investigations/adapters/anthropicapi, adapters
+// and cmd included, may import github.com/anthropics/anthropic-sdk-go, of any
+// major version, or a package of it (ADR 0033 decision 1).
+//
 // No package under internal/docstools, its adapters included, may import
 // internal/investigator or a package below it (ADR 0021 decision 1): public
 // /mcp serves the document tools only, and never a tool of the
