@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider, useParams, useSearchParams } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
+  DeliveryChannel,
   InvestigationDetailResponse,
   InvestigationRunDetail,
   InvestigationRunState,
@@ -34,14 +35,32 @@ function runSummary(over: Partial<InvestigationRunSummary> = {}): InvestigationR
   };
 }
 
-/** runDetail is summary with an empty report. */
-function runDetail(summary: InvestigationRunSummary): InvestigationRunDetail {
+/** emailTo is the email delivery to recipient: sent, at 09:36 in display_tz. */
+function emailTo(recipient: string, over: Partial<DeliveryChannel> = {}): DeliveryChannel {
+  return {
+    channel: "email",
+    target: "smtp.example.test:587 · ops@example.test",
+    recipients: [recipient],
+    skipped: [],
+    state: "sent",
+    attempts: 1,
+    at: "2026-11-27T02:36:00Z",
+    ...over,
+  };
+}
+
+/** runDetail is summary with an empty report, delivered on channels. */
+function runDetail(
+  summary: InvestigationRunSummary,
+  channels: DeliveryChannel[] = [],
+): InvestigationRunDetail {
   return {
     ...summary,
     spend: { tokens: 0, turns: 0, running_ms: 0 },
     report: { summary: null, finding: null, fix: null, fix_kind: null },
     steps_omitted: 0,
     steps: [],
+    delivery: { requested_by: null, requested_at: null, channels },
   };
 }
 
@@ -79,6 +98,7 @@ function detail(state: InvestigationRunState = "reported", over: Over = {}): Inv
     },
     runs,
     runs_total: runs.length,
+    resend_run: null,
     run: runs.length === 0 ? null : runDetail(runs[0]),
     documents: [],
     ...rest,
@@ -150,6 +170,11 @@ function action(name: "Stop" | "Run again"): HTMLElement {
 /** history are the links of the run history. */
 function history(): HTMLElement[] {
   return within(screen.getByRole("list", { name: "Run history" })).getAllByRole("link");
+}
+
+/** delivery is the Report delivery panel, or null. */
+function delivery(): HTMLElement | null {
+  return screen.queryByRole("region", { name: "Report delivery" });
 }
 
 /** live is the text of the polite live region. */
@@ -535,6 +560,69 @@ describe("InvestigationDetail run history", () => {
   });
 });
 
+describe("InvestigationDetail report delivery", () => {
+  it("shows the run in the address, below the card, and nothing while it loads", async () => {
+    const answer = defer();
+    const latest = detail();
+    mockFetch((url) =>
+      url.endsWith("?run=1")
+        ? answer.promise
+        : json(200, { ...latest, run: runDetail(latest.runs[0], [emailTo("lan@example.org")]) }),
+    );
+    renderDetail();
+    const user = userEvent.setup();
+
+    await title();
+    const card = screen.getByRole("region", { name: /^#42/ });
+    expect(card.nextElementSibling).toBe(delivery());
+    expect(delivery()).toHaveTextContent("lan@example.org");
+    expect(delivery()).toHaveTextContent("27 Nov 2026 09:36");
+
+    await user.click(history()[1]);
+    expect(await screen.findByText("Loading the run…")).toBeInTheDocument();
+    expect(delivery()).toBeNull();
+
+    answer.send(
+      json(200, { ...latest, run: runDetail(latest.runs[1], [emailTo("mia@example.org")]) }),
+    );
+    await waitFor(() => expect(delivery()).not.toBeNull());
+    expect(delivery()).toHaveTextContent("mia@example.org");
+    expect(delivery()).not.toHaveTextContent("lan@example.org");
+  });
+
+  it("is absent when the investigation has no run", async () => {
+    mockFetch(() =>
+      json(200, detail("reported", { investigation: { state: null, latest_run: null }, runs: [] })),
+    );
+    renderDetail();
+
+    await title();
+    expect(delivery()).toBeNull();
+  });
+
+  it("is absent when ?run= names no run", async () => {
+    mockFetch(() => json(200, detail("reported", { run: null })));
+    renderDetail("/investigations/42?run=9");
+
+    await screen.findByText("Run 9 does not exist.");
+    expect(delivery()).toBeNull();
+  });
+
+  it("is absent when the run fails to load", async () => {
+    mockFetch((url) =>
+      url.endsWith("?run=1") ? apiError(400, "bad_request") : json(200, detail()),
+    );
+    renderDetail();
+    const user = userEvent.setup();
+
+    await title();
+    expect(delivery()).not.toBeNull();
+    await user.click(history()[1]);
+    await screen.findByRole("alert");
+    expect(delivery()).toBeNull();
+  });
+});
+
 describe("InvestigationDetail errors", () => {
   it("a 404 is not found, with a link to the list", async () => {
     mockFetch(() => apiError(404, "not_found"));
@@ -558,7 +646,9 @@ describe("InvestigationDetail errors", () => {
 
     fail = false;
     await user.click(within(alert).getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(screen.getByRole("heading", { level: 2 })).toHaveFocus());
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { level: 2, name: /^#42/ })).toHaveFocus(),
+    );
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -606,6 +696,34 @@ describe("InvestigationDetail polling", () => {
     await act(() => vi.advanceTimersByTimeAsync(pollMs));
     expect(gets(calls)).toHaveLength(3);
     await waitFor(() => expect(live()).toBe("Run 2 is now reported"));
+
+    await act(() => vi.advanceTimersByTimeAsync(pollMs * 3));
+    expect(gets(calls)).toHaveLength(3);
+  });
+
+  it("fetches a retrying send every 5 s until it is sent, then stops", async () => {
+    const base = detail("reported");
+    const answer = (over: Partial<DeliveryChannel>) => ({
+      ...base,
+      run: runDetail(base.runs[0], [emailTo("lan@example.org", over)]),
+    });
+    const answers = [
+      answer({ state: "retrying", attempts: 1 }),
+      answer({ state: "retrying", attempts: 2 }),
+      answer({ state: "sent", attempts: 3 }),
+    ];
+    const calls = mockFetch(() => json(200, answers.length > 1 ? answers.shift() : answers[0]));
+    renderDetail();
+
+    await title();
+    expect(delivery()).toHaveTextContent("Retrying · 1 failed");
+    await act(() => vi.advanceTimersByTimeAsync(pollMs));
+    expect(gets(calls)).toHaveLength(2);
+    await waitFor(() => expect(delivery()).toHaveTextContent("Retrying · 2 failed"));
+    await act(() => vi.advanceTimersByTimeAsync(pollMs));
+    expect(gets(calls)).toHaveLength(3);
+    await waitFor(() => expect(delivery()).toHaveTextContent("Sent"));
+    expect(delivery()).not.toHaveTextContent("Retrying");
 
     await act(() => vi.advanceTimersByTimeAsync(pollMs * 3));
     expect(gets(calls)).toHaveLength(3);

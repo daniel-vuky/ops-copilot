@@ -1,7 +1,10 @@
 // Display helpers for the Investigations screen (ADR 0027 decisions 8 and
-// 10-17): the labels, the fixed sentence of each end reason, the spend
-// against the budget, and the screen's addresses.
+// 10-17, ADR 0030 decision 8): the labels, the fixed sentence of each end
+// reason, the spend against the budget, the delivery of a report, and the
+// screen's addresses.
 import type {
+  DeliveryChannel,
+  DeliveryState,
   InvestigationDetailResponse,
   InvestigationFilter,
   InvestigationRunDetail,
@@ -43,6 +46,55 @@ export function statePill(state: InvestigationRunState | null): Pill {
     default:
       return { className: "pill p-neutral", text: String(state) };
   }
+}
+
+/** isOpen reports whether a run in state has not ended; null is an investigation with no run. */
+export function isOpen(state: InvestigationRunState | null | undefined): boolean {
+  return state === "queued" || state === "investigating";
+}
+
+/** deliveryPill is the pill of a report's delivery on a channel (ADR 0030 decision 8). */
+export function deliveryPill(c: Pick<DeliveryChannel, "state" | "attempts">): Pill {
+  switch (c.state) {
+    case "waiting":
+      return { className: "pill p-neutral", text: "Waiting" };
+    case "retrying":
+      return { className: "pill p-warning", text: `Retrying · ${c.attempts} failed` };
+    case "sent":
+      return { className: "pill p-success", text: "Sent" };
+    case "failed":
+      return { className: "pill p-danger", text: "Failed" };
+    case "skipped":
+    case "no_recipients":
+    case "not_sent":
+      return { className: "pill p-neutral", text: "Not sent" };
+    case "not_configured":
+      return { className: "pill p-neutral", text: "Not configured" };
+    default:
+      return { className: "pill p-neutral", text: String(c.state) };
+  }
+}
+
+/**
+ * deliveryNote says when a waiting report is sent, or why one was not, or is
+ * null. A final run's waiting report is already on its way, so it has none.
+ */
+export function deliveryNote(state: DeliveryState, run: InvestigationRunState): string | null {
+  switch (state) {
+    case "waiting":
+      return isOpen(run) ? "when done" : null;
+    case "skipped":
+      return "no recipient may receive mail";
+    case "no_recipients":
+      return "the project has no recipients";
+    default:
+      return null;
+  }
+}
+
+/** leftOutText says why a send left a recipient out; the server's reasons other than the allowlist are refusals. */
+export function leftOutText(reason: string): string {
+  return reason === "not_allowed" ? "not on the allowlist" : "refused";
 }
 
 /** sourceName names the alert source of an investigation. */

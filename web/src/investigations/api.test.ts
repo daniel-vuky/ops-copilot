@@ -2,6 +2,7 @@ import type { InfiniteData } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 import { ApiError } from "../api/client";
 import type {
+  DeliveryState,
   InvestigationDetailResponse,
   InvestigationRunState,
   InvestigationsResponse,
@@ -45,6 +46,17 @@ function listData(open: number): InfiniteData<InvestigationsResponse> {
 /** detailData is a cached detail whose latest run is in state. */
 function detailData(state: InvestigationRunState | null): InvestigationDetailResponse {
   return { investigation: { id: 42, state } } as InvestigationDetailResponse;
+}
+
+/** deliveryData is a cached detail whose latest run is in state and whose shown run's channels are in states. */
+function deliveryData(
+  state: InvestigationRunState,
+  states: DeliveryState[],
+): InvestigationDetailResponse {
+  return {
+    investigation: { id: 42, state },
+    run: { number: 1, delivery: { channels: states.map((s) => ({ state: s })) } },
+  } as InvestigationDetailResponse;
 }
 
 describe("query keys", () => {
@@ -140,6 +152,35 @@ describe("detailPollMs", () => {
     expect(detailPollMs(undefined, null)).toBe(false);
     expect(detailPollMs(detailData("investigating"), new ApiError(404, "not_found", "x"))).toBe(false);
     expect(detailPollMs(detailData("investigating"), new ApiError(500, "internal", "x"))).toBe(5000);
+  });
+
+  it.each([
+    ["waiting", 5000],
+    ["retrying", 5000],
+    ["sent", false],
+    ["failed", false],
+    ["skipped", false],
+    ["not_configured", false],
+    ["no_recipients", false],
+    ["not_sent", false],
+  ] as const)("for a final latest run and a channel %s is %s", (state, want) => {
+    expect(detailPollMs(deliveryData("reported", [state, "sent"]), null)).toBe(want);
+    expect(detailPollMs(deliveryData("reported", ["not_configured", state]), null)).toBe(want);
+  });
+
+  it("polls an open latest run whatever the shown run's delivery", () => {
+    expect(detailPollMs(deliveryData("investigating", ["sent", "sent"]), null)).toBe(5000);
+  });
+
+  it("does not poll when no run is shown", () => {
+    const data = { investigation: { id: 42, state: "reported" }, run: null };
+    expect(detailPollMs(data as InvestigationDetailResponse, null)).toBe(false);
+  });
+
+  it("stops for a pending send after a 4xx, not after a 5xx", () => {
+    const data = deliveryData("reported", ["retrying", "sent"]);
+    expect(detailPollMs(data, new ApiError(404, "not_found", "x"))).toBe(false);
+    expect(detailPollMs(data, new ApiError(500, "internal", "x"))).toBe(5000);
   });
 });
 

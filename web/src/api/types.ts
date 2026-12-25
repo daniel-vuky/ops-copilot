@@ -613,7 +613,48 @@ export type InvestigationStepPreview = {
 /** InvestigationStep is a step with its whole arguments and answer (ADR 0027 decision 5). */
 export type InvestigationStep = Omit<InvestigationStepPreview, "arguments_more" | "answer_more">;
 
-/** InvestigationRunDetail is the selected run: its spend, report and steps. */
+/**
+ * DeliveryState is where a report's delivery on a channel stands (ADR 0030
+ * decision 7): that of its send (waiting, retrying, sent, failed, skipped),
+ * or why there is none (not_configured, no_recipients, not_sent). waiting is
+ * also an open run whose end will send its report.
+ */
+export type DeliveryState =
+  | "waiting"
+  | "retrying"
+  | "sent"
+  | "failed"
+  | "skipped"
+  | "not_configured"
+  | "no_recipients"
+  | "not_sent";
+
+/** DeliveryChannel is the delivery of a run's report on one channel. */
+export type DeliveryChannel = {
+  channel: NotifyChannel;
+  /** target is the SMTP host and sender, or the Chat space; null when not configured. Shown as text only. */
+  target: string | null;
+  /** recipients are the send's, or the project's current ones while the run is open; [] for chat. */
+  recipients: string[];
+  /** skipped are the recipients the send left out; reason is "not_allowed", "invalid", "refused" or a reply code. */
+  skipped: { email: string; reason: string }[];
+  state: DeliveryState;
+  /** attempts is the send's; for state "retrying", every one of them failed. */
+  attempts: number;
+  /** at is when the send last changed; null while waiting and with no send. */
+  at: string | null;
+};
+
+/** RunDelivery is the latest delivery of a run's report, or what stands in for one. */
+export type RunDelivery = {
+  /** requested_by is who resent the report; it and requested_at are null for the automatic send and for none. */
+  requested_by: string | null;
+  requested_at: string | null;
+  /** channels are email, then chat, whatever is configured. */
+  channels: DeliveryChannel[];
+};
+
+/** InvestigationRunDetail is the selected run: its spend, report, steps and delivery. */
 export type InvestigationRunDetail = InvestigationRunSummary & {
   spend: { tokens: number; turns: number; running_ms: number };
   /** report is provisional while the run is not final; an unset part is null. */
@@ -626,6 +667,7 @@ export type InvestigationRunDetail = InvestigationRunSummary & {
   /** steps_omitted counts the later calls that were not kept. */
   steps_omitted: number;
   steps: InvestigationStepPreview[];
+  delivery: RunDelivery;
 };
 
 /** InvestigationDetailResponse is the answer of GET /api/investigations/{id}. */
@@ -644,6 +686,8 @@ export type InvestigationDetailResponse = {
   /** runs are the newest runs, newest first; runs_total counts them all. */
   runs: InvestigationRunSummary[];
   runs_total: number;
+  /** resend_run is the number of the latest finished run with a report; null when there is none (ADR 0030 decision 7). */
+  resend_run: number | null;
   /** run is null when the investigation has no run or ?run= names none. */
   run: InvestigationRunDetail | null;
   /** documents are the ones the selected run's report cites. */

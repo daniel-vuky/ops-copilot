@@ -18,6 +18,7 @@ import type {
   InvestigationStepResponse,
   InvestigationSummary,
 } from "../api/types";
+import { isOpen } from "./format";
 
 /** investigationsQueryKey is the root of every key of the screen. */
 export const investigationsQueryKey = ["investigations"] as const;
@@ -115,13 +116,19 @@ export function listPollMs(
   return open > 0 && !isRefused(error) ? pollMs : false;
 }
 
-/** detailPollMs polls a detail while its latest run is open, unless its last fetch answered a 4xx. */
+/**
+ * detailPollMs polls a detail while its latest run is open or a send of the
+ * shown run's report is under way (ADR 0030 decision 10), unless its last
+ * fetch answered a 4xx.
+ */
 export function detailPollMs(
   data: InvestigationDetailResponse | undefined,
   error: unknown,
 ): number | false {
-  const state = data?.investigation.state;
-  return (state === "queued" || state === "investigating") && !isRefused(error) ? pollMs : false;
+  const sending =
+    data?.run?.delivery.channels.some((c) => c.state === "waiting" || c.state === "retrying") ??
+    false;
+  return (isOpen(data?.investigation.state) || sending) && !isRefused(error) ? pollMs : false;
 }
 
 /**

@@ -279,6 +279,11 @@ a.cite-deleted:hover { background: var(--slate-200, #E2E8F0); }
 .oc-inv-step .btn[aria-expanded="true"] { background: var(--info-soft, #E5ECF6); border-color: var(--brand-blue, #295CA9); }
 /* The mono font would join "->", "--" and "!=": code shows its own characters. */
 .oc-pre, .oc-inv-call, .diff, .oc-text code.mono { font-variant-ligatures: none; }
+/* Report delivery: addresses come from people, so long ones wrap, and on a
+   narrow card the time goes under them. */
+.oc-inv-resent { overflow-wrap: anywhere; }
+.oc-inv-channel { flex-wrap: wrap; align-items: baseline; }
+.oc-inv-reach { flex-basis: 200px; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
 /* Where .cols-1-2 becomes one column, an address that names an investigation
    shows its detail without the list, and a link back to it (ADR 0027
    decision 10). */
