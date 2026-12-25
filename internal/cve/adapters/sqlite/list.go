@@ -19,11 +19,16 @@ const viewColumns = findingColumns + `, f.first_seen_at, f.ignored_at, f.ignored
 // findingByID reads one finding with its New mark (ADR 0020 decision 12)
 // and, in the Zero Wire form, its chip (ADR 0018 decision 9).
 const (
-	findingByIDHead  = `SELECT ` + viewColumns + `, f.state = 'open' AND f.new_scan_id = ` + latestOKExpr
+	findingByIDHead  = `SELECT ` + viewColumns + `, ` + newExpr
 	findingByIDFrom  = ` FROM cve_findings AS f JOIN projects AS p ON p.id = f.project_id`
 	findingByIDSQL   = findingByIDHead + noMarkColumns + findingByIDFrom + ` WHERE f.id = ?`
 	findingByIDZWSQL = findingByIDHead + markColumns + findingByIDFrom + markJoin + ` WHERE f.id = ?`
 )
+
+// severityRankExpr orders the bands of the finding aliased f, critical
+// first (ADR 0020 decision 16, ADR 0031 decision 9).
+const severityRankExpr = `CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2
+	ELSE 3 END`
 
 // The list's fragments (ADR 0020 decision 16). The state condition is
 // one of the three below; a project condition and, for the Zero Wire
@@ -45,10 +50,11 @@ const (
 
 	// The page: the inner query picks the page's ids in the list order
 	// (severity, New first, first_seen_at descending, id) on the
-	// cve_findings_state index; the outer one reads their columns,
-	// project names and chips for those rows only.
-	pageInnerPrefix = `SELECT f.id, CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2
-	ELSE 3 END AS sev_rank, f.state = 'open' AND f.new_scan_id = ? AS is_new, f.first_seen_at AS seen
+	// cve_findings_state index, or on cve_findings_new for the New filter
+	// without a project; the outer one reads their columns, project names
+	// and chips for those rows only.
+	pageInnerPrefix = `SELECT f.id, ` + severityRankExpr + ` AS sev_rank,
+	f.state = 'open' AND f.new_scan_id = ? AS is_new, f.first_seen_at AS seen
 FROM cve_findings AS f WHERE `
 	pageInnerSuffix = ` ORDER BY sev_rank, is_new DESC, seen DESC, f.id LIMIT ? OFFSET ?`
 	pageOuterHead   = `SELECT ` + viewColumns + `, pg.is_new`

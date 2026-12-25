@@ -66,7 +66,8 @@ type ServiceDeps struct {
 }
 
 // Service runs CVE scans and keeps the findings' states (ADR 0020): the
-// cve.scan job, "Scan now", ignore and reopen, and the list reads.
+// cve.scan job, "Scan now", ignore and reopen, and the list and overview
+// reads.
 type Service struct {
 	repo       Repository
 	tx         store.Transactor
@@ -211,19 +212,53 @@ func (s *Service) List(ctx context.Context, f ListFilter) (ListResult, error) {
 	if err != nil {
 		return ListResult{}, fmt.Errorf("cve: list: %w", err)
 	}
+	scan, err := s.scanInfo(ctx)
+	if err != nil {
+		return ListResult{}, fmt.Errorf("cve: list: %w", err)
+	}
+	return ListResult{ListPage: page, Scan: scan}, nil
+}
+
+// Overview returns the New findings per band, the scan status as List
+// gives it and the findings that became New last (ADR 0031 decisions 7
+// and 9). The scan status is read after the store's snapshot, so a scan
+// that commits in between shows its last_at beside the previous scan's
+// counts for one refresh (ADR 0031, Consequences).
+func (s *Service) Overview(ctx context.Context) (Overview, error) {
+	counts, recent, err := s.repo.Overview(ctx, OverviewFindings)
+	if err != nil {
+		return Overview{}, fmt.Errorf("cve: overview: %w", err)
+	}
+	scan, err := s.scanInfo(ctx)
+	if err != nil {
+		return Overview{}, fmt.Errorf("cve: overview: %w", err)
+	}
+	return Overview{New: counts, Scan: scan, Findings: recent}, nil
+}
+
+// NewUrgentCount returns the number of New findings that are high or
+// critical, the Sidebar's badge (ADR 0031 decision 3).
+func (s *Service) NewUrgentCount(ctx context.Context) (int64, error) {
+	n, err := s.repo.NewUrgentCount(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("cve: new urgent count: %w", err)
+	}
+	return n, nil
+}
+
+// scanInfo returns the scan status (ADR 0020 decision 16), the same for
+// the list and the dashboard.
+func (s *Service) scanInfo(ctx context.Context) (ScanInfo, error) {
 	status, err := s.repo.ScanStatus(ctx)
 	if err != nil {
-		return ListResult{}, fmt.Errorf("cve: list: scan status: %w", err)
+		return ScanInfo{}, fmt.Errorf("scan status: %w", err)
 	}
 	active, err := s.jobs.Active(ctx, KindScan, ScanKey)
 	if err != nil {
-		return ListResult{}, fmt.Errorf("cve: list: scan active: %w", err)
+		return ScanInfo{}, fmt.Errorf("scan active: %w", err)
 	}
 	next, _ := s.jobs.NextRun(KindScan, s.clock.Now())
-	return ListResult{
-		ListPage: page,
-		Scan:     ScanInfo{LastAt: status.LastAt, FailedAt: status.FailedAt, NextAt: next, Active: active},
-	}, nil
+	return ScanInfo{LastAt: status.LastAt, FailedAt: status.FailedAt, NextAt: next, Active: active}, nil
 }
 
 // Finding returns finding id, with its Zero Wire mark when Zero Wire is
