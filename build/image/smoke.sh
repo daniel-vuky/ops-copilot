@@ -10,6 +10,8 @@
 #   VERSION          expected version and revision label (required)
 #   TOOLCHAIN_IMAGE  toolchain image with curl and stat (required)
 #   STORE_CHECK      absolute path of the store's compiled test binary (required)
+#   CLI_CHECK        absolute path of the cli investigator's compiled test binary
+#                    (required when KIND=cli)
 #   CLAUDE_VERSION   expected Claude CLI version (required when KIND=cli)
 #
 # Exits 0 when every check passes. On failure it prints the reason and the
@@ -39,6 +41,7 @@ app | cli) ;;
 	;;
 esac
 if [ "$KIND" = cli ]; then
+	: "${CLI_CHECK:?CLI_CHECK is required when KIND=cli}"
 	: "${CLAUDE_VERSION:?CLAUDE_VERSION is required when KIND=cli}"
 fi
 
@@ -164,10 +167,11 @@ $want"
 pass "directories are 65532:65532 700 (and, in the cli image, / and /home stay root 755)"
 
 # 7. cli image: the pinned CLI runs, its ~370 MB binary is stored once (the
-#    hard link survived), and the runtime user cannot change the CLI or the
-#    binary.
+#    hard link survived), the runtime user cannot change the CLI or the
+#    binary, and the image brings no managed settings, which the CLI would
+#    obey (ADR 0029, Context 8).
 if [ "$KIND" = cli ]; then
-	got=$(docker run --rm --pull=never --entrypoint claude "$IMAGE" --version) || fail "claude --version failed"
+	got=$(docker run --rm --pull=never --network none --entrypoint claude "$IMAGE" --version) || fail "claude --version failed"
 	case "$got" in
 	*"$CLAUDE_VERSION"*) pass "claude --version is $got" ;;
 	*) fail "claude --version printed '$got', want $CLAUDE_VERSION" ;;
@@ -184,6 +188,9 @@ if [ "$KIND" = cli ]; then
 			test ! -w /usr/local/bin/claude && test ! -w /usr/local/bin/ops-copilot' ||
 		fail "/opt/claude-cli, /usr/local/bin/claude or /usr/local/bin/ops-copilot is missing, or the runtime user can write it, /, /home or /usr/local/bin"
 	pass "the CLI, the binary, / and /home are read-only for the runtime user"
+	docker run --rm --pull=never --entrypoint sh "$IMAGE" -c 'test ! -e /etc/claude-code && test ! -L /etc/claude-code' ||
+		fail "/etc/claude-code exists in the image"
+	pass "the image holds no managed settings for the CLI"
 fi
 
 # 8. The extract child runs in the image (ADR 0008 §5): the image's own
@@ -258,5 +265,15 @@ $out"
 # The store indexes, sorts and deletes a large document with no directory
 # for SQLite's temporary files (ADR 0029 decision 11).
 image_check "$STORE_CHECK" TestImageLargeDocument -v /data -e DATA_DIR=/data
+# The investigator plays a run with the real CLI, and the CLI reads no file
+# for an @ in the prompt. The managed settings send it to the fake Messages
+# API of the test, with a made-up key; the adapter knows nothing of them.
+if [ "$KIND" = cli ]; then
+	managed=$(cd "$(dirname "$0")" && pwd)/smoke-managed-settings.json
+	for check in TestImageRootMount TestImageLockdown; do
+		image_check "$CLI_CHECK" "$check" -v /home/ops-copilot/.claude \
+			--mount "type=bind,src=$managed,dst=/etc/claude-code/managed-settings.json,readonly"
+	done
+fi
 
 echo "smoke: $IMAGE: PASS"

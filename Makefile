@@ -49,6 +49,11 @@ IMAGE_TAG ?= local
 VERSION ?= $(shell git rev-parse HEAD)$(if $(shell git status --porcelain),-dirty)
 CLAUDE_VERSION ?= $(shell sed -n 's|.*"@anthropic-ai/claude-code": *"\([^"]*\)".*|\1|p' build/image/claude-cli/package.json)
 
+# The test binaries smoke-images compiles and runs inside the images (ADR 0029
+# decision 12), relative to the repository root.
+STORE_CHECK := bin/imagecheck-store.test
+CLI_CHECK := bin/imagecheck-cli.test
+
 # Every shell script of the repository (ADR 0028 decision 11): tracked or new,
 # not ignored. The loop drops a script that is deleted from the worktree but
 # still in the index. `=` (expanded on use), so other targets do not run git.
@@ -180,9 +185,10 @@ images: .toolchain-ready ## Build the ops-copilot and ops-copilot-cli images (VE
 # nothing of them. bin/ is out of the build context.
 smoke-images: .toolchain-ready ## Smoke-test the images built by `make images` (VERSION, IMAGE_TAG)
 	@test -n "$(CLAUDE_VERSION)" || { echo 'smoke-images: CLAUDE_VERSION is empty (read from build/image/claude-cli/package.json)' >&2; exit 1; }
-	$(RUN) go test -c -o bin/imagecheck-store.test ./internal/knowledge/adapters/sqlite
-	IMAGE='$(IMAGE_NAME):$(IMAGE_TAG)' KIND=app VERSION='$(VERSION)' TOOLCHAIN_IMAGE='$(TOOLCHAIN_IMAGE)' STORE_CHECK='$(CURDIR)/bin/imagecheck-store.test' sh build/image/smoke.sh
-	IMAGE='$(CLI_IMAGE_NAME):$(IMAGE_TAG)' KIND=cli VERSION='$(VERSION)' TOOLCHAIN_IMAGE='$(TOOLCHAIN_IMAGE)' STORE_CHECK='$(CURDIR)/bin/imagecheck-store.test' CLAUDE_VERSION='$(CLAUDE_VERSION)' sh build/image/smoke.sh
+	$(RUN) go test -c -o $(STORE_CHECK) ./internal/knowledge/adapters/sqlite
+	$(RUN) go test -c -o $(CLI_CHECK) ./internal/investigations/adapters/claudecli
+	IMAGE='$(IMAGE_NAME):$(IMAGE_TAG)' KIND=app VERSION='$(VERSION)' TOOLCHAIN_IMAGE='$(TOOLCHAIN_IMAGE)' STORE_CHECK='$(CURDIR)/$(STORE_CHECK)' sh build/image/smoke.sh
+	IMAGE='$(CLI_IMAGE_NAME):$(IMAGE_TAG)' KIND=cli VERSION='$(VERSION)' TOOLCHAIN_IMAGE='$(TOOLCHAIN_IMAGE)' STORE_CHECK='$(CURDIR)/$(STORE_CHECK)' CLI_CHECK='$(CURDIR)/$(CLI_CHECK)' CLAUDE_VERSION='$(CLAUDE_VERSION)' sh build/image/smoke.sh
 
 # Keeps the tracked web/dist/.gitkeep, so go:embed still has a file to match.
 # The test lets clean succeed when web/dist is absent.
