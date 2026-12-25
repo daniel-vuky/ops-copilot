@@ -15,10 +15,22 @@ import {
 import { App } from "./App";
 import { meQueryKey, queryClient } from "./queryClient";
 
-/** Answers /oauth/google/result with "none" and everything else with handler. */
+/**
+ * Answers /oauth/google/result with "none" and everything else with handler,
+ * but for the dashboard, the page behind the gate, whose request is never
+ * answered.
+ */
 function withResult(handler: FetchHandler): FetchHandler {
-  return (url, init) =>
-    url === "/oauth/google/result" ? json(200, { state: "none" }) : handler(url, init);
+  return (url, init) => {
+    switch (url) {
+      case "/oauth/google/result":
+        return json(200, { state: "none" });
+      case "/api/dashboard":
+        return never();
+      default:
+        return handler(url, init);
+    }
+  };
 }
 
 /** The main navigation of the shell. */

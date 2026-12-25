@@ -1,22 +1,10 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useId, useState } from "react";
 import { errorText } from "../api/client";
-import type { ChannelStatus, NotifyChannel } from "../api/types";
+import type { ChannelStatus } from "../api/types";
 import { channelsQueryKey, sendTestNotification, useChannels } from "./api";
-import { formatDateTime } from "./format";
+import { channelLabel, formatDateTime } from "./format";
 import { UnassignedRecipients } from "./UnassignedRecipients";
-
-/** channelLabel names a channel as the design does. */
-function channelLabel(channel: NotifyChannel): string {
-  switch (channel) {
-    case "email":
-      return "Email (SMTP)";
-    case "chat":
-      return "Google Chat";
-    default:
-      return String(channel);
-  }
-}
 
 /** Pill is a channel state's pill: its class and its text. */
 type Pill = { className: string; text: string };

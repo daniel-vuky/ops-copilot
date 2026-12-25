@@ -84,8 +84,28 @@ body { margin: 0; }
 /* ---------- Root fallback (no shell) ---------- */
 .oc-root-error { margin: 0; padding: 24px 16px; font-family: var(--font-sans), system-ui, sans-serif; font-size: 14px; color: #11182A; }
 
-/* ---------- Page placeholders ---------- */
+/* ---------- Page not found ---------- */
 .oc-page .card-b { margin: 0; }
+
+/* ---------- Dashboard (design/ui/Main.dc.html) ---------- */
+.oc-dash-msg { margin: 0; padding: 16px 20px; }
+/* Focused by script after a Retry; it is not a control. */
+.oc-dash-title:focus { outline: none; }
+/* Titles, packages and project names come from alerts and people: long ones
+   wrap. The widths keep a narrow table scrolling sideways instead of breaking
+   its words into letters. */
+.oc-dash-time { white-space: nowrap; }
+.oc-dash-event { min-width: 120px; overflow-wrap: anywhere; }
+.oc-dash-project { min-width: 100px; }
+/* The same shape on one line; on several, the pill's round ends would cut the text. */
+.oc-dash-tag { white-space: normal; overflow-wrap: anywhere; border-radius: 11px; }
+.oc-dash-state { min-width: 120px; overflow-wrap: anywhere; }
+.oc-dash-run { display: flex; flex-direction: column; gap: 12px; overflow-wrap: anywhere; }
+.oc-dash-run + .oc-dash-run { border-top: 1px solid var(--oc-hair); }
+/* A meter drawn as an SVG: the CSP allows no style attribute for its width. */
+.oc-dash-bar { display: block; width: 100%; }
+.oc-dash-bar rect { fill: var(--brand-blue, #295CA9); }
+.oc-dash-list { list-style: none; margin: 0; padding: 0; }
 
 /* ---------- Knowledge (design/ui/Knowledge.dc.html) ---------- */
 .oc-kn { display: flex; flex-direction: column; gap: var(--space-5, 20px); }

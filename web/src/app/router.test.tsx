@@ -38,17 +38,16 @@ function crumb(container: HTMLElement) {
 }
 
 describe("routes", () => {
-  const table: [path: string, section: string, title: string][] = [["/", "Operate", "Dashboard"]];
+  it("/ renders the dashboard in the shell", () => {
+    const calls = mockPageFetch(() => never());
+    const { container } = renderAt("/");
 
-  it.each(table)("%s renders %s / %s in the shell", (path, section, title) => {
-    const { container } = renderAt(path);
-
-    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(title);
-    expect(crumb(container)).toHaveTextContent(section);
-    expect(crumb(container)?.textContent).toBe(section);
-    expect(document.title).toBe(`${title} · Ops Copilot`);
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Dashboard");
+    expect(crumb(container)?.textContent).toBe("Operate");
+    expect(document.title).toBe("Dashboard · Ops Copilot");
     expect(screen.getByRole("navigation", { name: "Main navigation" })).toBeInTheDocument();
-    expect(screen.getByText("This screen is not built yet.")).toBeInTheDocument();
+    expect(screen.getByText("Loading the dashboard…")).toBeInTheDocument();
+    expect(calls.map((c) => c.url)).toEqual(["/api/dashboard"]);
   });
 
   it.each([
@@ -65,7 +64,6 @@ describe("routes", () => {
     expect(
       screen.getByRole("heading", { level: 2, name: "Queue and history" }),
     ).toBeInTheDocument();
-    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
     expect(calls.map((c) => c.url).sort()).toEqual(requests);
   });
 
@@ -77,7 +75,6 @@ describe("routes", () => {
     expect(crumb(container)?.textContent).toBe("Operate");
     expect(document.title).toBe("CVE · Ops Copilot");
     expect(screen.getByText("Loading the findings…")).toBeInTheDocument();
-    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
     expect(calls.map((c) => c.url).sort()).toEqual(["/api/cve/findings", "/api/projects"]);
   });
 
@@ -112,7 +109,6 @@ describe("routes", () => {
     expect(crumb(container)?.textContent).toBe("Operate");
     expect(document.title).toBe("CVE finding · Ops Copilot");
     expect(screen.getByText("Loading the finding…")).toBeInTheDocument();
-    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
     expect(calls.map((c) => c.url)).toEqual(["/api/cve/findings/7"]);
   });
 
@@ -132,7 +128,6 @@ describe("routes", () => {
     expect(crumb(container)?.textContent).toBe("Operate");
     expect(document.title).toBe("Knowledge · Ops Copilot");
     expect(screen.getByRole("heading", { level: 2, name: "Add documents" })).toBeInTheDocument();
-    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
   });
 
   it("/projects renders the Projects screen in the shell", async () => {
@@ -161,7 +156,6 @@ describe("routes", () => {
     expect(document.title).toBe("Projects · Ops Copilot");
     expect(await screen.findByText("Unassigned")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "New project" })).toBeInTheDocument();
-    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
     expect(calls.map((c) => c.url).sort()).toEqual(["/api/cve/projects", "/api/projects"]);
   });
 
@@ -197,7 +191,6 @@ describe("routes", () => {
     expect(document.title).toBe("Settings · Ops Copilot");
     expect(await screen.findByText("New Relic")).toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 2, name: "Webhooks" })).toBeInTheDocument();
-    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
     expect(calls.map((c) => c.url).sort()).toEqual([
       "/api/connections",
       "/api/keys",
@@ -216,7 +209,6 @@ describe("routes", () => {
     expect(crumb(container)?.textContent).toBe("Operate");
     expect(document.title).toBe("Document · Ops Copilot");
     expect(screen.getByText("Loading the document…")).toBeInTheDocument();
-    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
     expect(calls.map((c) => c.url)).toEqual(["/api/documents/42"]);
   });
 
@@ -225,7 +217,6 @@ describe("routes", () => {
 
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Document");
     expect(screen.getByText("Document not found")).toBeInTheDocument();
-    expect(screen.queryByText("This screen is not built yet.")).toBeNull();
   });
 
   it("an unknown path renders Page not found with no crumb", () => {
