@@ -62,7 +62,7 @@ func assertRefusals(t *testing.T, db *platformsqlite.DB, fn deleteFunc, before t
 }
 
 // assertPlan checks that every part is in the plan of query and that the
-// plan never scans table.
+// plan never scans table and never sorts.
 func assertPlan(t *testing.T, db *platformsqlite.DB, query, table string, parts ...string) {
 	t.Helper()
 	rows, err := db.Reader().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, testBefore, 500)
@@ -93,6 +93,9 @@ func assertPlan(t *testing.T, db *platformsqlite.DB, query, table string, parts 
 	}
 	if strings.Contains(plan, "SCAN "+table) {
 		t.Errorf("plan scans %s:\n%s", table, plan)
+	}
+	if strings.Contains(plan, "TEMP B-TREE") {
+		t.Errorf("plan sorts:\n%s", plan)
 	}
 }
 
