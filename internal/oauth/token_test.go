@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"log/slog"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -87,14 +86,14 @@ func public(id string) oauth.ClientCredentials {
 	return oauth.ClientCredentials{ID: id}
 }
 
-// wantTokenError checks that terr is the error code with status.
-func wantTokenError(t *testing.T, terr *oauth.TokenError, status int, code string) {
+// wantTokenError checks that terr is the error code.
+func wantTokenError(t *testing.T, terr *oauth.TokenError, code string) {
 	t.Helper()
 	if terr == nil {
-		t.Fatalf("Token succeeded, want %d %s", status, code)
+		t.Fatalf("Token succeeded, want %s", code)
 	}
-	if terr.Status != status || terr.Code != code {
-		t.Errorf("Token error = %d %s (%q), want %d %s", terr.Status, terr.Code, terr.Description, status, code)
+	if terr.Code != code {
+		t.Errorf("Token error = %s (%q), want %s", terr.Code, terr.Description, code)
 	}
 	if terr.Description == "" {
 		t.Errorf("Token error %s has no description", terr.Code)
@@ -123,62 +122,61 @@ func TestTokenClientAuth(t *testing.T) {
 		name      string
 		method    string // registered; "none" is public
 		creds     creds
-		status    int    // 0: success
 		code      string // the error
 		challenge bool
 	}{
 		{name: "public, client_id only", method: "none",
 			creds: func(id, _ string) oauth.ClientCredentials { return public(id) }},
 		{name: "public sends a secret in the body", method: "none",
-			creds:  func(id, _ string) oauth.ClientCredentials { return post(id, "x") },
-			status: 401, code: "invalid_client"},
+			creds: func(id, _ string) oauth.ClientCredentials { return post(id, "x") },
+			code:  "invalid_client"},
 		// An empty client_secret is absent (RFC 6749 §3.1), even when the
 		// adapter set ViaPost.
 		{name: "public sends an empty client_secret", method: "none",
 			creds: func(id, _ string) oauth.ClientCredentials { return post(id, "") }},
 		{name: "confidential sends an empty client_secret", method: "client_secret_post",
-			creds:  func(id, _ string) oauth.ClientCredentials { return post(id, "") },
-			status: 401, code: "invalid_client"},
+			creds: func(id, _ string) oauth.ClientCredentials { return post(id, "") },
+			code:  "invalid_client"},
 		// The adapter leaves ViaPost false for an empty body secret, so
 		// Basic with one is Basic only.
 		{name: "Basic with an empty body client_secret", method: "client_secret_basic",
 			creds: func(id, s string) oauth.ClientCredentials { return basic(id, s) }},
 		{name: "public uses Basic", method: "none",
-			creds:  func(id, _ string) oauth.ClientCredentials { return basic(id, "") },
-			status: 401, code: "invalid_client", challenge: true},
+			creds: func(id, _ string) oauth.ClientCredentials { return basic(id, "") },
+			code:  "invalid_client", challenge: true},
 		{name: "basic client via Basic", method: "client_secret_basic", creds: basic},
 		{name: "basic client via post", method: "client_secret_basic", creds: post},
 		{name: "post client via post", method: "client_secret_post", creds: post},
 		{name: "post client via Basic", method: "client_secret_post", creds: basic},
 		{name: "wrong secret via Basic", method: "client_secret_basic",
-			creds:  func(id, s string) oauth.ClientCredentials { return basic(id, s+"x") },
-			status: 401, code: "invalid_client", challenge: true},
+			creds: func(id, s string) oauth.ClientCredentials { return basic(id, s+"x") },
+			code:  "invalid_client", challenge: true},
 		{name: "wrong secret via post", method: "client_secret_post",
-			creds:  func(id, _ string) oauth.ClientCredentials { return post(id, fixtureID("wrong secret")) },
-			status: 401, code: "invalid_client"},
+			creds: func(id, _ string) oauth.ClientCredentials { return post(id, fixtureID("wrong secret")) },
+			code:  "invalid_client"},
 		{name: "empty secret via Basic", method: "client_secret_basic",
-			creds:  func(id, _ string) oauth.ClientCredentials { return basic(id, "") },
-			status: 401, code: "invalid_client", challenge: true},
+			creds: func(id, _ string) oauth.ClientCredentials { return basic(id, "") },
+			code:  "invalid_client", challenge: true},
 		{name: "confidential sends no secret", method: "client_secret_basic",
-			creds:  func(id, _ string) oauth.ClientCredentials { return public(id) },
-			status: 401, code: "invalid_client"},
+			creds: func(id, _ string) oauth.ClientCredentials { return public(id) },
+			code:  "invalid_client"},
 		{name: "secret via Basic and post at once", method: "client_secret_basic",
 			creds: func(id, s string) oauth.ClientCredentials {
 				return oauth.ClientCredentials{ID: id, Secret: s, ViaBasic: true, ViaPost: true}
 			},
-			status: 400, code: "invalid_request"},
+			code: "invalid_request"},
 		{name: "unknown client", method: "none",
-			creds:  func(string, string) oauth.ClientCredentials { return public(fixtureID("nobody")) },
-			status: 401, code: "invalid_client"},
+			creds: func(string, string) oauth.ClientCredentials { return public(fixtureID("nobody")) },
+			code:  "invalid_client"},
 		{name: "unknown client via Basic", method: "client_secret_basic",
-			creds:  func(_, s string) oauth.ClientCredentials { return basic(fixtureID("nobody"), s) },
-			status: 401, code: "invalid_client", challenge: true},
+			creds: func(_, s string) oauth.ClientCredentials { return basic(fixtureID("nobody"), s) },
+			code:  "invalid_client", challenge: true},
 		{name: "malformed client_id", method: "none",
-			creds:  func(id, _ string) oauth.ClientCredentials { return public(id + "x") },
-			status: 401, code: "invalid_client"},
+			creds: func(id, _ string) oauth.ClientCredentials { return public(id + "x") },
+			code:  "invalid_client"},
 		{name: "no client_id", method: "none",
-			creds:  func(string, string) oauth.ClientCredentials { return public("") },
-			status: 401, code: "invalid_client"},
+			creds: func(string, string) oauth.ClientCredentials { return public("") },
+			code:  "invalid_client"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -192,7 +190,7 @@ func TestTokenClientAuth(t *testing.T) {
 			code := issueCode(t, e, id)
 
 			resp, terr := e.svc.Token(t.Context(), exchangeForm(code), tt.creds(id, secret))
-			if tt.status == 0 {
+			if tt.code == "" {
 				if terr != nil {
 					t.Fatalf("Token = %+v, want success", terr)
 				}
@@ -201,7 +199,7 @@ func TestTokenClientAuth(t *testing.T) {
 				}
 				return
 			}
-			wantTokenError(t, terr, tt.status, tt.code)
+			wantTokenError(t, terr, tt.code)
 			if terr.BasicChallenge != tt.challenge {
 				t.Errorf("BasicChallenge = %v, want %v", terr.BasicChallenge, tt.challenge)
 			}
@@ -214,25 +212,24 @@ func TestTokenClientAuth(t *testing.T) {
 
 func TestTokenGrantType(t *testing.T) {
 	tests := []struct {
-		name   string
-		form   url.Values
-		status int
-		code   string
+		name string
+		form url.Values
+		code string
 	}{
-		{name: "missing", form: url.Values{}, status: 400, code: "invalid_request"},
-		{name: "empty", form: url.Values{"grant_type": {""}}, status: 400, code: "invalid_request"},
+		{name: "missing", form: url.Values{}, code: "invalid_request"},
+		{name: "empty", form: url.Values{"grant_type": {""}}, code: "invalid_request"},
 		{name: "sent twice", form: url.Values{"grant_type": {"authorization_code", "authorization_code"}},
-			status: 400, code: "invalid_request"},
-		{name: "password", form: url.Values{"grant_type": {"password"}}, status: 400, code: "unsupported_grant_type"},
+			code: "invalid_request"},
+		{name: "password", form: url.Values{"grant_type": {"password"}}, code: "unsupported_grant_type"},
 		{name: "client_credentials", form: url.Values{"grant_type": {"client_credentials"}},
-			status: 400, code: "unsupported_grant_type"},
+			code: "unsupported_grant_type"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := newEnv(t)
 			id := registerPublic(t, e, "Test app", authRedirect)
 			_, terr := e.svc.Token(t.Context(), tt.form, public(id))
-			wantTokenError(t, terr, tt.status, tt.code)
+			wantTokenError(t, terr, tt.code)
 		})
 	}
 }
@@ -362,7 +359,7 @@ func TestCodeExchangeHostedDomain(t *testing.T) {
 
 			_, terr := withAllowlist(e, tt.later).Token(t.Context(), exchangeForm(code), public(id))
 			if !tt.ok {
-				wantTokenError(t, terr, 400, "invalid_grant")
+				wantTokenError(t, terr, "invalid_grant")
 				if !codeUsed(t, e, code) {
 					t.Errorf("a failed check left the code unused")
 				}
@@ -455,7 +452,7 @@ func TestCodeExchangeFailedCheckBurnsCode(t *testing.T) {
 				tt.form(form)
 			}
 			_, terr := svc.Token(t.Context(), form, public(id))
-			wantTokenError(t, terr, 400, "invalid_grant")
+			wantTokenError(t, terr, "invalid_grant")
 			if !codeUsed(t, e, code) {
 				t.Errorf("a failed check left the code unused")
 			}
@@ -470,7 +467,7 @@ func TestCodeExchangeFailedCheckBurnsCode(t *testing.T) {
 			}
 
 			_, terr = e.svc.Token(t.Context(), exchangeForm(code), public(id))
-			wantTokenError(t, terr, 400, "invalid_grant")
+			wantTokenError(t, terr, "invalid_grant")
 			if n := e.count(t, "SELECT count(*) FROM oauth_connections"); n != 0 {
 				t.Errorf("connections after a retry = %d, want 0", n)
 			}
@@ -514,7 +511,7 @@ func TestCodeExchangeUnknownCode(t *testing.T) {
 				creds = public(otherID)
 			}
 			_, terr := e.svc.Token(t.Context(), exchangeForm(tt.code(code)), creds)
-			wantTokenError(t, terr, 400, "invalid_grant")
+			wantTokenError(t, terr, "invalid_grant")
 			if codeUsed(t, e, code) {
 				t.Errorf("the code was marked used")
 			}
@@ -558,7 +555,7 @@ func TestCodeExchangeMalformedRequest(t *testing.T) {
 			form := exchangeForm(code)
 			tt.form(form, code)
 			_, terr := e.svc.Token(t.Context(), form, public(id))
-			wantTokenError(t, terr, 400, "invalid_request")
+			wantTokenError(t, terr, "invalid_request")
 			if codeUsed(t, e, code) {
 				t.Errorf("a malformed request used the code")
 			}
@@ -584,7 +581,7 @@ func TestCodeExchangeReuseRevokes(t *testing.T) {
 
 	e.clock.Advance(time.Minute)
 	_, terr := e.svc.Token(t.Context(), exchangeForm(code), public(id))
-	wantTokenError(t, terr, 400, "invalid_grant")
+	wantTokenError(t, terr, "invalid_grant")
 
 	conn, ok, err := e.store.ConnectionByCode(t.Context(), auth.HashToken(code))
 	if err != nil || !ok {
@@ -606,7 +603,7 @@ func TestCodeExchangeReuseRevokes(t *testing.T) {
 	// A third presentation keeps the first revocation time.
 	e.clock.Advance(time.Minute)
 	_, terr = e.svc.Token(t.Context(), exchangeForm(code), public(id))
-	wantTokenError(t, terr, 400, "invalid_grant")
+	wantTokenError(t, terr, "invalid_grant")
 	conn, _, _ = e.store.ConnectionByCode(t.Context(), auth.HashToken(code))
 	if conn.RevokedAt == nil || !conn.RevokedAt.Equal(testNow.Add(time.Minute)) {
 		t.Errorf("RevokedAt after a third try = %v", conn.RevokedAt)
@@ -634,7 +631,7 @@ func TestCodeExchangeRace(t *testing.T) {
 			switch {
 			case terr == nil:
 				ok++
-			case terr.Status == 400 && terr.Code == "invalid_grant":
+			case terr.Code == "invalid_grant":
 				grant++
 			default:
 				t.Errorf("Token error = %+v", terr)
@@ -697,7 +694,7 @@ func TestCodeExchangeReuseStoreError(t *testing.T) {
 		Logger:    slog.New(slog.NewTextHandler(&logs, nil)),
 	})
 	_, terr = svc.Token(t.Context(), exchangeForm(code), public(id))
-	wantTokenError(t, terr, http.StatusInternalServerError, "server_error")
+	wantTokenError(t, terr, "server_error")
 
 	if !codeUsed(t, e, code) {
 		t.Errorf("the code is no longer used")
@@ -746,7 +743,7 @@ func TestTokenStoreError(t *testing.T) {
 			code := issueCode(t, e, id)
 
 			_, terr := svc.Token(t.Context(), exchangeForm(code), public(id))
-			wantTokenError(t, terr, http.StatusInternalServerError, "server_error")
+			wantTokenError(t, terr, "server_error")
 			if codeUsed(t, e, code) {
 				t.Errorf("a failed exchange left the code used")
 			}

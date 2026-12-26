@@ -74,6 +74,15 @@ func assertOAuthError(t *testing.T, resp *http.Response, status int, code string
 	}
 }
 
+// assertRetryAfter fails unless resp carries Retry-After: want, or no
+// Retry-After when want is "" (ADR 0037 decision 6).
+func assertRetryAfter(t *testing.T, resp *http.Response, want string) {
+	t.Helper()
+	if got := resp.Header.Get("Retry-After"); got != want {
+		t.Errorf("status %d: Retry-After = %q, want %q", resp.StatusCode, got, want)
+	}
+}
+
 // assertNoCache fails unless resp carries Pragma: no-cache (RFC 6749 §5.1,
 // ADR 0011 §15).
 func assertNoCache(t *testing.T, resp *http.Response) {

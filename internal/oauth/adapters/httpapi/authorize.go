@@ -27,10 +27,10 @@ const (
 	maxTrackedAddrs = 10_000
 )
 
-// authorize answers GET /oauth/authorize (ADR 0002 §10, ADR 0011 §5–6).
-// Over 30 requests a minute from the client's address it shows the
-// "Too many requests" page with 429 (ADR 0011 §16). Otherwise the domain
-// checks the request:
+// authorize answers GET /oauth/authorize (ADR 0002 §10, ADR 0011 §5–6). Over
+// 30 requests a minute from the client's address it shows the "Too many
+// requests" page with 429 and Retry-After (ADR 0011 §16, ADR 0037 decision
+// 6). Otherwise the domain checks the request:
 //
 //   - a request that cannot be trusted with a redirect shows its page with
 //     400 (ADR 0011 §5.1–3), and so does any later error of a client that
@@ -47,6 +47,7 @@ const (
 // goes to the consent page, which checks the session again.
 func (b *browser) authorize(w http.ResponseWriter, r *http.Request) {
 	if !b.authorizeLimiter.Allow(httpserver.ClientIP(r, b.trustedHeader)) {
+		retryAfter(w, authorizeWindow)
 		render(w, b.log(r), http.StatusTooManyRequests, problemView{Kind: problemTooMany})
 		return
 	}

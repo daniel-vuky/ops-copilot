@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"net/http"
 	"net/url"
 	"time"
 
@@ -70,17 +69,17 @@ func (s *Service) refreshGrant(ctx context.Context, form url.Values, client Clie
 	arrived := s.clock.Now()
 	for _, key := range []string{"refresh_token", "scope", "resource"} {
 		if len(form[key]) > 1 {
-			return TokenResponse{}, tokenError(http.StatusBadRequest, errInvalidRequest, descRepeatedParam)
+			return TokenResponse{}, tokenError(CodeInvalidRequest, descRepeatedParam)
 		}
 	}
 	presented := form.Get("refresh_token")
 	if presented == "" {
-		return TokenResponse{}, tokenError(http.StatusBadRequest, errInvalidRequest, descRefreshMissing)
+		return TokenResponse{}, tokenError(CodeInvalidRequest, descRefreshMissing)
 	}
 	if scope := form.Get("scope"); scope != "" && scope != ScopeDocsRead {
-		return TokenResponse{}, tokenError(http.StatusBadRequest, errInvalidScope, descRefreshScope)
+		return TokenResponse{}, tokenError(CodeInvalidScope, descRefreshScope)
 	}
-	invalidGrant := tokenError(http.StatusBadRequest, errInvalidGrant, descRefreshGrant)
+	invalidGrant := tokenError(CodeInvalidGrant, descRefreshGrant)
 	if !auth.ValidToken(presented) {
 		// No refresh token has this form, so it is unknown.
 		return TokenResponse{}, invalidGrant

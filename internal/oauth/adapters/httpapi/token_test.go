@@ -2,6 +2,7 @@ package httpapi_test
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -269,7 +270,8 @@ func TestTokenRequestRefused(t *testing.T) {
 }
 
 // The token and revocation endpoints each allow 60 requests a minute per
-// client address, then answer 429 as JSON (ADR 0011 §16).
+// client address, then answer 429 as JSON (ADR 0011 §16) with the minute as
+// Retry-After (ADR 0037 decision 6).
 func TestTokenRateLimit(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, func(o *oauthhttp.Options) { o.TrustedIPHeader = "X-Client-IP" })
@@ -280,11 +282,14 @@ func TestTokenRateLimit(t *testing.T) {
 	}
 	for _, path := range []string{tokenPath, revokePath} {
 		for i := range 60 {
-			if resp := e.do(from(path, "192.0.2.1")); resp.StatusCode == http.StatusTooManyRequests {
+			resp := e.do(from(path, "192.0.2.1"))
+			if resp.StatusCode == http.StatusTooManyRequests {
 				t.Fatalf("%s request %d: status = 429", path, i+1)
 			}
+			assertRetryAfter(t, resp, "")
 		}
 		resp := e.do(from(path, "192.0.2.1"))
+		assertRetryAfter(t, resp, "60")
 		assertNoCache(t, resp)
 		assertOAuthError(t, resp, http.StatusTooManyRequests, "too_many_requests")
 		if resp := e.do(from(path, "192.0.2.2")); resp.StatusCode == http.StatusTooManyRequests {
@@ -296,6 +301,34 @@ func TestTokenRateLimit(t *testing.T) {
 		if resp := e.do(from(path, "192.0.2.1")); resp.StatusCode == http.StatusTooManyRequests {
 			t.Errorf("%s next minute: status = 429", path)
 		}
+	}
+}
+
+// A store fault answers 500 server_error with the fixed JSON body at each
+// JSON endpoint: here the store refuses the request's ended context.
+func TestJSONServerError(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	c := e.registerHTTP("none")
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, tt := range []struct {
+		req     *http.Request
+		noCache bool
+	}{
+		{postJSON(registerPath, `{"redirect_uris":["`+loopbackCB+`"]}`), false},
+		{postForm(tokenPath, refreshForm(c.id, "x").Encode(), ""), true},
+		{postForm(revokePath, url.Values{"client_id": {c.id}, "token": {"x"}}.Encode(), ""), true},
+	} {
+		resp := e.do(tt.req.WithContext(ended))
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s: Cache-Control = %q, want no-store", tt.req.URL.Path, got)
+		}
+		if tt.noCache {
+			assertNoCache(t, resp)
+		}
+		assertRetryAfter(t, resp, "")
+		assertOAuthError(t, resp, http.StatusInternalServerError, "server_error")
 	}
 }
 

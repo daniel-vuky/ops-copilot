@@ -6,7 +6,6 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"log/slog"
-	"net/http"
 	"net/url"
 	"time"
 
@@ -60,7 +59,7 @@ type TokenResponse struct {
 func (s *Service) Token(ctx context.Context, form url.Values, creds ClientCredentials) (TokenResponse, *TokenError) {
 	for _, key := range []string{"grant_type", "client_id", "client_secret"} {
 		if len(form[key]) > 1 {
-			return TokenResponse{}, tokenError(http.StatusBadRequest, errInvalidRequest, descRepeatedParam)
+			return TokenResponse{}, tokenError(CodeInvalidRequest, descRepeatedParam)
 		}
 	}
 	client, terr := s.authenticateClient(ctx, creds)
@@ -69,13 +68,13 @@ func (s *Service) Token(ctx context.Context, form url.Values, creds ClientCreden
 	}
 	switch form.Get("grant_type") {
 	case "":
-		return TokenResponse{}, tokenError(http.StatusBadRequest, errInvalidRequest, descGrantTypeMissing)
+		return TokenResponse{}, tokenError(CodeInvalidRequest, descGrantTypeMissing)
 	case grantAuthorizationCode:
 		return s.exchangeCode(ctx, form, client)
 	case grantRefreshToken:
 		return s.refreshGrant(ctx, form, client)
 	default:
-		return TokenResponse{}, tokenError(http.StatusBadRequest, errUnsupportedGrantType, descGrantType)
+		return TokenResponse{}, tokenError(CodeUnsupportedGrantType, descGrantType)
 	}
 }
 
@@ -113,14 +112,14 @@ func (s *Service) Token(ctx context.Context, form url.Values, creds ClientCreden
 func (s *Service) exchangeCode(ctx context.Context, form url.Values, client Client) (TokenResponse, *TokenError) {
 	for _, key := range []string{"code", "redirect_uri", "code_verifier", "resource"} {
 		if len(form[key]) > 1 {
-			return TokenResponse{}, tokenError(http.StatusBadRequest, errInvalidRequest, descRepeatedParam)
+			return TokenResponse{}, tokenError(CodeInvalidRequest, descRepeatedParam)
 		}
 	}
 	code := form.Get("code")
 	if code == "" {
-		return TokenResponse{}, tokenError(http.StatusBadRequest, errInvalidRequest, descCodeMissing)
+		return TokenResponse{}, tokenError(CodeInvalidRequest, descCodeMissing)
 	}
-	invalidGrant := tokenError(http.StatusBadRequest, errInvalidGrant, descGrant)
+	invalidGrant := tokenError(CodeInvalidGrant, descGrant)
 	if !auth.ValidToken(code) {
 		// No code has this form, so it is unknown.
 		return TokenResponse{}, invalidGrant
@@ -292,7 +291,7 @@ func verifierMatches(verifier, challenge string) bool {
 // under op (logFault), and returns the server error.
 func (s *Service) tokenFailed(ctx context.Context, op string, err error) (TokenResponse, *TokenError) {
 	s.logFault(ctx, "oauth: token: "+op, err)
-	return TokenResponse{}, tokenError(http.StatusInternalServerError, errServerError, descTokenServerError)
+	return TokenResponse{}, tokenError(CodeServerError, descTokenServerError)
 }
 
 // logFault logs err, a store fault or an ended wait met while answering a

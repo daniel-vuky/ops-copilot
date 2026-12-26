@@ -2,7 +2,6 @@ package oauth
 
 import (
 	"context"
-	"net/http"
 
 	"github.com/daniel-vuky/ops-copilot/internal/auth"
 )
@@ -41,7 +40,7 @@ func (s *Service) Revoke(ctx context.Context, token string, creds ClientCredenti
 		return terr
 	}
 	if token == "" {
-		return tokenError(http.StatusBadRequest, errInvalidRequest, descRevokeTokenMissing)
+		return tokenError(CodeInvalidRequest, descRevokeTokenMissing)
 	}
 	if !auth.ValidToken(token) {
 		// No token has this form, so it is unknown.
@@ -50,7 +49,7 @@ func (s *Service) Revoke(ctx context.Context, token string, creds ClientCredenti
 	hash := auth.HashToken(token)
 	failed := func(err error) *TokenError {
 		s.logFault(ctx, "oauth: revoke", err)
-		return tokenError(http.StatusInternalServerError, errServerError, descTokenServerError)
+		return tokenError(CodeServerError, descTokenServerError)
 	}
 	known, err := s.knownToken(ctx, hash, client, "")
 	if err != nil {

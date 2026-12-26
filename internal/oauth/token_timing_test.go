@@ -139,7 +139,7 @@ func TestTimesOfTheTransaction(t *testing.T) {
 		e.clock.Advance(10*time.Minute - time.Second)
 		tx.wait = wait
 		_, terr := e.svc.Token(t.Context(), exchangeForm(code), public(id))
-		wantTokenError(t, terr, 400, "invalid_grant")
+		wantTokenError(t, terr, "invalid_grant")
 	})
 
 	t.Run("a refresh token that expires during the wait", func(t *testing.T) {
@@ -148,7 +148,7 @@ func TestTimesOfTheTransaction(t *testing.T) {
 		e.clock.Advance(30*24*time.Hour - time.Second)
 		tx.wait = wait
 		_, terr := e.svc.Token(t.Context(), refreshForm(first.RefreshToken), public(id))
-		wantTokenError(t, terr, 400, "invalid_grant")
+		wantTokenError(t, terr, "invalid_grant")
 		wantRotated(t, e, first.RefreshToken, false)
 	})
 }
@@ -187,7 +187,7 @@ func TestRefreshRetryJudgedByArrival(t *testing.T) {
 					t.Errorf("retry got another answer than the pair (error %+v)", terr)
 				}
 			} else {
-				wantTokenError(t, terr, 400, "invalid_grant")
+				wantTokenError(t, terr, "invalid_grant")
 			}
 			if n := revokedConnections(t, e); (n == 1) != tt.revoked {
 				t.Errorf("revoked connections = %d, want revoked %v", n, tt.revoked)
@@ -233,7 +233,7 @@ func TestCodeReuseAfterCleanup(t *testing.T) {
 	refresh(t, e.svc, id, first.RefreshToken)
 
 	_, terr = e.svc.Token(t.Context(), exchangeForm(code), public(stranger))
-	wantTokenError(t, terr, 400, "invalid_grant")
+	wantTokenError(t, terr, "invalid_grant")
 	if n := revokedConnections(t, e); n != 0 {
 		t.Fatalf("another client revoked %d connections", n)
 	}
@@ -242,7 +242,7 @@ func TestCodeReuseAfterCleanup(t *testing.T) {
 	}
 
 	_, terr = e.svc.Token(t.Context(), exchangeForm(code), public(id))
-	wantTokenError(t, terr, 400, "invalid_grant")
+	wantTokenError(t, terr, "invalid_grant")
 	conn, found, err := e.store.ConnectionByCode(t.Context(), auth.HashToken(code))
 	if err != nil || !found || conn.RevokedAt == nil || !conn.RevokedAt.Equal(e.clock.Now()) {
 		t.Errorf("connection = %+v (%v, %v), want it revoked now", conn, found, err)
@@ -291,7 +291,7 @@ func TestUnknownTakesNoWriter(t *testing.T) {
 	} {
 		tx.writes = 0
 		_, terr := e.svc.Token(t.Context(), tt.form, public(tt.as))
-		wantTokenError(t, terr, 400, "invalid_grant")
+		wantTokenError(t, terr, "invalid_grant")
 		if tx.writes != 0 {
 			t.Errorf("%s: %d write transactions, want 0", tt.name, tx.writes)
 		}
@@ -422,7 +422,7 @@ func TestTransactionDecides(t *testing.T) {
 
 	for _, form := range []url.Values{exchangeForm(code), exchangeForm(oldCode), refreshForm(pair.RefreshToken)} {
 		_, terr := svc.Token(t.Context(), form, public(stranger))
-		wantTokenError(t, terr, 400, "invalid_grant")
+		wantTokenError(t, terr, "invalid_grant")
 	}
 	if terr := svc.Revoke(t.Context(), pair.RefreshToken, public(stranger)); terr != nil {
 		t.Errorf("Revoke = %+v, want success", terr)
@@ -485,7 +485,7 @@ func TestLookupFailure(t *testing.T) {
 					Allowlist: auth.NewAllowlist([]string{"ana@example.test"}, nil, nil),
 					Logger:    slog.New(slog.NewTextHandler(&logs, nil)),
 				})
-				wantTokenError(t, tt.call(svc), 500, "server_error")
+				wantTokenError(t, tt.call(svc), "server_error")
 				if !strings.Contains(logs.String(), "disk on fire") || !strings.Contains(logs.String(), "level=ERROR") {
 					t.Errorf("logs %q do not record the store error at error level", logs.String())
 				}

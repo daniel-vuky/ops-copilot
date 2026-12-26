@@ -3,7 +3,6 @@ package oauth
 import (
 	"context"
 	"crypto/subtle"
-	"net/http"
 
 	"github.com/daniel-vuky/ops-copilot/internal/auth"
 )
@@ -29,23 +28,29 @@ type ClientCredentials struct {
 }
 
 // The error codes of the token and revocation endpoints (RFC 6749 §5.2,
-// RFC 7009 §2.2.1). errInvalidRequest is shared with Authorize.
+// RFC 7009 §2.2.1). A TokenError's Code is one of them or CodeServerError;
+// the HTTP adapter maps each to its status. Authorize redirects with
+// CodeInvalidRequest and CodeInvalidScope too (RFC 6749 §4.1.2.1).
 const (
-	errInvalidClient        = "invalid_client"
-	errInvalidGrant         = "invalid_grant"
-	errUnsupportedGrantType = "unsupported_grant_type"
-	// errServerError is not an RFC 6749 §5.2 code; the adapter answers it
-	// with 500, as RFC 6749 §4.1.2.1 names it.
-	errServerError = "server_error"
+	// CodeInvalidRequest: a parameter is missing or repeated, or the client
+	// used two authentication methods.
+	CodeInvalidRequest = "invalid_request"
+	// CodeInvalidClient: the client is unknown or failed to authenticate.
+	CodeInvalidClient = "invalid_client"
+	// CodeInvalidGrant: the code or refresh token is refused.
+	CodeInvalidGrant = "invalid_grant"
+	// CodeInvalidScope: the scope asked for is not one the client may have.
+	CodeInvalidScope = "invalid_scope"
+	// CodeUnsupportedGrantType: grant_type is neither authorization_code nor
+	// refresh_token.
+	CodeUnsupportedGrantType = "unsupported_grant_type"
 )
 
 // TokenError is a refused or failed token or revocation request (RFC 6749
 // §5.2). Description is a fixed string that never echoes the request (ADR
 // 0011 §17).
 type TokenError struct {
-	// Status is the HTTP status: 401 for invalid_client, 500 for
-	// server_error, else 400.
-	Status      int    `json:"-"`
+	// Code is one of the codes above, or CodeServerError.
 	Code        string `json:"error"`
 	Description string `json:"error_description"`
 	// BasicChallenge asks the adapter to send WWW-Authenticate: Basic with
@@ -70,8 +75,8 @@ const (
 	descTokenServerError = "the request could not be completed"
 )
 
-func tokenError(status int, code, desc string) *TokenError {
-	return &TokenError{Status: status, Code: code, Description: desc}
+func tokenError(code, desc string) *TokenError {
+	return &TokenError{Code: code, Description: desc}
 }
 
 // authenticateClient authenticates the client of a token or revocation
@@ -97,10 +102,10 @@ func tokenError(status int, code, desc string) *TokenError {
 func (s *Service) authenticateClient(ctx context.Context, creds ClientCredentials) (Client, *TokenError) {
 	creds = normaliseCredentials(creds)
 	if creds.ViaBasic && creds.ViaPost {
-		return Client{}, tokenError(http.StatusBadRequest, errInvalidRequest, descTwoAuthMethods)
+		return Client{}, tokenError(CodeInvalidRequest, descTwoAuthMethods)
 	}
 	refuse := func() (Client, *TokenError) {
-		terr := tokenError(http.StatusUnauthorized, errInvalidClient, descClientAuth)
+		terr := tokenError(CodeInvalidClient, descClientAuth)
 		terr.BasicChallenge = creds.ViaBasic
 		return Client{}, terr
 	}
@@ -110,7 +115,7 @@ func (s *Service) authenticateClient(ctx context.Context, creds ClientCredential
 	client, found, err := s.repo.ClientByID(ctx, creds.ID)
 	if err != nil {
 		s.logFault(ctx, "oauth: client auth: read client", err)
-		return Client{}, tokenError(http.StatusInternalServerError, errServerError, descTokenServerError)
+		return Client{}, tokenError(CodeServerError, descTokenServerError)
 	}
 	if !found {
 		return refuse()

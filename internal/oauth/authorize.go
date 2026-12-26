@@ -23,12 +23,8 @@ const (
 
 // The error codes an authorization request redirects with (RFC 6749
 // §4.1.2.1, ADR 0011 §5.4) when its client has completed an authorization
-// (ADR 0034 §1).
-const (
-	errUnsupportedResponseType = "unsupported_response_type"
-	errInvalidRequest          = "invalid_request"
-	errInvalidScope            = "invalid_scope"
-)
+// (ADR 0034 §1), beside CodeInvalidRequest and CodeInvalidScope.
+const errUnsupportedResponseType = "unsupported_response_type"
 
 // PageKind names a page the server shows instead of redirecting to the
 // client: a request that cannot be trusted with a redirect (ADR 0011 §5,
@@ -172,14 +168,14 @@ func (s *Service) Authorize(ctx context.Context, rawQuery string) AuthorizeOutco
 	}
 	challenges := q["code_challenge"]
 	if len(challenges) != 1 || !validChallenge(challenges[0]) || !single(q, "code_challenge_method", methodS256) {
-		return fail(errInvalidRequest)
+		return fail(CodeInvalidRequest)
 	}
 	if _, sent := q["resource"]; sent && !single(q, "resource", s.Resource()) {
-		return fail(errInvalidRequest)
+		return fail(CodeInvalidRequest)
 	}
 	_, scopeSent := q["scope"]
 	if scopeSent && !single(q, "scope", "") && !single(q, "scope", ScopeDocsRead) {
-		return fail(errInvalidScope)
+		return fail(CodeInvalidScope)
 	}
 
 	id, err := auth.NewToken()

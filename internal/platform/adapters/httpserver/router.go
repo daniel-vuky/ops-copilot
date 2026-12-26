@@ -99,7 +99,7 @@ func NewRouter(logger *slog.Logger, ready *Readiness, ui, api, mcp http.Handler)
 
 	return &Router{
 		mux:     mux,
-		handler: requestID(logger, securityHeaders(apiNoStore(accessLog(recoverPanic(hooksGate(mux)))))),
+		handler: requestID(logger, securityHeaders(noStorePaths(accessLog(recoverPanic(hooksGate(mux)))))),
 	}
 }
 
@@ -169,6 +169,22 @@ func cleanPatternPath(pattern string) (string, bool) {
 // isAPIPath reports whether the cleaned path p is /api or under /api/.
 func isAPIPath(p string) bool {
 	return p == "/api" || strings.HasPrefix(p, "/api/")
+}
+
+// isNoStorePath reports whether the mux takes the escaped path of a request
+// with method to be /api, /oauth or /.well-known, or under one of them. Like
+// the mux it cleans the path while it is still escaped, unless the method is
+// CONNECT, then unescapes the segment. So /oauth/..%2fx is under /oauth and
+// /oauth/../x is not.
+func isNoStorePath(method, escaped string) bool {
+	if method != http.MethodConnect {
+		escaped = cleanPath(escaped)
+	}
+	first, _, _ := strings.Cut(strings.TrimPrefix(escaped, "/"), "/")
+	if u, err := url.PathUnescape(first); err == nil {
+		first = u
+	}
+	return first == "api" || first == "oauth" || first == ".well-known"
 }
 
 // notFound answers a machine-facing path that has no handler.

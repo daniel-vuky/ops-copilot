@@ -224,6 +224,12 @@ func run(ctx context.Context, args []string, getenv func(string) string,
 		// admin-only route until ADMIN_EMAILS lists someone.
 		logger.LogAttrs(ctx, slog.LevelWarn, "no admins configured")
 	}
+	if cfg.TrustedIPHeader == "" {
+		// Allowed: without a proxy the peer address is the client's (ADR
+		// 0037 decision 8).
+		logger.LogAttrs(ctx, slog.LevelWarn,
+			"TRUSTED_IP_HEADER is not set: behind a proxy, all clients share one rate limit")
+	}
 
 	db, err := sqlite.Open(ctx, sqlite.Options{Dir: cfg.DataDir, Logger: logger})
 	if err != nil {

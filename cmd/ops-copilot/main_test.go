@@ -885,6 +885,53 @@ func TestRunWarnsWithoutAdmins(t *testing.T) {
 	}
 }
 
+// TestRunWarnsWithoutTrustedIPHeader checks that run warns once at start
+// when TRUSTED_IP_HEADER is empty (ADR 0037 decision 8), and stays quiet
+// when it names a header.
+func TestRunWarnsWithoutTrustedIPHeader(t *testing.T) {
+	const msg = "TRUSTED_IP_HEADER is not set: behind a proxy, all clients share one rate limit"
+	for _, tt := range []struct {
+		name   string
+		header string
+		want   int
+	}{
+		{"no header", "", 1},
+		{"a header", "X-Real-IP", 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			keepDefaultLogger(t)
+			env := envOf(map[string]string{
+				"PUBLIC_URL":           "https://ops.example.test",
+				"GOOGLE_CLIENT_ID":     "123-abc.apps.googleusercontent.example",
+				"GOOGLE_CLIENT_SECRET": "example-client-secret-value",
+				"ALLOWED_EMAILS":       "owner@example.com",
+				"ADMIN_EMAILS":         "owner@example.com",
+				"TRUSTED_IP_HEADER":    tt.header,
+				"LISTEN_ADDR":          freeAddr(t),
+				"DATA_DIR":             t.TempDir(),
+			})
+
+			code, stdout, stderr := serveUntilHealthy(t, env)
+			if code != 0 {
+				t.Errorf("run() = %d, want 0 (stderr %q)", code, stderr.String())
+			}
+			got := 0
+			for _, l := range jsonLines(t, stdout) {
+				if l["msg"] != msg {
+					continue
+				}
+				got++
+				if l["level"] != "WARN" {
+					t.Errorf("level = %v, want WARN", l["level"])
+				}
+			}
+			if got != tt.want {
+				t.Errorf("%q logged %d times, want %d; stdout %q", msg, got, tt.want, stdout.String())
+			}
+		})
+	}
+}
+
 // TestRunExtract checks that "extract" is dispatched before the
 // configuration is read, raises oom_score_adj and runs the extractor on
 // stdin.

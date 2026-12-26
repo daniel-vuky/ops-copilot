@@ -3,7 +3,6 @@ package oauth_test
 import (
 	"bytes"
 	"log/slog"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -53,7 +52,7 @@ func TestRevoke(t *testing.T) {
 			// token refreshes no more.
 			for _, v := range []string{first.RefreshToken, second.RefreshToken} {
 				_, terr := e.svc.Token(t.Context(), refreshForm(v), public(id))
-				wantTokenError(t, terr, 400, "invalid_grant")
+				wantTokenError(t, terr, "invalid_grant")
 			}
 			refresh(t, e.svc, id, other.RefreshToken)
 
@@ -129,28 +128,27 @@ func TestRevokeRefused(t *testing.T) {
 		name      string
 		token     func(p oauth.TokenResponse) string
 		creds     func(id string) oauth.ClientCredentials
-		status    int
 		code      string
 		challenge bool
 	}{
 		{name: "no token", token: func(oauth.TokenResponse) string { return "" },
-			creds: public, status: 400, code: "invalid_request"},
+			creds: public, code: "invalid_request"},
 		{name: "unknown client", token: func(p oauth.TokenResponse) string { return p.AccessToken },
-			creds:  func(string) oauth.ClientCredentials { return public(fixtureID("nobody")) },
-			status: 401, code: "invalid_client"},
+			creds: func(string) oauth.ClientCredentials { return public(fixtureID("nobody")) },
+			code:  "invalid_client"},
 		{name: "public client with Basic", token: func(p oauth.TokenResponse) string { return p.AccessToken },
-			creds:  func(id string) oauth.ClientCredentials { return oauth.ClientCredentials{ID: id, ViaBasic: true} },
-			status: 401, code: "invalid_client", challenge: true},
+			creds: func(id string) oauth.ClientCredentials { return oauth.ClientCredentials{ID: id, ViaBasic: true} },
+			code:  "invalid_client", challenge: true},
 		{name: "no client_id", token: func(p oauth.TokenResponse) string { return p.AccessToken },
-			creds:  func(string) oauth.ClientCredentials { return public("") },
-			status: 401, code: "invalid_client"},
+			creds: func(string) oauth.ClientCredentials { return public("") },
+			code:  "invalid_client"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := newEnv(t)
 			id, pair := connect(t, e)
 			terr := e.svc.Revoke(t.Context(), tt.token(pair), tt.creds(id))
-			wantTokenError(t, terr, tt.status, tt.code)
+			wantTokenError(t, terr, tt.code)
 			if terr != nil && terr.BasicChallenge != tt.challenge {
 				t.Errorf("BasicChallenge = %v, want %v", terr.BasicChallenge, tt.challenge)
 			}
@@ -178,7 +176,7 @@ func TestRevokeStoreError(t *testing.T) {
 				Logger:    slog.New(slog.NewTextHandler(&logs, nil)),
 			})
 			terr := svc.Revoke(t.Context(), pair.RefreshToken, public(id))
-			wantTokenError(t, terr, http.StatusInternalServerError, "server_error")
+			wantTokenError(t, terr, "server_error")
 			if n := revokedConnections(t, e); n != 0 {
 				t.Errorf("revoked connections = %d, want 0", n)
 			}

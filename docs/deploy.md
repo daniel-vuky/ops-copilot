@@ -177,7 +177,7 @@ If the proxy runs on another machine or in a container, it cannot reach `127.0.0
 
 ### TRUSTED_IP_HEADER
 
-Ops Copilot limits how often one address may try to sign in or connect. Behind a proxy every request comes from the proxy's address, so without this setting all people share one limit, and one busy caller can lock everybody out.
+Ops Copilot limits how often one address may try to sign in or connect. Behind a proxy every request comes from the proxy's address, so without this setting all people share one limit, and one busy caller can lock everybody out. While it is empty, Ops Copilot logs a warning at each start; without a proxy you can ignore it.
 
 Set it to the name of the header in which your proxy sends the client's address, such as `CF-Connecting-IP` behind a Cloudflare Tunnel. Two rules:
 

@@ -244,7 +244,8 @@ func TestAuthorizeErrorsOfUnprovenClientShowPage(t *testing.T) {
 }
 
 // GET /oauth/authorize allows 30 requests a minute per client address,
-// then shows the 429 page (ADR 0011 §16).
+// then shows the 429 page (ADR 0011 §16) with the minute as Retry-After (ADR
+// 0037 decision 6).
 func TestAuthorizeRateLimit(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, func(o *oauthhttp.Options) { o.TrustedIPHeader = "X-Client-IP" })
@@ -257,11 +258,14 @@ func TestAuthorizeRateLimit(t *testing.T) {
 	}
 
 	for i := range 30 {
-		if resp := e.do(from("192.0.2.1")); resp.StatusCode != http.StatusFound {
+		resp := e.do(from("192.0.2.1"))
+		if resp.StatusCode != http.StatusFound {
 			t.Fatalf("request %d: status = %d, want 302", i+1, resp.StatusCode)
 		}
+		assertRetryAfter(t, resp, "")
 	}
 	resp := e.do(from("192.0.2.1"))
+	assertRetryAfter(t, resp, "60")
 	assertPage(t, resp, http.StatusTooManyRequests, headTooMany)
 	if loc := resp.Header.Get("Location"); loc != "" {
 		t.Errorf("Location = %q, want none", loc)

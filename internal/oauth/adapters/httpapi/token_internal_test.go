@@ -50,17 +50,37 @@ func TestClientCredentials(t *testing.T) {
 			form: url.Values{"client_id": {"id"}}, want: oauth.ClientCredentials{ID: "id"}},
 	}
 	for _, tt := range tests {
-		got, terr := clientCredentials(tt.header, tt.form)
+		got, ref := clientCredentials(tt.header, tt.form)
 		if tt.status != 0 {
-			if terr == nil || terr.Status != tt.status {
-				t.Errorf("%s: error = %+v, want status %d", tt.name, terr, tt.status)
-			} else if tt.status == http.StatusUnauthorized && !terr.BasicChallenge {
+			if ref == nil || ref.status != tt.status {
+				t.Errorf("%s: error = %+v, want status %d", tt.name, ref, tt.status)
+			} else if tt.status == http.StatusUnauthorized && !ref.basic {
 				t.Errorf("%s: no Basic challenge", tt.name)
 			}
 			continue
 		}
-		if terr != nil || got != tt.want {
-			t.Errorf("%s: = %+v, %+v; want %+v", tt.name, got, terr, tt.want)
+		if ref != nil || got != tt.want {
+			t.Errorf("%s: = %+v, %+v; want %+v", tt.name, got, ref, tt.want)
+		}
+	}
+}
+
+// statusOf gives each error code of the domain the status that RFC 6749
+// §5.2 and RFC 7591 §3.2.2 name for it.
+func TestStatusOf(t *testing.T) {
+	t.Parallel()
+	for code, want := range map[string]int{
+		oauth.CodeInvalidRequest:        http.StatusBadRequest,
+		oauth.CodeInvalidClient:         http.StatusUnauthorized,
+		oauth.CodeInvalidGrant:          http.StatusBadRequest,
+		oauth.CodeInvalidScope:          http.StatusBadRequest,
+		oauth.CodeUnsupportedGrantType:  http.StatusBadRequest,
+		oauth.CodeInvalidRedirectURI:    http.StatusBadRequest,
+		oauth.CodeInvalidClientMetadata: http.StatusBadRequest,
+		oauth.CodeServerError:           http.StatusInternalServerError,
+	} {
+		if got := statusOf(code); got != want {
+			t.Errorf("statusOf(%q) = %d, want %d", code, got, want)
 		}
 	}
 }

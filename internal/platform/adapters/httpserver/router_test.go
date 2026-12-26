@@ -244,7 +244,9 @@ func TestHandleRefusesAPIPatterns(t *testing.T) {
 	}
 }
 
-func TestAPINoStore(t *testing.T) {
+// Every answer the router makes itself under /api, /oauth and /.well-known
+// carries Cache-Control: no-store (ADR 0007 §6, ADR 0037 decision 7).
+func TestNoStore(t *testing.T) {
 	t.Parallel()
 
 	r, _ := newTestRouter(t, true, nil)
@@ -265,9 +267,26 @@ func TestAPINoStore(t *testing.T) {
 		{"mounted api", "/api/x", mounted, http.StatusOK, true},
 		{"mounted bare /api redirect", "/api", mounted, http.StatusTemporaryRedirect, true},
 		{"redirect out of /api", "/api/../x", r, http.StatusTemporaryRedirect, false},
-		{"oauth JSON 404", "/oauth/x", r, http.StatusNotFound, false},
+		{"bare /oauth redirect", "/oauth", r, http.StatusTemporaryRedirect, true},
+		{"oauth path-cleaning redirect", "/oauth//token", r, http.StatusTemporaryRedirect, true},
+		{"oauth JSON 404", "/oauth/x", r, http.StatusNotFound, true},
+		{"redirect out of /oauth", "/oauth/../x", r, http.StatusTemporaryRedirect, false},
+		{"bare /.well-known redirect", "/.well-known", r, http.StatusTemporaryRedirect, true},
+		{"well-known dot-segment redirect", "/.well-known/./x", r, http.StatusTemporaryRedirect, true},
+		{"well-known JSON 404", "/.well-known/x", r, http.StatusNotFound, true},
+		// The mux routes on the escaped path, so these stay under the prefix.
+		{"escaped slash under /oauth", "/oauth/..%2fx", r, http.StatusNotFound, true},
+		{"escaped dots under /oauth", "/oauth/%2e%2e/x", r, http.StatusNotFound, true},
+		{"escaped dots redirect", "/oauth/%2e%2e//x", r, http.StatusTemporaryRedirect, true},
+		{"escaped dots under /.well-known", "/.well-known/%2e%2e/x", r, http.StatusNotFound, true},
+		{"escaped dots under /api", "/api/%2e%2e/x", r, http.StatusNotFound, true},
+		{"escaped letter in the prefix", "/%6fauth/x", r, http.StatusNotFound, true},
+		{"escaped slash after oauth", "/oauth%2fx", r, http.StatusOK, false},
+		{"escaped slash before oauth", "/x/..%2foauth/x", r, http.StatusOK, false},
 		{"UI", "/", r, http.StatusOK, false},
 		{"UI look-alike", "/apix", r, http.StatusOK, false},
+		{"oauth look-alike", "/oauthx", r, http.StatusOK, false},
+		{"well-known look-alike", "/.well-knownx", r, http.StatusOK, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -282,7 +301,29 @@ func TestAPINoStore(t *testing.T) {
 				t.Errorf("Cache-Control = %q, want no-store", got)
 			}
 			if !tt.wantNoStore && got == "no-store" {
-				t.Errorf("Cache-Control = no-store on a path outside /api")
+				t.Errorf("Cache-Control = no-store on a path outside /api, /oauth and /.well-known")
+			}
+		})
+	}
+
+	// The mux does not clean the path of a CONNECT request.
+	for _, tt := range []struct {
+		target      string
+		wantStatus  int
+		wantNoStore bool
+	}{
+		{"/oauth/../x", http.StatusNotFound, true},
+		{"/a/../oauth/x", http.StatusMethodNotAllowed, false},
+	} {
+		t.Run("CONNECT "+tt.target, func(t *testing.T) {
+			t.Parallel()
+
+			rec := serve(r, http.MethodConnect, tt.target, nil)
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tt.wantStatus)
+			}
+			if got := rec.Header().Get("Cache-Control") == "no-store"; got != tt.wantNoStore {
+				t.Errorf("no-store = %v, want %v", got, tt.wantNoStore)
 			}
 		})
 	}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -244,12 +243,12 @@ func TestRegisterMetadataRefused(t *testing.T) {
 	}
 }
 
-// checkRefusal checks what every refusal shares: a 400, a fixed
+// checkRefusal checks what every refusal shares: a client error, a fixed
 // description that echoes none of the input, and nothing stored.
 func checkRefusal(t *testing.T, e *env, rerr *oauth.RegistrationError, input ...string) {
 	t.Helper()
-	if rerr.Status() != http.StatusBadRequest {
-		t.Errorf("Status() = %d, want 400", rerr.Status())
+	if rerr.Code == oauth.CodeServerError {
+		t.Errorf("Code = %q, want a refusal", rerr.Code)
 	}
 	if rerr.Description == "" {
 		t.Error("Description is empty")
@@ -509,8 +508,8 @@ func TestRegisterServerError(t *testing.T) {
 	if rerr == nil {
 		t.Fatal("Register succeeded with a cancelled context")
 	}
-	if rerr.Code != oauth.CodeServerError || rerr.Status() != http.StatusInternalServerError {
-		t.Errorf("got %q, %d; want %q, 500", rerr.Code, rerr.Status(), oauth.CodeServerError)
+	if rerr.Code != oauth.CodeServerError {
+		t.Errorf("Code = %q, want %q", rerr.Code, oauth.CodeServerError)
 	}
 }
 
