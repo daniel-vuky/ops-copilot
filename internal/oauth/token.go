@@ -6,7 +6,6 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"log/slog"
-	"net/http"
 	"net/url"
 	"time"
 
@@ -60,7 +59,7 @@ type TokenResponse struct {
 func (s *Service) Token(ctx context.Context, form url.Values, creds ClientCredentials) (TokenResponse, *TokenError) {
 	for _, key := range []string{"grant_type", "client_id", "client_secret"} {
 		if len(form[key]) > 1 {
-			return TokenResponse{}, tokenError(http.StatusBadRequest, errInvalidRequest, descRepeatedParam)
+			return TokenResponse{}, tokenError(CodeInvalidRequest, descRepeatedParam)
 		}
 	}
 	client, terr := s.authenticateClient(ctx, creds)
@@ -69,13 +68,13 @@ func (s *Service) Token(ctx context.Context, form url.Values, creds ClientCreden
 	}
 	switch form.Get("grant_type") {
 	case "":
-		return TokenResponse{}, tokenError(http.StatusBadRequest, errInvalidRequest, descGrantTypeMissing)
+		return TokenResponse{}, tokenError(CodeInvalidRequest, descGrantTypeMissing)
 	case grantAuthorizationCode:
 		return s.exchangeCode(ctx, form, client)
 	case grantRefreshToken:
 		return s.refreshGrant(ctx, form, client)
 	default:
-		return TokenResponse{}, tokenError(http.StatusBadRequest, errUnsupportedGrantType, descGrantType)
+		return TokenResponse{}, tokenError(CodeUnsupportedGrantType, descGrantType)
 	}
 }
 
@@ -84,9 +83,13 @@ func (s *Service) Token(ctx context.Context, form url.Values, creds ClientCreden
 //
 //   - A missing code, or code, redirect_uri, code_verifier or resource
 //     sent more than once, answers invalid_request and changes nothing.
-//   - Then, in one write transaction: an unknown code, or a code of
-//     another client, answers invalid_grant and changes nothing, so the
-//     code stays unused.
+//   - An unknown code, or a code of another client, answers invalid_grant
+//     and changes nothing, so the code stays unused. It is found out on the
+//     readers first (knownCode), without a write transaction (ADR 0037 §4).
+//   - The rest is one write transaction, whose times all come from one
+//     clock reading inside it (ADR 0037 §2). A code whose row cleanup has
+//     deleted, but from which a connection of this client was made, was
+//     used already: that connection is revoked, as below (ADR 0037 §3).
 //   - The code is marked used only if it was unused. If it was used
 //     already, the connection made from it is revoked (revokeConnection),
 //     the transaction commits, and the answer is invalid_grant (ADR 0002
@@ -109,16 +112,24 @@ func (s *Service) Token(ctx context.Context, form url.Values, creds ClientCreden
 func (s *Service) exchangeCode(ctx context.Context, form url.Values, client Client) (TokenResponse, *TokenError) {
 	for _, key := range []string{"code", "redirect_uri", "code_verifier", "resource"} {
 		if len(form[key]) > 1 {
-			return TokenResponse{}, tokenError(http.StatusBadRequest, errInvalidRequest, descRepeatedParam)
+			return TokenResponse{}, tokenError(CodeInvalidRequest, descRepeatedParam)
 		}
 	}
 	code := form.Get("code")
 	if code == "" {
-		return TokenResponse{}, tokenError(http.StatusBadRequest, errInvalidRequest, descCodeMissing)
+		return TokenResponse{}, tokenError(CodeInvalidRequest, descCodeMissing)
 	}
-	invalidGrant := tokenError(http.StatusBadRequest, errInvalidGrant, descGrant)
+	invalidGrant := tokenError(CodeInvalidGrant, descGrant)
 	if !auth.ValidToken(code) {
 		// No code has this form, so it is unknown.
+		return TokenResponse{}, invalidGrant
+	}
+	hash := auth.HashToken(code)
+	known, err := s.knownCode(ctx, hash, client)
+	if err != nil {
+		return s.tokenFailed(ctx, "look up code", err)
+	}
+	if !known {
 		return TokenResponse{}, invalidGrant
 	}
 	access, err := auth.NewToken()
@@ -130,17 +141,20 @@ func (s *Service) exchangeCode(ctx context.Context, form url.Values, client Clie
 		return s.tokenFailed(ctx, "new refresh token", err)
 	}
 
-	hash := auth.HashToken(code)
-	now := s.clock.Now()
 	var resp TokenResponse
 	var terr *TokenError
 	err = s.tx.Write(ctx, func(ctx context.Context) error {
+		now := s.clock.Now()
 		resp, terr = TokenResponse{}, nil
 		c, found, err := s.repo.CodeByHash(ctx, hash)
 		if err != nil {
 			return err
 		}
-		if !found || c.ClientRowID != client.RowID {
+		if !found {
+			terr = invalidGrant
+			return s.revokeReusedCode(ctx, hash, client, now)
+		}
+		if c.ClientRowID != client.RowID {
 			terr = invalidGrant
 			return nil
 		}
@@ -150,7 +164,7 @@ func (s *Service) exchangeCode(ctx context.Context, form url.Values, client Clie
 		}
 		if !used {
 			terr = invalidGrant
-			return s.revokeReusedCode(ctx, hash, now)
+			return s.revokeReusedCode(ctx, hash, client, now)
 		}
 		if !s.codeGrantHolds(c, now, form) {
 			terr = invalidGrant
@@ -201,11 +215,33 @@ func (s *Service) exchangeCode(ctx context.Context, form url.Values, client Clie
 	return resp, terr
 }
 
-// revokeReusedCode revokes the connection made from the code of hash at
-// at, if one was made (ADR 0011 §11). It runs in the exchange's Write.
-func (s *Service) revokeReusedCode(ctx context.Context, hash []byte, at time.Time) error {
+// knownCode reports whether hash names a code that client may present: a
+// code issued to client, used, expired or not, or one that cleanup has
+// deleted but from which a connection of client was made. It reads on the
+// reader connections, so that a made-up or foreign code does not take the
+// writer (ADR 0037 §4). true decides nothing: the write transaction reads
+// the code again.
+func (s *Service) knownCode(ctx context.Context, hash []byte, client Client) (bool, error) {
+	c, found, err := s.repo.CodeByHash(ctx, hash)
+	if err != nil {
+		return false, err
+	}
+	if found {
+		return c.ClientRowID == client.RowID, nil
+	}
 	conn, found, err := s.repo.ConnectionByCode(ctx, hash)
 	if err != nil || !found {
+		return false, err
+	}
+	return conn.ClientRowID == client.RowID, nil
+}
+
+// revokeReusedCode revokes the connection made from the code of hash at
+// at, if one was made for client (ADR 0011 §11, ADR 0037 §3). It runs in
+// the exchange's Write.
+func (s *Service) revokeReusedCode(ctx context.Context, hash []byte, client Client, at time.Time) error {
+	conn, found, err := s.repo.ConnectionByCode(ctx, hash)
+	if err != nil || !found || conn.ClientRowID != client.RowID {
 		return err
 	}
 	return s.revokeConnection(ctx, conn.ID, at)
@@ -252,8 +288,20 @@ func verifierMatches(verifier, challenge string) bool {
 }
 
 // tokenFailed logs err, which holds no code, token, verifier or person,
-// under op, and returns the server error.
+// under op (logFault), and returns the server error.
 func (s *Service) tokenFailed(ctx context.Context, op string, err error) (TokenResponse, *TokenError) {
-	s.log.ErrorContext(ctx, "oauth: token: "+op, slog.Any("err", err))
-	return TokenResponse{}, tokenError(http.StatusInternalServerError, errServerError, descTokenServerError)
+	s.logFault(ctx, "oauth: token: "+op, err)
+	return TokenResponse{}, tokenError(CodeServerError, descTokenServerError)
+}
+
+// logFault logs err, a store fault or an ended wait met while answering a
+// request with ctx, under msg: at error level, or at debug level once ctx
+// has ended, since a client that went away is not a fault of the server.
+// Neither msg nor err may hold a code, token, client or person.
+func (s *Service) logFault(ctx context.Context, msg string, err error) {
+	level := slog.LevelError
+	if ctx.Err() != nil {
+		level = slog.LevelDebug
+	}
+	s.log.LogAttrs(context.WithoutCancel(ctx), level, msg, slog.Any("err", err))
 }

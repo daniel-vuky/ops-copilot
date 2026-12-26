@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -127,11 +128,39 @@ func (rt route) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	httpserver.WriteJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
 }
 
+// statusOf returns the HTTP status of the domain error code (RFC 6749 §5.2,
+// RFC 7591 §3.2.2): 401 for invalid_client, 500 for server_error, else 400.
+func statusOf(code string) int {
+	switch code {
+	case oauth.CodeInvalidClient:
+		return http.StatusUnauthorized
+	case oauth.CodeServerError:
+		return http.StatusInternalServerError
+	default:
+		return http.StatusBadRequest
+	}
+}
+
+// retryAfter sets the Retry-After of a 429 to window, the length of the
+// limit's window in seconds: the longest wait that can be needed, not the
+// time left (ADR 0037 decision 6).
+func retryAfter(w http.ResponseWriter, window time.Duration) {
+	w.Header().Set("Retry-After", strconv.Itoa(int(window/time.Second)))
+}
+
+// signInFlow is what the browser routes use of web sign-in (ADR 0011
+// §6–8): starting it, reading how it ended and signing out.
+type signInFlow interface {
+	StartSignIn(w http.ResponseWriter, r *http.Request, target auth.ReturnTarget)
+	SignInResult(r *http.Request) auth.Result
+	SignOutBrowser(w http.ResponseWriter, r *http.Request) error
+}
+
 // browser serves the browser routes over the OAuth domain and web sign-in.
 type browser struct {
 	svc           *oauth.Service
 	sessions      *auth.Service
-	signIn        *authhttp.Handlers
+	signIn        signInFlow
 	trustedHeader string
 	// authorizeLimiter is the 30-per-minute limit of GET /oauth/authorize
 	// (ADR 0011 §16).
@@ -141,7 +170,7 @@ type browser struct {
 
 // newBrowser returns the browser routes' handlers. opts.Clock and
 // opts.Logger are set.
-func newBrowser(svc *oauth.Service, sessions *auth.Service, signIn *authhttp.Handlers, opts Options) *browser {
+func newBrowser(svc *oauth.Service, sessions *auth.Service, signIn signInFlow, opts Options) *browser {
 	return &browser{
 		svc:              svc,
 		sessions:         sessions,

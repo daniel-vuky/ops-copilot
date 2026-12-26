@@ -10,13 +10,6 @@ import (
 	"github.com/daniel-vuky/ops-copilot/internal/platform/adapters/httpserver"
 )
 
-// The error codes the adapter answers the token and revocation endpoints
-// with itself (RFC 6749 §5.2).
-const (
-	errInvalidRequest = "invalid_request"
-	errInvalidClient  = "invalid_client"
-)
-
 // basicChallenge is the WWW-Authenticate of a 401 to a client that used
 // the Basic header (RFC 6749 §5.2, RFC 7617 §2, ADR 0011 §13).
 const basicChallenge = `Basic realm="ops-copilot"`
@@ -43,22 +36,23 @@ const (
 
 // token answers POST /oauth/token (RFC 6749 §3.2, ADR 0011 §11–13, §15).
 //
-// Over 60 requests a minute from the client's address it answers 429 (ADR
-// 0011 §16). The request is then read by readTokenRequest, and the domain
-// answers it: 200 with the token response (RFC 6749 §5.1), or its error
-// (RFC 6749 §5.2) with the error's status and, for a 401 to a client that
-// used the Basic header, WWW-Authenticate: Basic.
+// Over 60 requests a minute from the client's address it answers 429 with
+// Retry-After (ADR 0011 §16, ADR 0037 decision 6). The request is then read
+// by readTokenRequest, and the domain answers it: 200 with the token response
+// (RFC 6749 §5.1), or its error (RFC 6749 §5.2) with the error's status and,
+// for a 401 to a client that used the Basic header, WWW-Authenticate: Basic.
 //
 // Every answer is JSON with Cache-Control: no-store and Pragma: no-cache
 // (ADR 0011 §15); the error descriptions are fixed strings (ADR 0011 §17).
 func (a *jsonAPI) token(w http.ResponseWriter, r *http.Request) {
 	if !a.allowed(a.tokenLimiter, r) {
+		retryAfter(w, tokenWindow)
 		a.writeJSON(w, r, http.StatusTooManyRequests, oauthError{errTooManyRequests, descTooMany}, true)
 		return
 	}
-	form, creds, terr := readTokenRequest(w, r)
-	if terr != nil {
-		a.writeTokenError(w, r, terr)
+	form, creds, ref := readTokenRequest(w, r)
+	if ref != nil {
+		a.writeRefusal(w, r, ref)
 		return
 	}
 	resp, terr := a.svc.Token(r.Context(), form, creds)
@@ -71,28 +65,29 @@ func (a *jsonAPI) token(w http.ResponseWriter, r *http.Request) {
 
 // revoke answers POST /oauth/revoke (RFC 7009, ADR 0011 §14).
 //
-// Over 60 requests a minute from the client's address it answers 429 (ADR
-// 0011 §16). The request is then read by readTokenRequest; a token sent
-// more than once answers 400 invalid_request. The domain then
-// authenticates the client and revokes the token's connection if it is
-// the client's: 200 with an empty body, also for an unknown or foreign
-// token (RFC 7009 §2.2), or its error (RFC 6749 §5.2, RFC 7009 §2.2.1) as
-// the token endpoint answers it, in JSON. token_type_hint is ignored: one
-// lookup finds either kind.
+// Over 60 requests a minute from the client's address it answers 429 with
+// Retry-After (ADR 0011 §16, ADR 0037 decision 6). The request is then read
+// by readTokenRequest; a token sent more than once answers 400
+// invalid_request. The domain then authenticates the client and revokes the
+// token's connection if it is the client's: 200 with an empty body, also for
+// an unknown or foreign token (RFC 7009 §2.2), or its error (RFC 6749 §5.2,
+// RFC 7009 §2.2.1) as the token endpoint answers it, in JSON. token_type_hint
+// is ignored: one lookup finds either kind.
 //
 // Every answer carries Cache-Control: no-store and Pragma: no-cache.
 func (a *jsonAPI) revoke(w http.ResponseWriter, r *http.Request) {
 	if !a.allowed(a.revokeLimiter, r) {
+		retryAfter(w, tokenWindow)
 		a.writeJSON(w, r, http.StatusTooManyRequests, oauthError{errTooManyRequests, descTooMany}, true)
 		return
 	}
-	form, creds, terr := readTokenRequest(w, r)
-	if terr != nil {
-		a.writeTokenError(w, r, terr)
+	form, creds, ref := readTokenRequest(w, r)
+	if ref != nil {
+		a.writeRefusal(w, r, ref)
 		return
 	}
 	if len(form["token"]) > 1 {
-		a.writeTokenError(w, r, badRequest(descRepeatedParam))
+		a.writeRefusal(w, r, badRequest(descRepeatedParam))
 		return
 	}
 	if terr := a.svc.Revoke(r.Context(), form.Get("token"), creds); terr != nil {
@@ -104,14 +99,32 @@ func (a *jsonAPI) revoke(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// writeTokenError answers terr (RFC 6749 §5.2) with its status, as JSON
-// with Pragma: no-cache. A 401 whose request used the Basic header also
-// carries WWW-Authenticate: Basic (ADR 0011 §13).
+// refusal is an error answer of the token and revocation endpoints (RFC
+// 6749 §5.2): its HTTP status, code and fixed description, and whether a
+// 401 carries the Basic challenge. The adapter builds one for each request
+// it refuses itself.
+type refusal struct {
+	status     int
+	code, desc string
+	basic      bool
+}
+
+// writeTokenError answers the domain's error terr with the status of its
+// code.
 func (a *jsonAPI) writeTokenError(w http.ResponseWriter, r *http.Request, terr *oauth.TokenError) {
-	if terr.BasicChallenge && terr.Status == http.StatusUnauthorized {
+	a.writeRefusal(w, r, &refusal{
+		status: statusOf(terr.Code), code: terr.Code, desc: terr.Description, basic: terr.BasicChallenge,
+	})
+}
+
+// writeRefusal answers ref as JSON with Pragma: no-cache. A 401 whose
+// request used the Basic header also carries WWW-Authenticate: Basic (ADR
+// 0011 §13).
+func (a *jsonAPI) writeRefusal(w http.ResponseWriter, r *http.Request, ref *refusal) {
+	if ref.basic && ref.status == http.StatusUnauthorized {
 		w.Header().Set("WWW-Authenticate", basicChallenge)
 	}
-	a.writeJSON(w, r, terr.Status, oauthError{terr.Code, terr.Description}, true)
+	a.writeJSON(w, r, ref.status, oauthError{ref.code, ref.desc}, true)
 }
 
 // readTokenRequest reads a token or revocation request (RFC 6749 §2.3.1,
@@ -129,7 +142,7 @@ func (a *jsonAPI) writeTokenError(w http.ResponseWriter, r *http.Request, terr *
 //   - client_id or client_secret sent more than once answers 400
 //     invalid_request.
 //   - The credentials are read by clientCredentials.
-func readTokenRequest(w http.ResponseWriter, r *http.Request) (url.Values, oauth.ClientCredentials, *oauth.TokenError) {
+func readTokenRequest(w http.ResponseWriter, r *http.Request) (url.Values, oauth.ClientCredentials, *refusal) {
 	none := oauth.ClientCredentials{}
 	if r.URL.RawQuery != "" {
 		q, err := url.ParseQuery(r.URL.RawQuery)
@@ -146,8 +159,8 @@ func readTokenRequest(w http.ResponseWriter, r *http.Request) (url.Values, oauth
 	switch berr {
 	case httpserver.BodyOK:
 	case httpserver.BodyTooLarge:
-		return nil, none, &oauth.TokenError{
-			Status: http.StatusRequestEntityTooLarge, Code: errInvalidRequest, Description: descBodyTooLarge,
+		return nil, none, &refusal{
+			status: http.StatusRequestEntityTooLarge, code: oauth.CodeInvalidRequest, desc: descBodyTooLarge,
 		}
 	default:
 		return nil, none, badRequest(descBodyUnreadable)
@@ -161,9 +174,9 @@ func readTokenRequest(w http.ResponseWriter, r *http.Request) (url.Values, oauth
 			return nil, none, badRequest(descRepeatedParam)
 		}
 	}
-	creds, terr := clientCredentials(r.Header, form)
-	if terr != nil {
-		return nil, none, terr
+	creds, ref := clientCredentials(r.Header, form)
+	if ref != nil {
+		return nil, none, ref
 	}
 	return form, creds, nil
 }
@@ -186,7 +199,7 @@ func readTokenRequest(w http.ResponseWriter, r *http.Request) (url.Values, oauth
 //     ViaPost false.
 //   - Without Basic, ID is the body's client_id, and a non-empty body
 //     client_secret is the Secret, with ViaPost.
-func clientCredentials(h http.Header, form url.Values) (oauth.ClientCredentials, *oauth.TokenError) {
+func clientCredentials(h http.Header, form url.Values) (oauth.ClientCredentials, *refusal) {
 	var c oauth.ClientCredentials
 	switch values := h.Values("Authorization"); len(values) {
 	case 0:
@@ -195,9 +208,9 @@ func clientCredentials(h http.Header, form url.Values) (oauth.ClientCredentials,
 		if strings.EqualFold(scheme, "Basic") {
 			id, secret, ok := parseBasic(param)
 			if !ok {
-				return c, &oauth.TokenError{
-					Status: http.StatusUnauthorized, Code: errInvalidClient,
-					Description: descBasicMalformed, BasicChallenge: true,
+				return c, &refusal{
+					status: http.StatusUnauthorized, code: oauth.CodeInvalidClient,
+					desc: descBasicMalformed, basic: true,
 				}
 			}
 			c.ID, c.Secret, c.ViaBasic = id, secret, true
@@ -244,6 +257,6 @@ func parseBasic(param string) (id, secret string, ok bool) {
 
 // badRequest returns a 400 invalid_request with the fixed description
 // desc.
-func badRequest(desc string) *oauth.TokenError {
-	return &oauth.TokenError{Status: http.StatusBadRequest, Code: errInvalidRequest, Description: desc}
+func badRequest(desc string) *refusal {
+	return &refusal{status: http.StatusBadRequest, code: oauth.CodeInvalidRequest, desc: desc}
 }

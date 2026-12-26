@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -159,10 +158,10 @@ func TestRefreshConnectionExpiry(t *testing.T) {
 	// Within the grace, but past the connection's expiry: no pair.
 	e.clock.Advance(10 * time.Second)
 	_, terr := e.svc.Token(t.Context(), refreshForm(first.RefreshToken), public(id))
-	wantTokenError(t, terr, 400, "invalid_grant")
+	wantTokenError(t, terr, "invalid_grant")
 
 	_, terr = e.svc.Token(t.Context(), refreshForm(resp.RefreshToken), public(id))
-	wantTokenError(t, terr, 400, "invalid_grant")
+	wantTokenError(t, terr, "invalid_grant")
 	wantRotated(t, e, resp.RefreshToken, false)
 	if n := revokedConnections(t, e); n != 0 {
 		t.Errorf("revoked connections = %d, want 0", n)
@@ -226,7 +225,7 @@ func TestRefreshAfterGraceRevokes(t *testing.T) {
 
 			e.clock.Advance(delay)
 			_, terr := e.svc.Token(t.Context(), refreshForm(first.RefreshToken), public(id))
-			wantTokenError(t, terr, 400, "invalid_grant")
+			wantTokenError(t, terr, "invalid_grant")
 
 			tok, _ := storedToken(t, e, other.RefreshToken)
 			if n := revokedConnections(t, e); n != 1 {
@@ -248,7 +247,7 @@ func TestRefreshAfterGraceRevokes(t *testing.T) {
 				t.Errorf("the other connection's token was rotated")
 			}
 			_, terr = e.svc.Token(t.Context(), refreshForm(second.RefreshToken), public(id))
-			wantTokenError(t, terr, 400, "invalid_grant")
+			wantTokenError(t, terr, "invalid_grant")
 			refresh(t, e.svc, id, other.RefreshToken)
 		})
 	}
@@ -271,7 +270,7 @@ func TestRefreshGraceDroppedOnRotation(t *testing.T) {
 	}
 
 	_, terr := e.svc.Token(t.Context(), refreshForm(first.RefreshToken), public(id))
-	wantTokenError(t, terr, 400, "invalid_grant")
+	wantTokenError(t, terr, "invalid_grant")
 	if n := revokedConnections(t, e); n != 0 {
 		t.Errorf("revoked connections = %d, want 0", n)
 	}
@@ -291,7 +290,7 @@ func TestRefreshNoGraceEntry(t *testing.T) {
 	restarted := withAllowlist(e, auth.NewAllowlist([]string{"ana@example.test"}, nil, nil))
 	e.clock.Advance(graceWithin)
 	_, terr := restarted.Token(t.Context(), refreshForm(first.RefreshToken), public(id))
-	wantTokenError(t, terr, 400, "invalid_grant")
+	wantTokenError(t, terr, "invalid_grant")
 	if n := revokedConnections(t, e); n != 0 {
 		t.Errorf("revoked connections = %d, want 0", n)
 	}
@@ -307,7 +306,7 @@ func TestRefreshOtherClient(t *testing.T) {
 	otherID := registerPublic(t, e, "Other app", authRedirect)
 
 	_, terr := e.svc.Token(t.Context(), refreshForm(first.RefreshToken), public(otherID))
-	wantTokenError(t, terr, 400, "invalid_grant")
+	wantTokenError(t, terr, "invalid_grant")
 	wantRotated(t, e, first.RefreshToken, false)
 	if _, ok := storedToken(t, e, first.AccessToken); !ok {
 		t.Errorf("the access token was deleted")
@@ -319,7 +318,7 @@ func TestRefreshOtherClient(t *testing.T) {
 	for _, d := range []time.Duration{time.Second, time.Minute} {
 		e.clock.Advance(d)
 		_, terr = e.svc.Token(t.Context(), refreshForm(first.RefreshToken), public(otherID))
-		wantTokenError(t, terr, 400, "invalid_grant")
+		wantTokenError(t, terr, "invalid_grant")
 		if n := revokedConnections(t, e); n != 0 {
 			t.Errorf("revoked connections = %d, want 0", n)
 		}
@@ -335,7 +334,7 @@ func TestRefreshAllowlist(t *testing.T) {
 		e := newEnv(t)
 		id, first := connect(t, e)
 		_, terr := withAllowlist(e, bob).Token(t.Context(), refreshForm(first.RefreshToken), public(id))
-		wantTokenError(t, terr, 400, "invalid_grant")
+		wantTokenError(t, terr, "invalid_grant")
 		wantRotated(t, e, first.RefreshToken, false)
 		if _, ok := storedToken(t, e, first.AccessToken); !ok {
 			t.Errorf("the access token was deleted")
@@ -348,7 +347,7 @@ func TestRefreshAllowlist(t *testing.T) {
 		oauth.SetAllowlist(e.svc, bob)
 		e.clock.Advance(time.Second)
 		_, terr := e.svc.Token(t.Context(), refreshForm(first.RefreshToken), public(id))
-		wantTokenError(t, terr, 400, "invalid_grant")
+		wantTokenError(t, terr, "invalid_grant")
 		if n := revokedConnections(t, e); n != 0 {
 			t.Errorf("revoked connections = %d, want 0", n)
 		}
@@ -412,7 +411,7 @@ func TestRefreshInvalid(t *testing.T) {
 			form := refreshForm(first.RefreshToken)
 			tt.form(form, first)
 			_, terr := e.svc.Token(t.Context(), form, public(id))
-			wantTokenError(t, terr, 400, tt.code)
+			wantTokenError(t, terr, tt.code)
 			wantRotated(t, e, first.RefreshToken, false)
 			if _, ok := storedToken(t, e, first.AccessToken); !ok {
 				t.Errorf("the access token was deleted")
@@ -495,7 +494,7 @@ func TestRefreshStoreError(t *testing.T) {
 				Logger:    slog.New(slog.NewTextHandler(&logs, nil)),
 			})
 			_, terr := svc.Token(t.Context(), refreshForm(first.RefreshToken), public(id))
-			wantTokenError(t, terr, http.StatusInternalServerError, "server_error")
+			wantTokenError(t, terr, "server_error")
 			wantRotated(t, e, first.RefreshToken, false)
 			if _, ok := storedToken(t, e, first.AccessToken); !ok {
 				t.Errorf("the access token was deleted")
@@ -547,7 +546,7 @@ func TestRefreshGraceRechecksStore(t *testing.T) {
 			}
 			e.clock.Advance(time.Second)
 			_, terr := e.svc.Token(t.Context(), refreshForm(first.RefreshToken), public(id))
-			wantTokenError(t, terr, 400, "invalid_grant")
+			wantTokenError(t, terr, "invalid_grant")
 		})
 	}
 }

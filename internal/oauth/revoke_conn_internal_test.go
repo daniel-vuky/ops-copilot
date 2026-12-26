@@ -7,6 +7,13 @@ import (
 	"time"
 )
 
+// insert stores e with no expiry and no timer.
+func (g *graceStore) insert(e graceEntry) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.insertLocked(e)
+}
+
 // graceFor returns a grace entry of connection conn under a key made from
 // b and clientRowID.
 func graceFor(b byte, clientRowID, conn int64) graceEntry {

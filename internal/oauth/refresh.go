@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"net/http"
 	"net/url"
 	"time"
 
@@ -35,11 +34,18 @@ var errRotateLost = errors.New("oauth: refresh token rotated under the lock")
 //   - refresh_token, scope or resource sent more than once, or a missing
 //     refresh_token, answers invalid_request; a scope other than
 //     docs:read answers invalid_scope (RFC 6749 §6). Nothing is read.
+//   - A token that is unknown, not a refresh token, or of a connection of
+//     another client answers invalid_grant and changes nothing. It is found
+//     out on the readers first (knownToken), without a lock or a write
+//     transaction (ADR 0037 §4).
 //   - Refreshes of one token are serialised by one of 256 locks chosen by
 //     the token's hash, held over the read, the write transaction and the
-//     grace entry.
-//   - A token that is unknown, not a refresh token, or of a connection of
-//     another client answers invalid_grant and changes nothing.
+//     grace entry. When ctx ends during the wait for it, nothing changes
+//     and the answer is server_error (ADR 0037 §5).
+//   - The times stored and checked come from one clock reading inside the
+//     write transaction. Only whether a rotated token came within its 30
+//     seconds is judged by a reading taken when the request arrived, so
+//     that a wait inside the server is never read as a reuse (ADR 0037 §2).
 //   - An unrotated token must be unexpired, its connection live and
 //     unexpired, resource (when sent) the connection's, and the allowlist
 //     must admit the person; else invalid_grant, and nothing changes. Then,
@@ -51,30 +57,39 @@ var errRotateLost = errors.New("oauth: refresh token rotated under the lock")
 //     the old token's hash and the client's row id (graceStore.put).
 //   - A rotated token presented within 30 seconds of its rotation gets the
 //     held pair (gracePairFor), or invalid_grant without revoking when no
-//     pair is held, as after a restart. One presented 30 seconds after its
-//     rotation or later revokes the connection (revokeConnection) and
-//     answers invalid_grant.
+//     pair is held any more, as after a restart or a long wait. One
+//     presented 30 seconds after its rotation or later revokes the
+//     connection (revokeConnection) and answers invalid_grant.
 //
 // An empty parameter counts as absent (RFC 6749 §3.1). A store failure
 // rolls the transaction back, holds no pair, is logged without the
 // request's values and answers server_error. No token enters a log line
 // or an error (ADR 0011 §17).
 func (s *Service) refreshGrant(ctx context.Context, form url.Values, client Client) (TokenResponse, *TokenError) {
+	arrived := s.clock.Now()
 	for _, key := range []string{"refresh_token", "scope", "resource"} {
 		if len(form[key]) > 1 {
-			return TokenResponse{}, tokenError(http.StatusBadRequest, errInvalidRequest, descRepeatedParam)
+			return TokenResponse{}, tokenError(CodeInvalidRequest, descRepeatedParam)
 		}
 	}
 	presented := form.Get("refresh_token")
 	if presented == "" {
-		return TokenResponse{}, tokenError(http.StatusBadRequest, errInvalidRequest, descRefreshMissing)
+		return TokenResponse{}, tokenError(CodeInvalidRequest, descRefreshMissing)
 	}
 	if scope := form.Get("scope"); scope != "" && scope != ScopeDocsRead {
-		return TokenResponse{}, tokenError(http.StatusBadRequest, errInvalidScope, descRefreshScope)
+		return TokenResponse{}, tokenError(CodeInvalidScope, descRefreshScope)
 	}
-	invalidGrant := tokenError(http.StatusBadRequest, errInvalidGrant, descRefreshGrant)
+	invalidGrant := tokenError(CodeInvalidGrant, descRefreshGrant)
 	if !auth.ValidToken(presented) {
 		// No refresh token has this form, so it is unknown.
+		return TokenResponse{}, invalidGrant
+	}
+	key := graceKey{hash: [sha256.Size]byte(auth.HashToken(presented)), clientRowID: client.RowID}
+	known, err := s.knownToken(ctx, key.hash[:], client, KindRefresh)
+	if err != nil {
+		return s.tokenFailed(ctx, "look up refresh token", err)
+	}
+	if !known {
 		return TokenResponse{}, invalidGrant
 	}
 	access, err := auth.NewToken()
@@ -86,19 +101,21 @@ func (s *Service) refreshGrant(ctx context.Context, form url.Values, client Clie
 		return s.tokenFailed(ctx, "new refresh token", err)
 	}
 
-	key := graceKey{hash: [sha256.Size]byte(auth.HashToken(presented)), clientRowID: client.RowID}
-	lock := s.grace.refreshLock(key.hash)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock, err := s.grace.lockRefresh(ctx, key.hash)
+	if err != nil {
+		return s.tokenFailed(ctx, "wait for the refresh lock", err)
+	}
+	defer unlock()
 
-	now := s.clock.Now()
 	var (
+		now     time.Time
 		resp    TokenResponse
 		terr    *TokenError
 		entry   graceEntry
 		rotated bool
 	)
 	err = s.tx.Write(ctx, func(ctx context.Context) error {
+		now = s.clock.Now()
 		resp, terr, entry, rotated = TokenResponse{}, nil, graceEntry{}, false
 		tok, found, err := s.repo.TokenByHash(ctx, key.hash[:])
 		if err != nil {
@@ -117,7 +134,7 @@ func (s *Service) refreshGrant(ctx context.Context, form url.Values, client Clie
 			return nil
 		}
 		if tok.RotatedAt != nil {
-			if !now.Before(tok.RotatedAt.Add(graceTTL)) {
+			if !arrived.Before(tok.RotatedAt.Add(graceTTL)) {
 				// A replay after the grace: the token may be stolen.
 				terr = invalidGrant
 				return s.revokeConnection(ctx, conn.ID, now)
@@ -180,6 +197,26 @@ func (s *Service) refreshGrant(ctx context.Context, form url.Values, client Clie
 		s.grace.put(entry, now)
 	}
 	return resp, terr
+}
+
+// knownToken reports whether hash names a token that client may present: a
+// token of kind (either kind when kind is "") whose connection is client's,
+// expired, rotated, revoked or not. It reads on the reader connections, so
+// that a made-up or foreign token takes neither a refresh lock nor the
+// writer (ADR 0037 §4). Neither a token's kind nor its connection's client
+// ever changes, and a token is presented only after the commit that stored
+// it, so false is final; true decides nothing, since the write transaction
+// reads the token again.
+func (s *Service) knownToken(ctx context.Context, hash []byte, client Client, kind TokenKind) (bool, error) {
+	tok, found, err := s.repo.TokenByHash(ctx, hash)
+	if err != nil || !found || (kind != "" && tok.Kind != kind) {
+		return false, err
+	}
+	conn, found, err := s.repo.ConnectionByID(ctx, tok.ConnectionID)
+	if err != nil || !found {
+		return false, err
+	}
+	return conn.ClientRowID == client.RowID, nil
 }
 
 // gracePairFor returns the pair held for key, the rotated token's, at now

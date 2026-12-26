@@ -3,7 +3,6 @@ package oauth
 import (
 	"context"
 	"log/slog"
-	"net/http"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -44,8 +43,9 @@ const (
 	// CodeInvalidClientMetadata: another field has a value ADR 0011 §9 or
 	// 0036 §4 refuses.
 	CodeInvalidClientMetadata = "invalid_client_metadata"
-	// CodeServerError: the client could not be stored. It is not an RFC 7591
-	// code; the HTTP adapter answers it with 500.
+	// CodeServerError: the client could not be stored or, at the token and
+	// revocation endpoints, the store failed. It is a code of neither RFC
+	// 7591 nor RFC 6749 §5.2, but of RFC 6749 §4.1.2.1.
 	CodeServerError = "server_error"
 )
 
@@ -93,15 +93,6 @@ type RegistrationError struct {
 	// CodeServerError.
 	Code        string `json:"error"`
 	Description string `json:"error_description"`
-}
-
-// Status returns the HTTP status of the answer: 500 for CodeServerError,
-// else 400 (RFC 7591 §3.2.2).
-func (e *RegistrationError) Status() int {
-	if e.Code == CodeServerError {
-		return http.StatusInternalServerError
-	}
-	return http.StatusBadRequest
 }
 
 // The fixed descriptions of the refusals. They name OAuth parameters, not

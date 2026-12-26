@@ -130,7 +130,8 @@ func TestRegisterEndpointErrors(t *testing.T) {
 }
 
 // POST /oauth/register allows 10 registrations an hour per client address,
-// then answers 429 as JSON (ADR 0011 §16).
+// then answers 429 as JSON (ADR 0011 §16) with the hour as Retry-After (ADR
+// 0037 decision 6).
 func TestRegisterRateLimit(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, func(o *oauthhttp.Options) { o.TrustedIPHeader = "X-Client-IP" })
@@ -141,11 +142,15 @@ func TestRegisterRateLimit(t *testing.T) {
 		return req
 	}
 	for i := range 10 {
-		if resp := e.do(from("192.0.2.1")); resp.StatusCode != http.StatusCreated {
+		resp := e.do(from("192.0.2.1"))
+		if resp.StatusCode != http.StatusCreated {
 			t.Fatalf("request %d: status = %d, want 201", i+1, resp.StatusCode)
 		}
+		assertRetryAfter(t, resp, "")
 	}
-	assertOAuthError(t, e.do(from("192.0.2.1")), http.StatusTooManyRequests, "too_many_requests")
+	resp := e.do(from("192.0.2.1"))
+	assertRetryAfter(t, resp, "3600")
+	assertOAuthError(t, resp, http.StatusTooManyRequests, "too_many_requests")
 	if n := countClients(t, e); n != 10 {
 		t.Errorf("clients stored = %d, want 10", n)
 	}
