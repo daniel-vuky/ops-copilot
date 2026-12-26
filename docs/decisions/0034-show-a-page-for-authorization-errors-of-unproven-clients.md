@@ -4,7 +4,7 @@ Date: 2026-12-26
 
 ## Status
 
-Accepted
+Amended by [0036](0036-refuse-ambiguous-redirect-hosts-and-show-hosts-in-one-form.md)
 
 Amends [0011](0011-set-conventions-for-the-oauth-server.md) §5 (an authorization error redirects only to a client that has completed an authorization) and §9 (the registration rules the code applies beyond its text). Applies [0002](0002-sign-in-with-google-and-an-embedded-oauth-server.md) §9 and §10, 0011 §7, §8, §11 and §17 and [0032](0032-set-conventions-for-retention.md) §5 without changing them.
 
