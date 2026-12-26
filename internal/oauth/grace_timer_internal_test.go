@@ -19,7 +19,9 @@ import (
 func TestGraceLeavesMemory(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g graceStore
-		g.put(pairEntry(1, 101, 10, 1), time.Now())
+		first := pairEntry(1, 101, 10, 1)
+		g.put(first, time.Now())
+		held := g.byKey[first.key].Value.(*graceEntry)
 		time.Sleep(10 * time.Second)
 		g.put(pairEntry(2, 102, 10, 1), time.Now())
 
@@ -33,6 +35,9 @@ func TestGraceLeavesMemory(t *testing.T) {
 		got := graceKeys(t, &g)
 		if _, ok := got[pairEntry(2, 0, 10, 0).key]; len(got) != 1 || !ok {
 			t.Errorf("entries at 30 s = %v, want the second only", got)
+		}
+		if held.pair != (gracePair{}) {
+			t.Errorf("the dropped entry still holds its pair")
 		}
 		checkPairIndex(t, &g)
 		time.Sleep(10 * time.Second)
@@ -74,16 +79,20 @@ func TestGraceTimerKeepsNewerEntry(t *testing.T) {
 	})
 }
 
-// TestGraceDropStopsTimer: an entry dropped early leaves no timer armed.
+// TestGraceDropStopsTimer: an entry dropped early leaves no timer armed, and
+// holds no pair that the timer could keep reachable.
 func TestGraceDropStopsTimer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var g graceStore
 		e := pairEntry(1, 101, 10, 1)
 		g.put(e, time.Now())
-		timer := g.byKey[e.key].Value.(*graceEntry).timer
+		held := g.byKey[e.key].Value.(*graceEntry)
 		g.dropConnection(1)
-		if timer.Stop() {
+		if held.timer.Stop() {
 			t.Errorf("the timer was still armed")
+		}
+		if held.pair != (gracePair{}) {
+			t.Errorf("the dropped entry still holds its pair")
 		}
 	})
 }

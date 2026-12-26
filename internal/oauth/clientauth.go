@@ -85,20 +85,19 @@ func tokenError(code, desc string) *TokenError {
 //   - An empty client_secret in the body counts as absent (RFC 6749
 //     §3.1), so a Basic header with an empty body secret is Basic only.
 //   - A secret sent both in the Basic header and, non-empty, in the body
-//     answers 400 invalid_request (RFC 6749 §2.3: one method per request).
-//   - A missing, malformed or unknown client_id answers 401
-//     invalid_client.
+//     answers invalid_request (RFC 6749 §2.3: one method per request).
+//   - A missing, malformed or unknown client_id answers invalid_client.
 //   - A public client (auth method none) sends its client_id only: a
-//     Basic header or a non-empty client_secret answers 401
+//     Basic header or a non-empty client_secret answers
 //     invalid_client.
 //   - A confidential client sends its secret by either method, whichever
 //     it registered, because MCP client libraries differ; no secret, an
-//     empty one or a wrong one answers 401 invalid_client. Secrets are
+//     empty one or a wrong one answers invalid_client. Secrets are
 //     compared as SHA-256 hashes in constant time.
 //
 // Every invalid_client of a request that used the Basic header sets
 // BasicChallenge. A store failure is logged without the credentials and
-// answers 500 server_error.
+// answers server_error.
 func (s *Service) authenticateClient(ctx context.Context, creds ClientCredentials) (Client, *TokenError) {
 	creds = normaliseCredentials(creds)
 	if creds.ViaBasic && creds.ViaPost {

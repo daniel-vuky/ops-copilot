@@ -19,20 +19,19 @@ const descRevokeTokenMissing = "token is required"
 //
 //   - The client authenticates first, as at the token endpoint
 //     (authenticateClient, ADR 0011 §13).
-//   - A missing or empty token answers 400 invalid_request (RFC 7009
-//     §2.1).
+//   - A missing or empty token answers invalid_request (RFC 7009 §2.1).
 //   - An access or refresh token of a connection of this client, rotated
 //     or not, revokes that connection by the rule of ADR 0011 §3
 //     (revokeConnection): revoked_at set, its tokens deleted, its grace
 //     entries dropped. Revoking it again changes nothing.
 //   - An unknown, malformed or foreign token changes nothing and answers
-//     success (nil, 200), so a client learns nothing of other clients'
+//     success (nil), so a client learns nothing of other clients'
 //     tokens (RFC 7009 §2.2). It is found out on the readers (knownToken),
 //     without a write transaction (ADR 0037 §4).
 //
 // revoked_at is read from the clock inside the write transaction (ADR 0037
 // §2). A store failure rolls back, is logged without the token or the client
-// and answers 500 server_error. The token never enters a log line or an
+// and answers server_error. The token never enters a log line or an
 // error (ADR 0011 §17).
 func (s *Service) Revoke(ctx context.Context, token string, creds ClientCredentials) *TokenError {
 	client, terr := s.authenticateClient(ctx, creds)

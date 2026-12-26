@@ -167,15 +167,9 @@ func (g *graceStore) get(key graceKey, now time.Time) (graceEntry, bool) {
 	return *e, true
 }
 
-// insert stores e as it is, replacing an entry under the same key. It
-// neither expires nor caps, and arms no timer; put does.
-func (g *graceStore) insert(e graceEntry) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.insertLocked(e)
-}
-
-// insertLocked is insert with g.mu held. It returns the entry's element.
+// insertLocked stores e as it is, replacing an entry under the same key, and
+// returns its element. It neither expires nor caps, and arms no timer; put
+// does. g.mu must be held.
 func (g *graceStore) insertLocked(e graceEntry) *list.Element {
 	if g.byKey == nil {
 		g.byKey = make(map[graceKey]*list.Element)

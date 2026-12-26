@@ -21,6 +21,11 @@ const errAccessDenied = "access_denied"
 // deleted after the request was stored, so that nothing is written.
 var errClientGone = errors.New("oauth: client deleted")
 
+// errRequestExpired is returned inside the code's Write when the pending
+// request expired during the wait for the writer, so that nothing is
+// written.
+var errRequestExpired = errors.New("oauth: request expired")
+
 // DecideOutcome is the result of Decide: RedirectTo or ShowPage.
 type DecideOutcome interface {
 	isDecideOutcome()
@@ -47,9 +52,9 @@ func (RedirectTo) isDecideOutcome() {}
 // by its SHA-256 hash, bound to the client, the redirect_uri as sent, the
 // code_challenge, resource, scope, p's email and hd, and expiring 10
 // minutes after the transaction's clock reading (ADR 0011 §3, ADR 0037
-// §2). The 10 minutes of the pending request itself are judged when the
-// answer arrives, before any wait for the writer. A client deleted
-// meanwhile shows PageUnknownApp and stores nothing. The answer redirects
+// §2). By that reading a pending request whose 10 minutes ended during the
+// wait for the writer shows PageExpired, and a client deleted meanwhile
+// shows PageUnknownApp; both store nothing. The answer redirects
 // with code, state (when one was sent) and iss. A store failure is logged
 // and shows PageCannotComplete.
 //
@@ -82,6 +87,9 @@ func (s *Service) Decide(ctx context.Context, requestID string, p auth.Principal
 	}
 	err = s.tx.Write(ctx, func(ctx context.Context) error {
 		now := s.clock.Now()
+		if expired(req, now) {
+			return errRequestExpired
+		}
 		_, found, err := s.repo.ClientByRowID(ctx, req.ClientRowID)
 		if err != nil {
 			return err
@@ -102,6 +110,9 @@ func (s *Service) Decide(ctx context.Context, requestID string, p auth.Principal
 			ExpiresAt:    now.Add(codeTTL),
 		})
 	})
+	if errors.Is(err, errRequestExpired) {
+		return ShowPage{Page: PageExpired}
+	}
 	if errors.Is(err, errClientGone) {
 		return ShowPage{Page: PageUnknownApp}
 	}

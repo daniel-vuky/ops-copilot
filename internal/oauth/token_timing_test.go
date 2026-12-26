@@ -132,6 +132,17 @@ func TestTimesOfTheTransaction(t *testing.T) {
 		}
 	})
 
+	t.Run("a pending request that expires during the wait", func(t *testing.T) {
+		e, tx := newTxEnv(t)
+		reqID := pendingRequest(t, e.svc, registerPublic(t, e, "Test app", authRedirect))
+		e.clock.Advance(10*time.Minute - time.Second)
+		tx.wait = wait
+		wantPage(t, e.svc.Decide(t.Context(), reqID, ana, true), oauth.PageExpired)
+		if n := e.count(t, "SELECT count(*) FROM oauth_codes"); n != 0 {
+			t.Errorf("codes stored = %d, want 0", n)
+		}
+	})
+
 	t.Run("a code that expires during the wait", func(t *testing.T) {
 		e, tx := newTxEnv(t)
 		id := registerPublic(t, e, "Test app", authRedirect)
