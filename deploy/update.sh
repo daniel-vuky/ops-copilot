@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Puts Ops Copilot on the newest image and undoes an image that does not
-# answer /healthz, together with its database (ADR 0028 decisions 5 to 10).
+# answer /healthz, together with its database (ADR 0028 decisions 5 to 10,
+# ADR 0035).
 # The timer ops-copilot-update.timer runs it as root every 5 minutes, from the
 # install directory and with no argument.
 #
@@ -574,6 +575,23 @@ check_tools() {
 	fi
 }
 
+# check_mounts <dir>: fails unless the directories compose.yaml mounts are
+# there (ADR 0035). Docker cannot start a container without them, and docker
+# compose config does not notice, so an update would stop the container that
+# runs and blame the new image. install.sh makes them, with their owner.
+check_mounts() {
+	local status=0 what='is missing or not a directory, and the container cannot start without it; nothing was changed.'
+	if [[ ! -d $1/data ]]; then
+		say "$1/data $what It held the database, the uploads and the daily backups: put it back if you still have it. Before you stop the container or run install.sh, read \"The data directory is missing\" in docs/deploy.md: a container that still runs holds the last copy of the database. install.sh makes the directory again, but empty"
+		status=1
+	fi
+	if [[ ! -d $1/claude ]]; then
+		say "$1/claude $what To make it again, run install.sh"
+		status=1
+	fi
+	return "$status"
+}
+
 # update <dir>: one run, with the lock held.
 update() {
 	local dir=$1 tag env_image
@@ -619,6 +637,7 @@ update() {
 		return 1
 		;;
 	esac
+	check_mounts "$dir" || return 1
 
 	tag=$(moving_tag "$dir") || return 1
 	if [[ $container_status == created ]]; then

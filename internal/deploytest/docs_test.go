@@ -58,6 +58,9 @@ func TestDeployNotes(t *testing.T) {
 		"a docker compose up was cut off",
 		"is damaged",
 		"cannot delete the snapshots",
+		"is missing or not a directory",
+		"is not a directory",
+		"The data directory is missing",
 		"an update is not finished",
 		"the update failed",
 		"can be changed by someone other than root",
@@ -127,6 +130,49 @@ func TestDeployNotesOnTheClaudeCLI(t *testing.T) {
 				t.Errorf("the section %q does not mention %q", tt.heading, want)
 			}
 		}
+	}
+}
+
+// TestDeployNotesOnMissingDirectories checks what the notes say when data/ or
+// claude/ is gone (ADR 0035). While the container runs, it holds the last copy
+// of a deleted database, so the order of the commands matters.
+func TestDeployNotesOnMissingDirectories(t *testing.T) {
+	notes := readNotes(t, deployNotes)
+	for heading, want := range map[string][]string{
+		"### Run install.sh again":              {"docker restart ops-copilot"},
+		"## What the updater does":              {"`data/` and `claude/` are there"},
+		"### Other messages of the updater":     {"(#the-data-directory-is-missing)", "(#run-installsh-again)", "bind source path does not exist"},
+		"### The previous image failed as well": {"bind source path does not exist"},
+		"### The updater could not finish going back": {
+			"\n  mkdir -m 0700 /opt/ops-copilot/data && chown 65532:65532 /opt/ops-copilot/data\n",
+		},
+	} {
+		section := notesSection(t, notes, heading)
+		for _, part := range want {
+			if !strings.Contains(section, part) {
+				t.Errorf("the section %q does not mention %q", heading, part)
+			}
+		}
+	}
+
+	const heading = "The data directory is missing"
+	rest := notesSection(t, notes, "### "+heading)
+	for _, command := range []string{
+		"docker pause ops-copilot\n",
+		"for name in ops-copilot.db ops-copilot.db-wal; do\n",
+		`/proc/"$pid"/fd/`,
+		"docker unpause ops-copilot && docker stop ops-copilot\n",
+		"/root/ops-copilot/deploy/install.sh\n",
+		"rm -f /opt/ops-copilot/data/ops-copilot.db-wal /opt/ops-copilot/data/ops-copilot.db-shm\n",
+		"install -o 65532 -g 65532 -m 0600 /root/ops-copilot-saved/ops-copilot.db /root/ops-copilot-saved/ops-copilot.db-wal /opt/ops-copilot/data/\n",
+		"chown -R 65532:65532 /opt/ops-copilot/data/backups\n",
+		"cd /opt/ops-copilot && docker compose up -d\n",
+	} {
+		_, after, found := strings.Cut(rest, command)
+		if !found {
+			t.Fatalf("the section %q does not have %q in its place", heading, command)
+		}
+		rest = after
 	}
 }
 
