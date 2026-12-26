@@ -375,7 +375,7 @@ Each run does this:
 
 1. It takes a lock. If another run holds it, this one ends.
 2. It finishes an update that was cut off, if there is one.
-3. It looks at the container (table below). If that one is to go on, it checks that `data/` and `claude/` are there: without them the container could not start again, so the run fails with nothing changed.
+3. It looks at the container (table below). Unless it leaves the container alone or fails, it then checks that `data/` and `claude/` are there, before it starts or pulls anything. Without them the container could not start again, so the run fails with nothing changed.
 4. It pulls the newest image and compares it with the one that runs. If they are the same, it says `up to date` and ends.
 5. It checks that Docker Compose accepts the files with the new image. If not, nothing is changed.
 6. It starts the new image and asks `/healthz` every 2 seconds, for at most 60 seconds.
@@ -510,7 +510,7 @@ The journal says `cannot stop the container` or `the database was not restored`,
 - `no room to restore`: free some room on the volume. Leave `data/snapshots/` alone.
 - `is later than the clock`: the host's clock is wrong. Correct it.
 - `cannot stop the container`: run the `docker stop` command of the message to see why.
-- `is not a directory`, for `/opt/ops-copilot/data`: `data/` is gone. If you still have it, put it back before the next run, which comes within 5 minutes. If not, make an empty one:
+- `is not a directory`, for `/opt/ops-copilot/data`: `data/` is gone. If you still have it, put it back; the next run, within 5 minutes, then goes on by itself. If not, make an empty one:
 
   ```sh
   mkdir -m 0700 /opt/ops-copilot/data && chown 65532:65532 /opt/ops-copilot/data
@@ -548,7 +548,7 @@ What the journal says in this case depends on what else is there:
 
 The journal says that `/opt/ops-copilot/data` `is missing or not a directory`. Nothing was changed. If the container runs, it goes on, but it cannot start again. **Do not stop or restart it, and do not run `install.sh`, before you have read this section**: a deleted database still exists as long as the program has it open.
 
-**If you moved or renamed `data/` on the same disk**, the program still writes to it. Stop the container and move the directory back. If there is an empty `data/` by now, move that one away first, or yours ends up inside it.
+**If you moved or renamed `data/` on the same disk**, the program still writes to it. Stop the container and move the directory back. If there is an empty `data/` by now, move that one away first, or yours ends up inside it. If `claude/` is missing as well, run `install.sh` after the `mv` and before you start the container: it leaves the stopped container alone.
 
 ```sh
 docker stop ops-copilot
@@ -577,7 +577,7 @@ cd /opt/ops-copilot && docker compose up -d
 
    The list must show **both** files: `ops-copilot.db` alone lacks the latest changes, and can even be empty. If one is missing, look for it with `ls -l /proc/"$pid"/fd`, and leave the container paused until you have both. The program has the same file open several times, and any of them will do. You do not need `ops-copilot.db-shm`.
 
-2. **Stop the container.** What the program had open is gone after this.
+2. **Stop the container.** What the program had open is gone after this. It runs for a moment while it stops: an alert it takes in then is not in your copy, and is lost unless its source sends it again.
 
    ```sh
    docker unpause ops-copilot && docker stop ops-copilot
@@ -590,6 +590,8 @@ cd /opt/ops-copilot && docker compose up -d
    ```sh
    mv <where it is now> /opt/ops-copilot/data
    ```
+
+   If `claude/` is missing as well, run `install.sh` after that.
 
    If it was deleted, make an empty one:
 
@@ -606,9 +608,11 @@ cd /opt/ops-copilot && docker compose up -d
    install -o 65532 -g 65532 -m 0600 /root/ops-copilot-saved/ops-copilot.db /root/ops-copilot-saved/ops-copilot.db-wal /opt/ops-copilot/data/
    ```
 
-5. **Restore from a backup**, if `data/` was deleted. The backups in `data/backups/` are gone too, so copy the newest one from the other machine into `/opt/ops-copilot/data/backups/`. Give it to the container's user, or no daily backup works any more:
+5. **Restore from a backup**, if `data/` was deleted. The backups in `data/backups/` are gone too, so copy the newest one from the other machine. Give it to the container's user, or no daily backup works any more:
 
    ```sh
+   mkdir -p /opt/ops-copilot/data/backups
+   rsync -aH backup.example.org:/srv/ops-copilot-backups/<name> /opt/ops-copilot/data/backups/
    chown -R 65532:65532 /opt/ops-copilot/data/backups
    chmod -R u=rwX,go= /opt/ops-copilot/data/backups
    ```
@@ -621,7 +625,9 @@ cd /opt/ops-copilot && docker compose up -d
    cd /opt/ops-copilot && docker compose up -d
    ```
 
-   After a deletion, without a saved database and without a backup, it starts empty. Look at your data in the browser. Then start the timer again and delete the copy, which holds all that the database holds:
+   After a deletion, without a saved database and without a backup, it starts empty. Look at your data in the browser. If the database now comes from a backup, or is the one that was in a directory you moved back from another disk, read [After a restore](restore-a-backup.md#after-a-restore): sessions, OAuth tokens and API keys revoked since then are valid again, so revoke them again.
+
+   Then start the timer again and delete the copy, which holds all that the database holds:
 
    ```sh
    systemctl start ops-copilot-update.timer

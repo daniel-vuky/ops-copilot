@@ -765,6 +765,10 @@ func (h *host) refusesWithout(missing ...string) {
 		if name != "data" && strings.Contains(lines[i], "put it back") {
 			h.t.Errorf("%q speaks of data/", lines[i])
 		}
+		// install.sh makes data/ too, and that can cost the database.
+		if first := strings.Contains(lines[i], "deal with data/ first"); first != (name == "claude" && len(missing) == 2) {
+			h.t.Errorf("%q says to deal with data/ first: %v", lines[i], first)
+		}
 	}
 }
 
@@ -812,7 +816,8 @@ func TestMissingDirectoryRefuses(t *testing.T) {
 	}
 }
 
-// TestDirectoryReplaced: what counts is whether Docker can mount it.
+// TestDirectoryReplaced: what counts is whether it is a directory, also behind
+// a symlink.
 func TestDirectoryReplaced(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{"data", "claude"} {

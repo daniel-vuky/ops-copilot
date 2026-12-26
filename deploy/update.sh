@@ -580,13 +580,13 @@ check_tools() {
 # compose config does not notice, so an update would stop the container that
 # runs and blame the new image. install.sh makes them, with their owner.
 check_mounts() {
-	local status=0 what='is missing or not a directory, and the container cannot start without it; nothing was changed.'
+	local status=0 first='' what='is missing or not a directory, and the container cannot start without it; nothing was changed.'
 	if [[ ! -d $1/data ]]; then
 		say "$1/data $what It held the database, the uploads and the daily backups: put it back if you still have it. Before you stop the container or run install.sh, read \"The data directory is missing\" in docs/deploy.md: a container that still runs holds the last copy of the database. install.sh makes the directory again, but empty"
-		status=1
+		status=1 first=', but deal with data/ first'
 	fi
 	if [[ ! -d $1/claude ]]; then
-		say "$1/claude $what To make it again, run install.sh"
+		say "$1/claude $what To make it again, run install.sh$first"
 		status=1
 	fi
 	return "$status"

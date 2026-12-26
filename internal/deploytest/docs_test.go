@@ -165,8 +165,10 @@ func TestDeployNotesOnMissingDirectories(t *testing.T) {
 		"/root/ops-copilot/deploy/install.sh\n",
 		"rm -f /opt/ops-copilot/data/ops-copilot.db-wal /opt/ops-copilot/data/ops-copilot.db-shm\n",
 		"install -o 65532 -g 65532 -m 0600 /root/ops-copilot-saved/ops-copilot.db /root/ops-copilot-saved/ops-copilot.db-wal /opt/ops-copilot/data/\n",
+		"mkdir -p /opt/ops-copilot/data/backups\n",
 		"chown -R 65532:65532 /opt/ops-copilot/data/backups\n",
 		"cd /opt/ops-copilot && docker compose up -d\n",
+		"(restore-a-backup.md#after-a-restore)",
 	} {
 		_, after, found := strings.Cut(rest, command)
 		if !found {

@@ -736,7 +736,7 @@ func composeUp(c *fakeCall, s fakeState) int {
 		return 0
 	}
 	for _, name := range []string{"data", "claude"} {
-		if fi, err := os.Stat(name); err != nil || !fi.IsDir() {
+		if _, err := os.Stat(name); err != nil {
 			return c.fail(`Error response from daemon: invalid mount config for type "bind": bind source path does not exist: %s`, name)
 		}
 	}
