@@ -548,7 +548,7 @@ What the journal says in this case depends on what else is there:
 
 The journal says that `/opt/ops-copilot/data` `is missing or not a directory`. Nothing was changed. If the container runs, it goes on, but it cannot start again. **Do not stop or restart it, and do not run `install.sh`, before you have read this section**: a deleted database still exists as long as the program has it open.
 
-**If you moved or renamed `data/` on the same disk**, the program still writes to it. Stop the container and move the directory back. If there is an empty `data/` by now, move that one away first, or yours ends up inside it. If `claude/` is missing as well, run `install.sh` after the `mv` and before you start the container: it leaves the stopped container alone.
+**If you moved or renamed `data/` on the same disk**, the program still writes to it. Stop the container and move the directory back. If there is an empty `data/` by now, move that one away first, or yours ends up inside it. If `claude/` is missing as well, run `install.sh` after the `mv` and before you start the container: it leaves the stopped container alone. If it says `the update failed`, go on all the same.
 
 ```sh
 docker stop ops-copilot
@@ -608,7 +608,7 @@ cd /opt/ops-copilot && docker compose up -d
    install -o 65532 -g 65532 -m 0600 /root/ops-copilot-saved/ops-copilot.db /root/ops-copilot-saved/ops-copilot.db-wal /opt/ops-copilot/data/
    ```
 
-5. **Restore from a backup**, if `data/` was deleted. The backups in `data/backups/` are gone too, so copy the newest one from the other machine. Give it to the container's user, or no daily backup works any more:
+5. **Restore from a backup**, if `data/` was deleted. The backups in `data/backups/` are gone too, so copy the newest one from the other machine; `<name>` is its directory, such as `20261218T200000Z`. Give it to the container's user, or no daily backup works any more:
 
    ```sh
    mkdir -p /opt/ops-copilot/data/backups
