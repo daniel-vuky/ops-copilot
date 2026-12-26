@@ -8,10 +8,10 @@ import (
 
 // revokeConnection revokes connection id by the one rule of ADR 0011 §3
 // ("Revoking a connection"), which every revocation follows: a reused
-// code (ADR 0011 §11), a late rotated refresh token (§12), RFC 7009
-// revocation (§14) and Settings (UC-09). In one Write it sets the
-// connection's revoked_at, keeping an earlier one, and deletes its tokens;
-// then it drops the connection's grace entries.
+// code (ADR 0011 §11, ADR 0037 §3), a late rotated refresh token (ADR 0011
+// §12), RFC 7009 revocation (§14) and Settings (UC-09). In one Write it
+// sets the connection's revoked_at, keeping an earlier one, and deletes its
+// tokens; then it drops the connection's grace entries.
 //
 // Called with the ctx of a caller's Write, the store revoke joins that
 // transaction, and commits or rolls back with it. The grace entries are

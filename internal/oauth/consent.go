@@ -46,10 +46,12 @@ func (RedirectTo) isDecideOutcome() {}
 // in one write transaction, the client is read again and a code is stored
 // by its SHA-256 hash, bound to the client, the redirect_uri as sent, the
 // code_challenge, resource, scope, p's email and hd, and expiring 10
-// minutes later (ADR 0011 §3). A client deleted meanwhile shows
-// PageUnknownApp and stores nothing. The answer redirects with code, state
-// (when one was sent) and iss. A store failure is logged and shows
-// PageCannotComplete.
+// minutes after the transaction's clock reading (ADR 0011 §3, ADR 0037
+// §2). The 10 minutes of the pending request itself are judged when the
+// answer arrives, before any wait for the writer. A client deleted
+// meanwhile shows PageUnknownApp and stores nothing. The answer redirects
+// with code, state (when one was sent) and iss. A store failure is logged
+// and shows PageCannotComplete.
 //
 // The code itself is never stored, logged or put in an error (ADR 0011
 // §17).
@@ -78,8 +80,8 @@ func (s *Service) Decide(ctx context.Context, requestID string, p auth.Principal
 	if err != nil {
 		return s.decideFailed(ctx, err)
 	}
-	now := s.clock.Now()
 	err = s.tx.Write(ctx, func(ctx context.Context) error {
+		now := s.clock.Now()
 		_, found, err := s.repo.ClientByRowID(ctx, req.ClientRowID)
 		if err != nil {
 			return err

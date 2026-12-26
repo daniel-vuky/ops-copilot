@@ -3,7 +3,6 @@ package oauth
 import (
 	"context"
 	"crypto/subtle"
-	"log/slog"
 	"net/http"
 
 	"github.com/daniel-vuky/ops-copilot/internal/auth"
@@ -110,7 +109,7 @@ func (s *Service) authenticateClient(ctx context.Context, creds ClientCredential
 	}
 	client, found, err := s.repo.ClientByID(ctx, creds.ID)
 	if err != nil {
-		s.log.ErrorContext(ctx, "oauth: client auth: read client", slog.Any("err", err))
+		s.logFault(ctx, "oauth: client auth: read client", err)
 		return Client{}, tokenError(http.StatusInternalServerError, errServerError, descTokenServerError)
 	}
 	if !found {

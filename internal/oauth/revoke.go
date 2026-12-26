@@ -2,7 +2,6 @@ package oauth
 
 import (
 	"context"
-	"log/slog"
 	"net/http"
 
 	"github.com/daniel-vuky/ops-copilot/internal/auth"
@@ -29,9 +28,11 @@ const descRevokeTokenMissing = "token is required"
 //     entries dropped. Revoking it again changes nothing.
 //   - An unknown, malformed or foreign token changes nothing and answers
 //     success (nil, 200), so a client learns nothing of other clients'
-//     tokens (RFC 7009 §2.2).
+//     tokens (RFC 7009 §2.2). It is found out on the readers (knownToken),
+//     without a write transaction (ADR 0037 §4).
 //
-// A store failure rolls back, is logged without the token or the client
+// revoked_at is read from the clock inside the write transaction (ADR 0037
+// §2). A store failure rolls back, is logged without the token or the client
 // and answers 500 server_error. The token never enters a log line or an
 // error (ADR 0011 §17).
 func (s *Service) Revoke(ctx context.Context, token string, creds ClientCredentials) *TokenError {
@@ -47,8 +48,19 @@ func (s *Service) Revoke(ctx context.Context, token string, creds ClientCredenti
 		return nil
 	}
 	hash := auth.HashToken(token)
-	now := s.clock.Now()
-	err := s.tx.Write(ctx, func(ctx context.Context) error {
+	failed := func(err error) *TokenError {
+		s.logFault(ctx, "oauth: revoke", err)
+		return tokenError(http.StatusInternalServerError, errServerError, descTokenServerError)
+	}
+	known, err := s.knownToken(ctx, hash, client, "")
+	if err != nil {
+		return failed(err)
+	}
+	if !known {
+		return nil
+	}
+	err = s.tx.Write(ctx, func(ctx context.Context) error {
+		now := s.clock.Now()
 		tok, found, err := s.repo.TokenByHash(ctx, hash)
 		if err != nil || !found {
 			return err
@@ -60,8 +72,7 @@ func (s *Service) Revoke(ctx context.Context, token string, creds ClientCredenti
 		return s.revokeConnection(ctx, conn.ID, now)
 	})
 	if err != nil {
-		s.log.ErrorContext(ctx, "oauth: revoke", slog.Any("err", err))
-		return tokenError(http.StatusInternalServerError, errServerError, descTokenServerError)
+		return failed(err)
 	}
 	return nil
 }
