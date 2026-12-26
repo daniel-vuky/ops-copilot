@@ -27,8 +27,8 @@ type ConnectionView struct {
 	// shown as text only (ADR 0014 decision 11).
 	App string
 	// RedirectHost and Loopback are RedirectDisplay of the connection's
-	// redirect URI: its host[:port] and whether the host is a loopback
-	// host.
+	// redirect URI: its host[:port] in lower case and whether the host is
+	// this computer.
 	RedirectHost string
 	Loopback     bool
 	// Email is the person the connection acts for.

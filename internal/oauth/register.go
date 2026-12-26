@@ -39,10 +39,10 @@ const (
 // RegistrationError's Code is one of them.
 const (
 	// CodeInvalidRedirectURI: redirect_uris is missing, holds 0 or more than
-	// 10 URIs, or holds a URI that ADR 0011 §9 refuses.
+	// 10 URIs, or holds a URI that ADR 0011 §9, 0034 §3 or 0036 refuses.
 	CodeInvalidRedirectURI = "invalid_redirect_uri"
-	// CodeInvalidClientMetadata: another field has a value ADR 0011 §9
-	// refuses.
+	// CodeInvalidClientMetadata: another field has a value ADR 0011 §9 or
+	// 0036 §4 refuses.
 	CodeInvalidClientMetadata = "invalid_client_metadata"
 	// CodeServerError: the client could not be stored. It is not an RFC 7591
 	// code; the HTTP adapter answers it with 500.
@@ -111,9 +111,12 @@ func (e *RegistrationError) Status() int {
 const (
 	descRedirectCount = "redirect_uris must list 1 to 10 URIs"
 	descRedirectURI   = "each redirect URI must be https, or http on 127.0.0.1, [::1] or localhost, " +
-		"at most 2048 bytes, with an ASCII host name or bracketed IPv6 address, a port of 1 to 65535, " +
-		"a lowercase scheme and no fragment or user info"
-	descClientName  = "client_name must be at most 100 characters, with no control or format characters"
+		"at most 2048 bytes of RFC 3986 characters with two hex digits after each %, " +
+		"with an ASCII host name that does not end in a number, a dotted IPv4 address or a bracketed IPv6 address, " +
+		"not the unspecified one, " +
+		"a port of 1 to 65535, a lowercase scheme and no fragment or user info"
+	descClientName = "client_name must be at most 100 characters, " +
+		"with no control or format characters and no line or paragraph separators"
 	descAuthMethod  = "token_endpoint_auth_method must be none, client_secret_post or client_secret_basic"
 	descGrantTypes  = "grant_types must include authorization_code and list only authorization_code and refresh_token"
 	descRespTypes   = "response_types must list only code"
@@ -143,7 +146,7 @@ func (s *Service) Register(ctx context.Context, req RegistrationRequest) (Regist
 		method = AuthMethod(*req.TokenEndpointAuthMethod)
 	}
 	name := ""
-	if req.ClientName != nil {
+	if req.ClientName != nil && !blankName(*req.ClientName) {
 		name = *req.ClientName
 	}
 
@@ -206,8 +209,8 @@ func (s *Service) registerFailed(ctx context.Context, err error) (RegistrationRe
 	return RegistrationResponse{}, regError(CodeServerError, descServerError)
 }
 
-// checkRegistration applies the rules of ADR 0011 §9 and ADR 0034 §3 to
-// req: the redirect URIs first, then the other metadata.
+// checkRegistration applies the rules of ADR 0011 §9, ADR 0034 §3 and ADR
+// 0036 to req: the redirect URIs first, then the other metadata.
 func checkRegistration(req RegistrationRequest) *RegistrationError {
 	if n := len(req.RedirectURIs); n < 1 || n > maxRedirectURIs {
 		return regError(CodeInvalidRedirectURI, descRedirectCount)
@@ -255,15 +258,16 @@ func onlyFrom(list []string, allowed ...string) bool {
 	return true
 }
 
-// validRedirectURI reports whether raw is a redirect URI ADR 0011 §9
-// accepts: at most 2,048 bytes; https, or http on 127.0.0.1, [::1] or
-// localhost; no fragment, not even an empty one, and no user info. The
-// scheme must be written in lowercase, the host must be an LDH name or a
-// bracketed IPv6 address (validHost), and the port, when present, 1 to
-// 65535.
+// validRedirectURI reports whether raw is a redirect URI that ADR 0011 §9,
+// ADR 0034 §3 and ADR 0036 accept: at most 2,048 bytes, all of them URI
+// characters (uriChars); https, or http on 127.0.0.1, [::1] or localhost;
+// no fragment, not even an empty one, and no user info. The scheme must be
+// written in lowercase, the host must be an LDH name, a dotted IPv4
+// address or a bracketed IPv6 address (validHost), and the port, when
+// present, 1 to 65535.
 func validRedirectURI(raw string) bool {
 	// url.Parse drops an empty fragment ("#"), so check the raw value.
-	if raw == "" || len(raw) > maxRedirectURIBytes || strings.Contains(raw, "#") {
+	if raw == "" || len(raw) > maxRedirectURIBytes || strings.Contains(raw, "#") || !uriChars(raw) {
 		return false
 	}
 	u, err := url.Parse(raw)
@@ -285,12 +289,37 @@ func validRedirectURI(raw string) bool {
 	}
 }
 
+// uriChars reports whether every byte of raw is one RFC 3986 §2 allows in
+// a URI, with two hex digits after every % (ADR 0036 §2). url.Parse checks
+// the escapes of the path only, and accepts other bytes such as a space.
+func uriChars(raw string) bool {
+	for i := 0; i < len(raw); i++ {
+		switch c := raw[i]; {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '%':
+			if i+2 >= len(raw) || !isHex(raw[i+1:i+3]) {
+				return false
+			}
+		case !strings.ContainsRune("-._~:/?#[]@!$&'()*+,;=", rune(c)):
+			return false
+		}
+	}
+	return true
+}
+
+// isHex reports whether s holds only hexadecimal digits.
+func isHex(s string) bool {
+	return strings.Trim(s, "0123456789abcdefABCDEF") == ""
+}
+
 // validHost reports whether hostport, the URI's host as url.Parse decoded
-// it, is a host ADR 0011 §9 accepts, as defense in depth beyond "an ASCII
-// host": an LDH name (labels of letters, digits and inner hyphens, each 1
-// to 63 bytes, joined by single dots; IPv4 literals are such names) or a
-// bracketed IPv6 address without a zone, then an optional port of 1 to
-// 65535 written without a leading zero.
+// it, is a host ADR 0034 §3 and ADR 0036 §1 accept: an LDH name (labels of
+// letters, digits and inner hyphens, each 1 to 63 bytes, joined by single
+// dots) or a bracketed IPv6 address without a zone, then an optional port
+// of 1 to 65535 written without a leading zero. A browser reads a name
+// that ends in a number as an IPv4 address, so such a name must be one in
+// dotted decimal form. The unspecified address is refused in every
+// spelling: systems take it as the computer itself.
 func validHost(hostport string) bool {
 	host, port := hostport, ""
 	if strings.HasPrefix(hostport, "[") {
@@ -300,7 +329,7 @@ func validHost(hostport string) bool {
 		}
 		host, port = hostport[1:end], hostport[end+1:]
 		addr, err := netip.ParseAddr(host)
-		if err != nil || !addr.Is6() || addr.Zone() != "" {
+		if err != nil || !addr.Is6() || addr.Zone() != "" || addr.Unmap().IsUnspecified() {
 			return false
 		}
 	} else {
@@ -309,6 +338,14 @@ func validHost(hostport string) bool {
 		}
 		if !ldhName(host) {
 			return false
+		}
+		if endsInNumber(host) {
+			// ParseAddr takes four decimal numbers of 0 to 255 with no
+			// leading zero, and no other form of an IPv4 address.
+			addr, err := netip.ParseAddr(host)
+			if err != nil || addr.IsUnspecified() {
+				return false
+			}
 		}
 	}
 	if port == "" {
@@ -331,6 +368,19 @@ func validPort(p string) bool {
 	}
 	n, err := strconv.Atoi(digits)
 	return err == nil && n >= 1 && n <= 65535
+}
+
+// endsInNumber reports whether the last label of name is a number to a
+// browser, which then reads the whole name as an IPv4 address (WHATWG URL
+// Standard, "ends in a number checker"; ADR 0036 §1): decimal digits only,
+// or 0x or 0X and zero or more hex digits. name is an LDH name, so its
+// last label is not empty.
+func endsInNumber(name string) bool {
+	last := name[strings.LastIndexByte(name, '.')+1:]
+	if strings.Trim(last, "0123456789") == "" {
+		return true
+	}
+	return (strings.HasPrefix(last, "0x") || strings.HasPrefix(last, "0X")) && isHex(last[2:])
 }
 
 // ldhName reports whether name is a DNS name of LDH labels (RFC 1035
@@ -357,22 +407,31 @@ func ldhName(name string) bool {
 
 // loopbackHost reports whether host, without brackets or port, is one of
 // the loopback hosts of ADR 0002 §9 and ADR 0011 §9: 127.0.0.1, ::1 or
-// localhost, compared exactly.
+// localhost, compared exactly. It decides which hosts may use http and get
+// the free port; what the pages mark as this computer is wider
+// (loopbackDisplay).
 func loopbackHost(host string) bool {
 	return host == "127.0.0.1" || host == "::1" || host == "localhost"
 }
 
-// validClientName reports whether name is a client_name ADR 0011 §9
-// accepts: valid UTF-8, at most 100 characters, none of them a control
-// (Cc) or format (Cf, which includes the bidi controls) character.
+// validClientName reports whether name is a client_name ADR 0011 §9 and
+// ADR 0036 §4 accept: valid UTF-8, at most 100 characters, none of them a
+// control (Cc) or format (Cf, which includes the bidi controls) character
+// or a line or paragraph separator (Zl, Zp).
 func validClientName(name string) bool {
 	if !utf8.ValidString(name) || utf8.RuneCountInString(name) > maxClientNameChars {
 		return false
 	}
 	for _, r := range name {
-		if unicode.In(r, unicode.Cc, unicode.Cf) {
+		if unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) {
 			return false
 		}
 	}
 	return true
+}
+
+// blankName reports whether name holds only space characters (Zs), which
+// counts as no name (ADR 0036 §4).
+func blankName(name string) bool {
+	return strings.TrimFunc(name, func(r rune) bool { return unicode.Is(unicode.Zs, r) }) == ""
 }

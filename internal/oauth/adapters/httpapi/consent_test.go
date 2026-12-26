@@ -345,6 +345,29 @@ func TestConsentAllow(t *testing.T) {
 	assertLogsClean(t, e.logs.String(), code, testState, session, id, form.Get("token"))
 }
 
+// The consent page shows the host in lower case, and the answer still goes
+// to the redirect URI as registered (ADR 0036 §3).
+func TestConsentMixedCaseHost(t *testing.T) {
+	t.Parallel()
+	const redirect = "https://APP.Example.test/cb"
+	e := newEnv(t)
+	session := e.session(memberEmail)
+	id := e.pending(redirect)
+
+	body := bodyOf(t, e.do(get(consentURL(id), sessionC(session))))
+	if text := textOf(body); !strings.Contains(text, "It will return you to app.example.test Only allow") {
+		t.Errorf("text lacks the lower-case host\ntext: %s", text)
+	}
+	if strings.Contains(body, "APP.Example.test") {
+		t.Error("the page holds the host as registered")
+	}
+
+	resp := e.do(post(consentPath, consentForm(session, id, "allow"), sessionC(session)))
+	if loc := resp.Header.Get("Location"); !strings.HasPrefix(loc, redirect+"?") {
+		t.Errorf("Location = %q, want it at %s", loc, redirect)
+	}
+}
+
 // Deny answers the client with access_denied, state and iss, and consumes
 // the request. It needs the form token, not a live session.
 func TestConsentDeny(t *testing.T) {

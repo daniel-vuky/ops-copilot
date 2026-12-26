@@ -57,6 +57,22 @@ func TestRegisterRedirectURIs(t *testing.T) {
 		{"label of 63 bytes", []string{"https://" + strings.Repeat("a", 63) + ".example.test/cb"}, true},
 		{"port 1", []string{"https://app.example.test:1/cb"}, true},
 		{"port 65535", []string{"http://127.0.0.1:65535/cb"}, true},
+		{"Claude Code callback", []string{"http://localhost:53172/callback"}, true},
+		{"127.0.0.1 with a port, no path", []string{"http://127.0.0.1:53172"}, true},
+		{"claude.ai callback", []string{"https://claude.ai/api/mcp/auth_callback"}, true},
+		{"https uppercase localhost", []string{"https://LOCALHOST/cb"}, true},
+		{"https other loopback address", []string{"https://127.0.0.2/cb"}, true},
+		{"https IPv4-mapped loopback", []string{"https://[::ffff:127.0.0.1]/cb"}, true},
+		{"highest IPv4 address", []string{"https://255.255.255.255/cb"}, true},
+		{"number as first label", []string{"https://1.example.test/cb"}, true},
+		{"hex number as first label", []string{"https://0x7f.example.test/cb"}, true},
+		{"name that starts like an address", []string{"https://127.0.0.1.example.test/cb"}, true},
+		{"last label 0xg", []string{"https://a.0xg/cb"}, true},
+		{"last label x1", []string{"https://a.x1/cb"}, true},
+		{"punycode name", []string{"https://xn--bcher-kva.example.test/cb"}, true},
+		{"percent-encoded path and query", []string{"https://app.example.test/a%2Fb?x=%20y"}, true},
+		{"escape at the end", []string{"https://app.example.test/cb%20"}, true},
+		{"every other RFC 3986 character", []string{"https://app.example.test/-._~:/@!$&'()*+,;=?[]"}, true},
 
 		{"none", nil, false},
 		{"uppercase https scheme", []string{"HTTPS://app.example.test/cb"}, false},
@@ -101,6 +117,24 @@ func TestRegisterRedirectURIs(t *testing.T) {
 		{"opaque https", []string{"https:app.example.test"}, false},
 		{"empty string", []string{""}, false},
 		{"unparsable", []string{"https://app.example.test/%zz"}, false},
+		{"host 2130706433", []string{"https://2130706433/cb"}, false},
+		{"decimal host with port", []string{"https://2130706433:8443/cb"}, false},
+		{"host 0x7f.1", []string{"https://0x7f.1/cb"}, false},
+		{"host 0X7F000001", []string{"https://0X7F000001/cb"}, false},
+		{"host 0x", []string{"https://0x/cb"}, false},
+		{"host 127.1", []string{"https://127.1/cb"}, false},
+		{"IPv4 with leading zero", []string{"https://127.0.0.01/cb"}, false},
+		{"octal IPv4", []string{"https://0177.0.0.1/cb"}, false},
+		{"five numbers", []string{"https://1.2.3.4.5/cb"}, false},
+		{"number over 255", []string{"https://256.0.0.1/cb"}, false},
+		{"numeric last label", []string{"https://app.example.1/cb"}, false},
+		{"hex last label", []string{"https://app.example.0x1/cb"}, false},
+		{"unspecified IPv4", []string{"https://0.0.0.0/cb"}, false},
+		{"unspecified IPv4 with port", []string{"https://0.0.0.0:8443/cb"}, false},
+		{"unspecified IPv6", []string{"https://[::]/cb"}, false},
+		{"unspecified long-form IPv6", []string{"https://[0:0:0:0:0:0:0:0]/cb"}, false},
+		{"unspecified IPv4-mapped", []string{"https://[::ffff:0.0.0.0]/cb"}, false},
+		{"unspecified IPv4-mapped hex with port", []string{"https://[::ffff:0:0]:8443/cb"}, false},
 		{"one good one bad", []string{goodURI, "http://app.example.test/cb"}, false},
 	}
 	for _, tt := range tests {
@@ -127,6 +161,35 @@ func TestRegisterRedirectURIs(t *testing.T) {
 	}
 }
 
+// A byte outside the characters of RFC 3986, or a % without two hex digits
+// after it, is refused wherever it stands in the path or the query (ADR
+// 0036 §2).
+func TestRegisterRedirectURICharacters(t *testing.T) {
+	bad := []string{" ", `"`, "<", ">", `\`, "^", "`", "{", "|", "}", "é", "\xff"}
+	var tests []string
+	for _, base := range []string{"https://app.example.test/cb", "http://127.0.0.1:1/cb"} {
+		for _, c := range bad {
+			tests = append(tests, base+"/a"+c+"b", base+"?x="+c)
+		}
+		for _, esc := range []string{"%zz", "%", "%2", "%2g"} {
+			tests = append(tests, base+"?x="+esc)
+		}
+	}
+	for _, uri := range tests {
+		t.Run(uri, func(t *testing.T) {
+			e := newEnv(t)
+			_, rerr := e.svc.Register(t.Context(), oauth.RegistrationRequest{RedirectURIs: []string{uri}})
+			if rerr == nil {
+				t.Fatalf("Register accepted %q", uri)
+			}
+			if rerr.Code != oauth.CodeInvalidRedirectURI {
+				t.Errorf("Code = %q, want %q", rerr.Code, oauth.CodeInvalidRedirectURI)
+			}
+			checkRefusal(t, e, rerr, uri)
+		})
+	}
+}
+
 func TestRegisterMetadataRefused(t *testing.T) {
 	tests := []struct {
 		name string
@@ -140,6 +203,10 @@ func TestRegisterMetadataRefused(t *testing.T) {
 		{"name with C1 control", oauth.RegistrationRequest{ClientName: strp("App\u0085")}},
 		{"name with U+202E", oauth.RegistrationRequest{ClientName: strp("App\u202egnp.exe")}},
 		{"name with zero-width space", oauth.RegistrationRequest{ClientName: strp("Ap\u200bp")}},
+		{"name with line separator", oauth.RegistrationRequest{ClientName: strp("App\u2028Name")}},
+		{"name with paragraph separator", oauth.RegistrationRequest{ClientName: strp("App\u2029")}},
+		{"name of a line separator", oauth.RegistrationRequest{ClientName: strp("\u2028")}},
+		{"name of 101 spaces", oauth.RegistrationRequest{ClientName: strp(strings.Repeat(" ", 101))}},
 		{"name not UTF-8", oauth.RegistrationRequest{ClientName: strp("App\xff")}},
 		{"unknown auth method", oauth.RegistrationRequest{TokenEndpointAuthMethod: strp("private_key_jwt")}},
 		{"empty auth method", oauth.RegistrationRequest{TokenEndpointAuthMethod: strp("")}},
@@ -208,6 +275,9 @@ func TestRegisterClientName(t *testing.T) {
 		{"plain", strp("Claude Code"), "Claude Code"},
 		{"100 characters", strp(strings.Repeat("a", 100)), strings.Repeat("a", 100)},
 		{"100 multibyte characters", strp(strings.Repeat("é", 100)), strings.Repeat("é", 100)},
+		{"spaces only", strp("   "), ""},
+		{"other space characters only", strp("\u00a0\u3000 "), ""},
+		{"spaces around a name", strp(" Claude Code "), " Claude Code "},
 		{"non-Latin", strp("Ứng dụng 日本"), "Ứng dụng 日本"},
 	}
 	for _, tt := range tests {

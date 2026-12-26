@@ -50,7 +50,7 @@ gh pr create --base main --assignee daniel-vuky \
 
 | Area label | Covers (ADR and decision numbers) |
 |---|---|
-| `area:auth` | Allowlist, roles, Google sign-in, OAuth 2.1 server, API keys, webhook tokens (0002: 1–11, 13–14; 0004: 1; 0007; 0011; 0012: 3, 5–9; 0013: 8–9; 0014: 4, 8–9; 0031: 10; 0032: 5; 0034: 1–3) |
+| `area:auth` | Allowlist, roles, Google sign-in, OAuth 2.1 server, API keys, webhook tokens (0002: 1–11, 13–14; 0004: 1; 0007; 0011; 0012: 3, 5–9; 0013: 8–9; 0014: 4, 8–9; 0031: 10; 0032: 5; 0034: 1–3; 0036: 1–6) |
 | `area:mcp` | Public `/mcp` docs tools (0002: 12; 0014: 1–7, 10) and the investigator's internal MCP endpoint (0003: 2–3; 0021: 1–8, 11–13; 0023: 3, 5) |
 | `area:knowledge` | Document upload, extraction, FTS5 search (0001: 9; 0008; 0010; 0014: 6; 0021: 10; 0031: 8) |
 | `area:monitoring` | Projects, severity, webhook ingest and dedupe (0001: 7, 8, 10; 0004: 2–3; 0012: 1–4; 0015: 1–12; 0031: 5, 10; 0032: 5) |

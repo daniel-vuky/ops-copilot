@@ -74,6 +74,17 @@ func TestRegisterEndpoint(t *testing.T) {
 	}
 }
 
+// A name of spaces only counts as no name: the answer leaves client_name
+// out (ADR 0036 §4).
+func TestRegisterEndpointBlankName(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	resp := e.do(postJSON(registerPath, `{"redirect_uris":["`+remoteCB+`"],"client_name":"  "}`))
+	if name, ok := jsonOf(t, resp, http.StatusCreated)["client_name"]; ok {
+		t.Errorf("client_name = %q, want none", name)
+	}
+}
+
 // A refused registration answers its RFC 7591 §3.2.2 error with 400 and a
 // fixed description, and stores nothing.
 func TestRegisterEndpointErrors(t *testing.T) {

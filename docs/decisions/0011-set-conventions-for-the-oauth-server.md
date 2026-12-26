@@ -4,7 +4,7 @@ Date: 2026-12-01
 
 ## Status
 
-Amended by [0034](0034-show-a-page-for-authorization-errors-of-unproven-clients.md)
+Amended by [0034](0034-show-a-page-for-authorization-errors-of-unproven-clients.md) and [0036](0036-refuse-ambiguous-redirect-hosts-and-show-hosts-in-one-form.md)
 
 Amends [0002](0002-sign-in-with-google-and-an-embedded-oauth-server.md) §9 and §10. Clarifies 0002 §8 and §11, and [0007](0007-set-conventions-for-web-sign-in-and-sessions.md) §3 and §7. Applies 0007 §5 to the consent forms, [0009](0009-set-a-read-deadline-for-api-request-bodies-and-drain-refused-ones.md) §2 to `/oauth/*` bodies and [0006](0006-set-conventions-for-the-job-scheduler.md) §5 to the cleanup job.
 
