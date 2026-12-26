@@ -59,7 +59,7 @@ gh pr create --base main --assignee daniel-vuky \
 | `area:notify` | SMTP and Google Chat, sanitiser, sends (0001: 12; 0017: 1–18; 0020: 13; 0030: 2–5; 0031: 11; 0032: 5–6) |
 | `area:ui` | React SPA (0001: 13; 0012: 14–15; 0014: 11; 0015: 13; 0016: 16; 0017: 19; 0018: 11; 0019: 5; 0020: 18–19, 21; 0023: 10; 0024: 15; 0027: 6–19; 0029: 13; 0030: 8–10; 0031: 14–20; 0033: 12) |
 | `area:platform` | Binary shape, HTTP, SQLite, backups, retention, scheduler, server configuration view (0001: 1–6; 0004: 7; 0005; 0006; 0009; 0016: 10; 0019: 1–4; 0020: 1, 22; 0022: 8; 0023: 2; 0024: 4; 0025: 1–9; 0029: 11, 13; 0031: 1–4, 12–13, 20; 0032: 1–10; 0033: 3) |
-| `area:delivery` | Toolchain, images, CI, install and updater (0001: 14–15; 0028: 1–11; 0029: 9–10, 12; 0033: 13) |
+| `area:delivery` | Toolchain, images, CI, install and updater (0001: 14–15; 0028: 1–11; 0029: 9–10, 12; 0033: 13; 0035: 1–3) |
 | `adr` | Adds or changes an ADR (with `documentation`) |
 
 `epic` marks milestone epics only; it never goes on a PR.
