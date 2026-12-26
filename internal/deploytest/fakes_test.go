@@ -719,7 +719,9 @@ func composeImage() string {
 
 // composeUp makes the container run the image of .env. Compose makes the new
 // container under a temporary name, removes the old one and renames the new
-// one last; one that never got its name it later starts as it is.
+// one last; one that never got its name it later starts as it is. A container
+// that runs goes on without the directories it mounts, but none can be made or
+// started without them.
 func composeUp(c *fakeCall, s fakeState) int {
 	if code := composeConfig(c, s); code != 0 {
 		return code
@@ -732,6 +734,11 @@ func composeUp(c *fakeCall, s fakeState) int {
 	if old := s.current(); old != nil && old.Image == image && !slices.Contains([]string{"created", "exited"}, old.Status) {
 		fmt.Fprintln(os.Stderr, " Container ops-copilot Running")
 		return 0
+	}
+	for _, name := range []string{"data", "claude"} {
+		if _, err := os.Stat(name); err != nil {
+			return c.fail(`Error response from daemon: invalid mount config for type "bind": bind source path does not exist: %s`, name)
+		}
 	}
 	b := s.Behaviour[digestOf(image)]
 	status := "running"

@@ -443,6 +443,73 @@ func TestRestoreFailureIsRetried(t *testing.T) {
 	h.checkNoSnapshots()
 }
 
+// TestMissingDirectoryWithPendingUpdate: a pending update is finished without
+// the check, and ends as ADR 0035 says in its Consequences.
+func TestMissingDirectoryWithPendingUpdate(t *testing.T) {
+	t.Parallel()
+	// newPendingHost returns a host in a phase of the update from one to two.
+	newPendingHost := func(t *testing.T, phase string) *host {
+		t.Helper()
+		h := newRunningHost(t, good)
+		h.publish(apiTag, "two", good)
+		h.pending(phase, api("two"), api("one"), started)
+		if phase != "start" {
+			h.stateFile("failed", "image="+api("two")+"\nat="+started+"\n")
+		}
+		if phase == "restored" {
+			h.setState(func(s *fakeState) { s.Container.Status = "exited" })
+		}
+		return h
+	}
+	stopped := outcome{code: 1, container: "exited " + api("one"), image: api("one"), failed: api("two")}
+
+	for _, name := range []string{"data", "claude"} {
+		t.Run("the new image runs, without "+name, func(t *testing.T) {
+			t.Parallel()
+			h := newPendingHost(t, "start")
+			h.settings("OPS_COPILOT_IMAGE=" + api("two") + "\n")
+			h.setState(func(s *fakeState) { s.Container.Image = api("two") })
+			h.lose(name)
+			want := running(api("two"), api("one"))
+			want.code = 1
+			got := h.update(want)
+			_, rest, finished := strings.Cut(got.stderr, "now on "+api("two"))
+			if !finished || !strings.Contains(rest, filepath.Join(h.dir, name)+" is missing") {
+				t.Errorf("stderr = %q, want the update finished, then the refusal", got.stderr)
+			}
+		})
+	}
+	for _, tt := range []struct{ phase, name string }{
+		{"start", "claude"}, {"rollback", "claude"}, {"restored", "claude"}, {"restored", "data"},
+	} {
+		t.Run(tt.phase+" without "+tt.name, func(t *testing.T) {
+			t.Parallel()
+			h := newPendingHost(t, tt.phase)
+			h.lose(tt.name)
+			mentions(t, h.update(stopped), "bind source path does not exist", "failed too; it stays in place")
+		})
+	}
+	for _, phase := range []string{"start", "rollback"} {
+		t.Run(phase+" without data", func(t *testing.T) {
+			t.Parallel()
+			h := newPendingHost(t, phase)
+			h.lose("data")
+			want := stopped
+			want.update = updateFile("rollback", api("two"), api("one"), started)
+			if phase == "start" {
+				want.image = api("two")
+			}
+			for range 2 {
+				mentions(t, h.update(want), "is not a directory", "the database was not restored")
+			}
+			mkdir(t, h.data(), 0o700)
+			want = running(api("one"), "")
+			want.code, want.failed = 1, api("two")
+			h.update(want)
+		})
+	}
+}
+
 func TestFirstImageFailureStays(t *testing.T) {
 	t.Parallel()
 	for name, tt := range map[string]struct {

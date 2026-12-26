@@ -727,6 +727,179 @@ func TestCreatedContainerIsStarted(t *testing.T) {
 	})
 }
 
+// lose removes directories of the install directory, with what is in them.
+func (h *host) lose(names ...string) {
+	h.t.Helper()
+	for _, name := range names {
+		if err := os.RemoveAll(filepath.Join(h.dir, name)); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+}
+
+// refusesWithout runs update.sh and fails unless it changes nothing, pulls
+// nothing and says what to do about each directory in missing, and only those.
+func (h *host) refusesWithout(missing ...string) {
+	h.t.Helper()
+	got := h.unchanged(1)
+	if pulls := h.calls("docker pull"); len(pulls) != 0 {
+		h.t.Errorf("pulled: %q", pulls)
+	}
+	lines := strings.Split(strings.TrimSuffix(got.stderr, "\n"), "\n")
+	if len(lines) != len(missing) {
+		h.t.Fatalf("stderr = %q, want one line for each of %q", got.stderr, missing)
+	}
+	for i, name := range missing {
+		want := []string{
+			filepath.Join(h.dir, name) + " is missing or not a directory",
+			"cannot start without it", "nothing was changed", "install.sh",
+		}
+		if name == "data" {
+			want = append(want, "the database, the uploads and the daily backups", "put it back", "but empty")
+		}
+		for _, part := range want {
+			if !strings.Contains(lines[i], part) {
+				h.t.Errorf("no %q in %q", part, lines[i])
+			}
+		}
+		if name != "data" && strings.Contains(lines[i], "put it back") {
+			h.t.Errorf("%q speaks of data/", lines[i])
+		}
+		// install.sh makes data/ too, and that can cost the database.
+		if first := strings.Contains(lines[i], "deal with data/ first"); first != (name == "claude" && len(missing) == 2) {
+			h.t.Errorf("%q says to deal with data/ first: %v", lines[i], first)
+		}
+	}
+}
+
+// TestMissingDirectoryRefuses: the container cannot start without data/ or
+// claude/, so an update would stop a container that runs and blame the image
+// (ADR 0035).
+func TestMissingDirectoryRefuses(t *testing.T) {
+	t.Parallel()
+	hosts := map[string]func(t *testing.T) *host{
+		"a new image waits": func(t *testing.T) *host {
+			t.Helper()
+			h := newRunningHost(t, good)
+			h.publish(apiTag, "two", good)
+			return h
+		},
+		"up to date": func(t *testing.T) *host {
+			t.Helper()
+			return newRunningHost(t, good)
+		},
+		"first install": func(t *testing.T) *host {
+			t.Helper()
+			h := newUpdateHost(t)
+			h.publish(apiTag, "one", good)
+			return h
+		},
+	}
+	for _, status := range []string{"created", "restarting"} {
+		hosts[status] = func(t *testing.T) *host {
+			t.Helper()
+			h := newRunningHost(t, good)
+			h.publish(apiTag, "two", good)
+			h.setState(func(s *fakeState) { s.Container.Status = status })
+			return h
+		}
+	}
+	for name, arrange := range hosts {
+		for _, missing := range [][]string{{"data"}, {"claude"}, {"data", "claude"}} {
+			t.Run(name+", without "+strings.Join(missing, " and "), func(t *testing.T) {
+				t.Parallel()
+				h := arrange(t)
+				h.lose(missing...)
+				h.refusesWithout(missing...)
+			})
+		}
+	}
+}
+
+// TestDirectoryReplaced: what counts is whether it is a directory, also behind
+// a symlink.
+func TestDirectoryReplaced(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"data", "claude"} {
+		t.Run(name+" is a file", func(t *testing.T) {
+			t.Parallel()
+			h := newRunningHost(t, good)
+			h.lose(name)
+			writeFile(t, filepath.Join(h.dir, name), "")
+			h.refusesWithout(name)
+		})
+		t.Run(name+" is a symlink to nothing", func(t *testing.T) {
+			t.Parallel()
+			h := newRunningHost(t, good)
+			h.lose(name)
+			symlink(t, filepath.Join(h.dir, "gone"), filepath.Join(h.dir, name))
+			h.refusesWithout(name)
+		})
+		t.Run(name+" is a symlink to a directory", func(t *testing.T) {
+			t.Parallel()
+			h := newRunningHost(t, good)
+			h.publish(apiTag, "two", good)
+			h.lose(name)
+			elsewhere := filepath.Join(filepath.Dir(h.dir), "elsewhere")
+			mkdir(t, elsewhere, 0o700)
+			symlink(t, elsewhere, filepath.Join(h.dir, name))
+			h.update(running(api("two"), api("one")))
+		})
+	}
+}
+
+// TestMissingDirectoryMadeAgain: install.sh makes the directory and starts the
+// next run, which installs the image the refused one left alone.
+func TestMissingDirectoryMadeAgain(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"data", "claude"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newConfiguredHost(t, configured)
+			h.install(0)
+			h.publish(apiTag, "two", good)
+			h.lose(name)
+			h.setState(func(s *fakeState) { s.Calls = nil })
+			h.refusesWithout(name)
+			if got, want := h.after(h.install(0)), running(api("two"), api("one")); got != want {
+				t.Errorf("after install.sh: %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// TestMissingDirectoryKeepsEarlierAnswers: a container that someone stopped,
+// or that cannot be updated, gets the answer it gets with the directories.
+func TestMissingDirectoryKeepsEarlierAnswers(t *testing.T) {
+	t.Parallel()
+	for name, tt := range map[string]struct {
+		change func(*fakeState)
+		code   int
+		want   string
+	}{
+		"exited":  {func(s *fakeState) { s.Container.Status = "exited" }, 0, "someone stopped the container"},
+		"paused":  {func(s *fakeState) { s.Container.Status = "paused" }, 0, "someone stopped the container"},
+		"removed": {func(s *fakeState) { s.Container = nil }, 0, "someone removed the container"},
+		"dead":    {func(s *fakeState) { s.Container.Status = "dead" }, 1, "the container is in the state dead"},
+		"without its name": {func(s *fakeState) {
+			s.Container, s.Unnamed = nil, &container{Image: api("one"), Status: "running"}
+		}, 1, "docker rm -f " + unnamedID},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newRunningHost(t, good)
+			h.publish(apiTag, "two", good)
+			h.setState(tt.change)
+			h.lose("data", "claude")
+			got := h.unchanged(tt.code)
+			mentions(t, got, tt.want)
+			if strings.Contains(got.stderr, "is missing") {
+				t.Errorf("stderr = %q, want no word of a directory", got.stderr)
+			}
+		})
+	}
+}
+
 func TestLockHeld(t *testing.T) {
 	t.Parallel()
 	h := newRunningHost(t, good)
