@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -33,11 +34,12 @@ func MatchRedirect(registered []string, sent string) bool {
 }
 
 // loopbackKey returns raw without its port when raw is a redirect URI that
-// registration accepts (ADR 0011 §9) with the http scheme and a loopback
-// host: the scheme as written, "://", the host (bracketed for IPv6), and
+// registration accepts (validRedirectURI) with the http scheme and a
+// loopback host: the scheme as written, "://", the host (bracketed for IPv6), and
 // everything after the authority unchanged. ok is false for any other URI.
 // The rest of the URI is kept as written, so a path or query that only
-// decodes to the same value does not match.
+// decodes to the same value does not match. A URI registered before a rule
+// of ADR 0036 that refuses it has no key, so it matches exactly only.
 func loopbackKey(raw string) (string, bool) {
 	if !validRedirectURI(raw) {
 		return "", false
@@ -84,18 +86,30 @@ func clientRedirect(base string, params url.Values) string {
 	return base + sep + params.Encode()
 }
 
-// RedirectDisplay returns what the consent page shows of redirectURI, the
-// redirect_uri of a pending request (ADR 0011 §8): its host[:port], with
-// brackets kept for IPv6 and the port only when the URI names one, and
-// whether the host is a loopback host (127.0.0.1, ::1 or localhost, as
-// registration and MatchRedirect decide), which the page marks "(this
-// computer)". The host is as url.Parse reads it; a registered URI has an
-// ASCII host and no user info (ADR 0011 §9). A URI that does not parse or
-// has no host returns "" and false.
+// RedirectDisplay returns what the consent page and the list of
+// connections show of redirectURI (ADR 0011 §8, ADR 0036 §3): its
+// host[:port] in lower case, with brackets kept for IPv6 and the port only
+// when the URI names one, and whether the host is this computer to a
+// browser that runs on it (loopbackDisplay), which the page marks "(this
+// computer)". It is for display only: registration, MatchRedirect and the
+// redirects use the URI as written. A registered URI has an ASCII host and
+// no user info (ADR 0011 §9). A URI that does not parse or has no host
+// returns "" and false.
 func RedirectDisplay(redirectURI string) (host string, loopback bool) {
 	u, err := url.Parse(redirectURI)
 	if err != nil || u.Host == "" {
 		return "", false
 	}
-	return u.Host, loopbackHost(u.Hostname())
+	return strings.ToLower(u.Host), loopbackDisplay(strings.ToLower(u.Hostname()))
+}
+
+// loopbackDisplay reports whether host, in lower case and without brackets
+// or port, is localhost or a loopback address in any spelling: 127.0.0.0/8,
+// ::1, or an IPv4-mapped address of 127.0.0.0/8 (ADR 0036 §3).
+func loopbackDisplay(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Unmap().IsLoopback()
 }

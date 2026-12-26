@@ -277,7 +277,7 @@ export type McpConnection = {
   id: number;
   /** app is the name the client registered, "" when it gave none; shown as text only. */
   app: string;
-  /** redirect_host is the host[:port] of the app's redirect URI. */
+  /** redirect_host is the host[:port] of the app's redirect URI, in lower case. */
   redirect_host: string;
   /** loopback says the redirect goes to this machine (a local app such as Claude Code). */
   loopback: boolean;

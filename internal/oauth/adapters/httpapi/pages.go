@@ -63,9 +63,10 @@ type consentView struct {
 	// ClientName is the name the client registered, shown escaped and marked
 	// unverified. Empty shows "The app gave no name".
 	ClientName string
-	// RedirectHost is the redirect URI's host[:port] (ADR 0011 §8).
+	// RedirectHost is the redirect URI's host[:port] in lower case (ADR 0011
+	// §8, ADR 0036 §3).
 	RedirectHost string
-	// Loopback adds "(this computer)" after RedirectHost (ADR 0011 §8).
+	// Loopback adds "(this computer)" after RedirectHost (ADR 0036 §3).
 	Loopback bool
 	// Email is the signed-in person's email.
 	Email string
